@@ -83,6 +83,19 @@ anyway:
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
 ```
 
+**Change the ports** — the IPFS port (default 4001, the one the pool checks) and the
+DigiByte P2P port (default 12024). Change them when another node behind the same router
+already uses them. The script asks for the new ports (or pass `-IpfsPort 4002
+-DigiBytePort 12025`). It updates IPFS, `digibyte.conf`, `config.cfg`, the firewall and
+UPnP, then restarts IPFS, DigiByte and the node. Afterwards, forward the new ports on the
+router. Run it after updating the node to win.150 or later; older nodes still assume 4001.
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode SetPorts
+```
+
+A fresh install can take the same two options, for example `... setup-digiasset.ps1" -IpfsPort 4002 -DigiBytePort 12025`.
+
 **Health check** — DigiByte version and whether it agrees with the network, DigiAsset
 sync, IPFS, the pool, port 4001, auto-start. Saves the latest copy next to the node,
 then runs it (add `-Watch` to keep it refreshing):

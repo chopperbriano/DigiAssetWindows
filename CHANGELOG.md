@@ -20,8 +20,37 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Scripts after win.149 — DigiByte opens its own data folder however it is started; its conf can be edited
+## 0.3.3-win.150 — ports you can change; apps pinned to the taskbar; DigiByte opens its own data folder however it is started
 
+- **The IPFS and DigiByte ports can be changed** (`setup-digiasset.ps1 -Mode SetPorts`, or
+  `-IpfsPort`/`-DigiBytePort` on a fresh install). Two nodes behind one router can't both use 4001
+  and 12024. The new mode asks for the new ports and rewrites everything that holds them:
+  - IPFS's `Addresses.Swarm`, plus `Announce`/`AppendAnnounce` if [F] set them
+  - `port=` in `digibyte.conf`
+  - `ipfsswarmport` / `digibyteport` in `config.cfg`
+  - the firewall rules and UPnP mappings (old mappings are removed only if they point at this PC)
+
+  It then restarts IPFS, DigiByte and the node, with the start-up supervisor paused meanwhile, and
+  prints what to forward on the router. It refuses ports below 1024, ports already used by RPC, the
+  IPFS API/gateway or the web console, and the same port for both.
+- **The node reads those ports instead of assuming 4001 / 12024** (`ipfsswarmport`, `digibyteport`
+  in `config.cfg`). The [P] port check, the [F] announce fix (which would otherwise have announced
+  4001), the IPFS reachability probe and its hints all use them. When IPFS lists several addresses,
+  the one sent to the pool now prefers the configured port. `monitor-node.ps1` 1.6.0 and
+  `stop-node.ps1` 1.3.0 use them too. An invalid value is logged and the default used.
+- **A second `DigiAssetWindows.exe` no longer starts a second node.** It says "already running",
+  tries to bring the running node's window forward, and closes. The lock is now machine-wide
+  (`Global\`), so a node started from a shortcut (unelevated) also sees one started by the elevated
+  supervisor. A start within 5 seconds of the old node exiting waits for it instead of being
+  turned away.
+- **DigiByte, IPFS Desktop and the node are pinned to the taskbar** (Windows 11). They are in
+  Start > DigiAsset for Windows on every Windows version. On Windows 11 they are pinned through a
+  taskbar layout file set as the Start Layout policy, the only supported way to pin. That takes
+  effect at the next sign-in, or at once on the newest builds. Where Windows supports
+  `PinGeneration` (24H2/25H2, 23H2 with the June 2025 update), an app the user unpins stays
+  unpinned; on older builds it comes back at the next sign-in. Windows 10 is skipped because there
+  the same policy locks the Start menu, and so is any PC that already has a Start layout policy.
+  The installer, `-Mode Repair` and every maintenance run apply this.
 - **DigiByte-Qt gets `C:\DigiByte\Data` and our settings however it is started**
   (`setup-digiasset.ps1` 2.38.0, `install-digibyte.ps1` 1.8.0). Opened without `-datadir`, for
   example `digibyte-qt.exe` double-clicked or a shortcut the fixer had not reached, DigiByte-Qt used

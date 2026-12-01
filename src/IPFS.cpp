@@ -14,6 +14,7 @@
 #include "CurlHandler.h"
 #include "Database.h"
 #include "Log.h"
+#include <atomic>
 #include <cctype>
 #include <fstream>
 #include <mutex>
@@ -358,7 +359,7 @@ void IPFS::_heartbeatIfIdle() const {
  * What a bare "did not answer" can't say: whether the daemon is cut off from the
  * network or the content simply has no provider, and how far the queue has backed
  * up behind it. The two look identical from a single timeout but need opposite
- * fixes (check 4001 / connectivity vs. wait for the content's owner to come back).
+ * fixes (check the swarm port / connectivity vs. wait for the content's owner to come back).
  * Only called when a timeout warning is actually emitted (rate-limited), and every
  * probe here is short and failure-tolerant so it can never make things worse.
  */
@@ -370,7 +371,7 @@ string IPFS::_timeoutContext() const {
         for (size_t pos = reply.find("\"Peer\""); pos != string::npos; pos = reply.find("\"Peer\"", pos + 6)) count++;
         peers = "peers: " + to_string(count);
         if (count == 0) peers += " - the daemon is not connected to the IPFS network, so nothing can be fetched";
-        else if (count < 10) peers += " - very few, check that port 4001 is reachable";
+        else if (count < 10) peers += " - very few, check that port " + to_string(swarmPort()) + " is reachable";
         else peers += " - connected, so the content most likely has no reachable provider";
     } catch (...) {
         peers = "peers: daemon did not answer swarm/peers either";
@@ -493,6 +494,51 @@ string IPFS::configuredPublicIp() {
     return publicIpValue();
 }
 
+namespace {
+    //plain atomics: constant initialised and trivially destructible, so safe from detached
+    //threads during exit like the publicip value above
+    std::atomic<int> swarmPortValue{IPFS::DEFAULT_SWARM_PORT};
+    std::atomic<int> digiBytePortValue{IPFS::DEFAULT_DIGIBYTE_PORT};
+}
+
+int IPFS::parsePortSetting(const string& value, int defaultPort, bool& valid) {
+    string v = value;
+    while (!v.empty() && isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
+    while (!v.empty() && isspace(static_cast<unsigned char>(v.front()))) v.erase(v.begin());
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+    valid = true;
+    if (v.empty()) return defaultPort;
+    valid = false;
+    if (v.size() > 5) return defaultPort;
+    for (char c: v) {
+        if (!isdigit(static_cast<unsigned char>(c))) return defaultPort;
+    }
+    int port = stoi(v);
+    if (port < 1 || port > 65535) return defaultPort;
+    valid = true;
+    return port;
+}
+
+bool IPFS::setSwarmPort(int port) {
+    if (port < 1 || port > 65535) return false;
+    swarmPortValue = port;
+    return true;
+}
+
+int IPFS::swarmPort() {
+    return swarmPortValue;
+}
+
+bool IPFS::setDigiBytePort(int port) {
+    if (port < 1 || port > 65535) return false;
+    digiBytePortValue = port;
+    return true;
+}
+
+int IPFS::digiBytePort() {
+    return digiBytePortValue;
+}
+
 /**
  * Gets this node's public IP: publicip= when configured, else the outbound address.
  */
@@ -537,6 +583,27 @@ string IPFS::getOutboundIP() {
  * Returns the chosen multiaddr, or "" if nothing qualifies.
  */
 string IPFS::findPublicAddress(const vector<string>& addresses, const string& ip) {
+    // Several candidates: the configured swarm port is the one forwarded to this box (the
+    // default 4001 unless the operator moved it, e.g. two nodes behind one router), so it
+    // wins; otherwise the lowest port, as before.
+    auto pickByPort = [](const vector<string>& candidates) -> string {
+        string best;
+        int lowest = 65536;
+        regex portRegex("tcp/([0-9]*)/");
+        for (const auto& addr: candidates) {
+            smatch match;
+            if (regex_search(addr, match, portRegex) && !match[1].str().empty() && match[1].str().size() <= 5) {
+                int port = stoi(match[1].str());
+                if (port == swarmPort()) return addr;
+                if (port < lowest) {
+                    best = addr;
+                    lowest = port;
+                }
+            }
+        }
+        return best;
+    };
+
     // Priority 1: a real TCP address that already contains our WAN IP.
     // This is the happy path: the node is directly reachable at ip:port.
     {
@@ -550,21 +617,7 @@ string IPFS::findPublicAddress(const vector<string>& addresses, const string& ip
         }
         if (!direct.empty()) {
             if (direct.size() == 1) return direct[0];
-            //multiple — pick lowest port
-            string best;
-            int lowest = 65536;
-            regex portRegex("tcp/([0-9]*)/");
-            for (const auto& addr: direct) {
-                smatch match;
-                if (regex_search(addr, match, portRegex)) {
-                    int port = stoi(match[1].str());
-                    if (port < lowest) {
-                        best = addr;
-                        lowest = port;
-                    }
-                }
-            }
-            return best;
+            return pickByPort(direct);
         }
     }
 
@@ -626,7 +679,7 @@ string IPFS::findPublicAddress(const vector<string>& addresses, const string& ip
     if (!relayOther.empty())     return relayOther.front();
 
     // Priority 3: last-resort fabrication (original behavior). Substitute our
-    // WAN IP into a local address. This only works if port 4001 is actually
+    // WAN IP into a local address. This only works if the swarm port is actually
     // forwarded on the user's router; otherwise the server can't dial back.
     vector<string> possible;
     regex constructRegex("^(.*ip[46]/)([^/]*)/(tcp.*$)");
@@ -637,20 +690,7 @@ string IPFS::findPublicAddress(const vector<string>& addresses, const string& ip
         }
     }
     if (possible.size() == 1) return possible[0];
-    string peerId;
-    int lowest = 65536;
-    regex portRegex("tcp/([0-9]*)/");
-    for (const auto& addr: possible) {
-        smatch m;
-        if (regex_search(addr, m, portRegex)) {
-            int port = stoi(m[1].str());
-            if (port < lowest) {
-                peerId = addr;
-                lowest = port;
-            }
-        }
-    }
-    return peerId;
+    return pickByPort(possible);
 }
 
 /**

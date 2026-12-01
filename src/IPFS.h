@@ -144,10 +144,26 @@ public:
     // that is not an IPv4/IPv6 address; "" clears it.
     static bool setPublicIp(const std::string& ip);
     static std::string configuredPublicIp();
+    // ipfsswarmport= / digibyteport= in config.cfg: the ports this node's IPFS swarm and
+    // DigiByte P2P listen on and are forwarded to.  Default 4001 / 12024; only changed (by
+    // setup-digiasset.ps1 -Mode SetPorts) when two nodes share one router.  The port check,
+    // [F]'s announce list and findPublicAddress use these instead of assuming the defaults.
+    static const int DEFAULT_SWARM_PORT = 4001;
+    static const int DEFAULT_DIGIBYTE_PORT = 12024;
+    // Reads a port setting: "" gives defaultPort (valid), 1..65535 gives that port, anything
+    // else gives defaultPort with valid set false so the caller can warn.  Spaces and
+    // surrounding quotes are ignored.
+    static int parsePortSetting(const std::string& value, int defaultPort, bool& valid);
+    // Setters ignore anything outside 1..65535 (returning false) and keep the old value.
+    static bool setSwarmPort(int port);
+    static int swarmPort();
+    static bool setDigiBytePort(int port);
+    static int digiBytePort();
     // Chooses the best multiaddr from the node's advertised addresses that a
     // remote peer can dial: prefers a direct TCP address containing our WAN IP,
     // then a p2p-circuit relay address, then falls back to substituting our IP
-    // into a local address. Picks lowest port when several qualify.
+    // into a local address. When several qualify, prefers the configured swarm
+    // port (swarmPort()), then the lowest port.
     static std::string findPublicAddress(const std::vector<std::string>& addresses, const std::string& ip);
     // Loads IPFS settings from configFile and, unless runStart is false, starts
     // the worker thread.

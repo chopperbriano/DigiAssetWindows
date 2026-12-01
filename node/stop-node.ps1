@@ -25,7 +25,7 @@ param(
     [switch]$Uninstall
 )
 $ErrorActionPreference = "Continue"
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 
 # Elevation (needed to stop SYSTEM tasks / remove firewall rules).
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -49,7 +49,6 @@ function Read-Cfg([string]$path) {
 # Task + firewall names must match what setup-digiasset.ps1 creates (plus the
 # legacy headless task names so an older install is cleaned up too).
 $tasks = "DigiStampNode", "DigiStampWallet", "DigiStampMaintenance", "DigiStampIPFS", "DigiStampDigiByte"
-$rules = "DigiStamp IPFS swarm (TCP 4001)", "DigiStamp IPFS swarm (UDP 4001)", "DigiByte P2P (TCP 12024)"
 
 Write-Host "=== Stopping DigiStamp node stack  (v$ScriptVersion) ===" -ForegroundColor Cyan
 
@@ -57,6 +56,10 @@ Write-Host "=== Stopping DigiStamp node stack  (v$ScriptVersion) ===" -Foregroun
 # DigiByte: ask it to stop cleanly via RPC (a hard kill can corrupt chainstate
 # and force a multi-hour reindex on next start).
 $cfg = Read-Cfg (Join-Path $DigiAssetDir "config.cfg")
+# The ports are in config.cfg when setup-digiasset.ps1 -Mode SetPorts changed them.
+$ipfsPort = if ($cfg["ipfsswarmport"]) { $cfg["ipfsswarmport"] } else { "4001" }
+$dgbPort  = if ($cfg["digibyteport"])  { $cfg["digibyteport"] }  else { "12024" }
+$rules = "DigiStamp IPFS swarm (TCP $ipfsPort)", "DigiStamp IPFS swarm (UDP $ipfsPort)", "DigiByte P2P (TCP $dgbPort)"
 if ($cfg["rpcuser"] -and $cfg["rpcpassword"]) {
     $port = 14022; if ($cfg["rpcport"]) { try { $port=[int]$cfg["rpcport"] } catch {} }
     try {

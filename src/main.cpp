@@ -76,10 +76,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    //make sure only one instance
+    //make sure only one instance: a second node on the machine would fight the first over
+    //chain.db, the RPC/web ports and IPFS.  Easy to hit - the taskbar pin starts this exe
+    //directly while the supervisor may already be running it.  Taken before anything is opened.
+    //Retried for a few seconds so a node restarted the moment the old one exits (supervisor,
+    //update) is not turned away while the old process is still tearing down
     InstanceLock lock("digiasset_core");
-    if (!lock.acquire()) {
-        return 1;
+    if (!lock.acquire(5000)) {
+        if (!lock.heldElsewhere()) return 1; //could not create the lock at all - already said why
+        cout << PRODUCT_NAME << " is already running - this window will close." << endl;
+        InstanceLock::showWindowTitled(PRODUCT_NAME); //the dashboard titles the node's console so
+        this_thread::sleep_for(chrono::seconds(5));
+        return 0;
     }
     std::cout << "Core application running. PID: " << getpid() << std::endl;
 
@@ -230,6 +238,30 @@ int main(int argc, char* argv[]) {
         //a missing log file is not a reason to stop the node
         cout << "Could not open the log file " << config.getString("logpath", "digiasset.log")
              << " - logging to the screen only" << endl;
+    }
+
+    //ipfsswarmport / digibyteport: the ports IPFS's swarm and DigiByte P2P listen on and are
+    //forwarded to (setup-digiasset.ps1 -Mode SetPorts moves them so two nodes can share one
+    //router).  Only read here - the port check, [F] and the address sent to the pool use them
+    {
+        struct PortKey {
+            const char* key;
+            int defaultPort;
+            bool (*set)(int);
+        };
+        for (const PortKey& p: {PortKey{"ipfsswarmport", IPFS::DEFAULT_SWARM_PORT, &IPFS::setSwarmPort},
+                                PortKey{"digibyteport", IPFS::DEFAULT_DIGIBYTE_PORT, &IPFS::setDigiBytePort}}) {
+            std::string value = config.getString(p.key, "");
+            bool valid = true;
+            int port = IPFS::parsePortSetting(value, p.defaultPort, valid);
+            p.set(port);
+            if (!valid) {
+                log->addMessage(std::string(p.key) + "=" + value + " in config.cfg is not a port (1-65535) - ignored, "
+                                "using " + to_string(p.defaultPort), Log::WARNING);
+            } else if (port != p.defaultPort) {
+                log->addMessage(std::string(p.key) + "=" + to_string(port) + " (config.cfg)");
+            }
+        }
     }
 
     //publicip: the IP this node is published at, when outbound traffic leaves from another one.

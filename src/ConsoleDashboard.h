@@ -183,7 +183,7 @@ private:
     // but Kubo's AutoNAT hasn't yet published a direct address in /id)
     std::mutex _ipfsAnnounceMutex;
     bool _ipfsAnnouncedDirectly = false;   // /id lists an address containing our WAN IP
-    bool _ipfsPort4001Open = false;         // ifconfig.co reports 4001 reachable
+    bool _ipfsSwarmPortOpen = false;         // ifconfig.co reports the swarm port reachable
     std::string _ipfsSeenAtOtherIp;         // IPFS seen at a public IP that isn't ours; publicip unset
     bool _ipfsAnnounceChecked = false;      // we've completed at least one check
     bool _ipfsAnnounceFixApplied = false;   // F was pressed; poll aggressively until Kubo catches up

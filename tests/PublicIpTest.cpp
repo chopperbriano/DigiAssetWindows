@@ -85,3 +85,79 @@ TEST(OtherPublicIpv4s, relayAddressesAreNotWhereWeAreSeen) {
     string id = R"({"Addresses":["/ip4/203.0.113.99/tcp/4001/p2p/12D3KooWRelay/p2p-circuit/p2p/S"]})";
     EXPECT_TRUE(ConsoleDashboard::otherPublicIpv4s(id, "198.51.100.7").empty());
 }
+
+// ---- ipfsswarmport= / digibyteport= (two nodes behind one router) ----
+
+namespace {
+    // Each test puts the defaults back so no other test sees a moved port.
+    struct NodePortTest: public ::testing::Test {
+        void TearDown() override {
+            IPFS::setSwarmPort(IPFS::DEFAULT_SWARM_PORT);
+            IPFS::setDigiBytePort(IPFS::DEFAULT_DIGIBYTE_PORT);
+        }
+    };
+}
+
+TEST_F(NodePortTest, defaults) {
+    EXPECT_EQ(IPFS::swarmPort(), 4001);
+    EXPECT_EQ(IPFS::digiBytePort(), 12024);
+}
+
+TEST_F(NodePortTest, parseAcceptsAPortAndDefaultsWhenAbsent) {
+    bool valid = false;
+    EXPECT_EQ(IPFS::parsePortSetting("4002", 4001, valid), 4002);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(IPFS::parsePortSetting(" \"12025\" ", 12024, valid), 12025);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(IPFS::parsePortSetting("1", 4001, valid), 1);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(IPFS::parsePortSetting("65535", 4001, valid), 65535);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(IPFS::parsePortSetting("", 4001, valid), 4001);   //absent: the default, no warning
+    EXPECT_TRUE(valid);
+}
+
+TEST_F(NodePortTest, parseRejectsWhatIsNotAPort) {
+    for (const string& bad: {"0", "65536", "99999999", "-1", "abc", "4001x", "40 01", "4001 # router"}) {
+        bool valid = true;
+        EXPECT_EQ(IPFS::parsePortSetting(bad, 4001, valid), 4001) << bad;
+        EXPECT_FALSE(valid) << bad;
+    }
+}
+
+TEST_F(NodePortTest, settersKeepTheOldValueForAnOutOfRangePort) {
+    ASSERT_TRUE(IPFS::setSwarmPort(4002));
+    EXPECT_FALSE(IPFS::setSwarmPort(0));
+    EXPECT_FALSE(IPFS::setSwarmPort(70000));
+    EXPECT_EQ(IPFS::swarmPort(), 4002);
+    ASSERT_TRUE(IPFS::setDigiBytePort(12025));
+    EXPECT_FALSE(IPFS::setDigiBytePort(-5));
+    EXPECT_EQ(IPFS::digiBytePort(), 12025);
+}
+
+// The second node behind a router listens on 4002: its announced address on that port is
+// the one the pool gets, even though a lower port is also listed for the same IP.
+TEST_F(NodePortTest, directAddressOnTheSwarmPortWinsOverALowerPort) {
+    const string self = "12D3KooWExampleSelfPeerId";
+    vector<string> addrs = {
+            "/ip4/203.0.113.10/tcp/4001/p2p/" + self,
+            "/ip4/203.0.113.10/tcp/4002/p2p/" + self};
+    EXPECT_EQ(IPFS::findPublicAddress(addrs, "203.0.113.10"), "/ip4/203.0.113.10/tcp/4001/p2p/" + self);
+    ASSERT_TRUE(IPFS::setSwarmPort(4002));
+    EXPECT_EQ(IPFS::findPublicAddress(addrs, "203.0.113.10"), "/ip4/203.0.113.10/tcp/4002/p2p/" + self);
+}
+
+// Nothing announced on the WAN IP: the made-up address keeps the swarm port Kubo listens on,
+// never 4001.
+TEST_F(NodePortTest, fabricatedAddressUsesTheSwarmPort) {
+    ASSERT_TRUE(IPFS::setSwarmPort(4002));
+    const string self = "12D3KooWExampleSelfPeerId";
+    vector<string> addrs = {
+            "/ip4/127.0.0.1/tcp/4002/p2p/" + self,
+            "/ip4/192.168.1.21/tcp/4002/p2p/" + self};
+    EXPECT_EQ(IPFS::findPublicAddress(addrs, "198.51.100.7"), "/ip4/198.51.100.7/tcp/4002/p2p/" + self);
+
+    // and with a stray lower-port listener too, the swarm port still wins
+    addrs.push_back("/ip4/192.168.1.21/tcp/1234/p2p/" + self);
+    EXPECT_EQ(IPFS::findPublicAddress(addrs, "198.51.100.7"), "/ip4/198.51.100.7/tcp/4002/p2p/" + self);
+}

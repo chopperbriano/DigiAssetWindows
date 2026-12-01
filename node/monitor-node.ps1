@@ -22,7 +22,7 @@ param(
     [int]$Every = 15
 )
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '1.5.1'
+$ScriptVersion = '1.6.0'
 
 function Read-Cfg([string]$path) {
     $h = @{}
@@ -55,6 +55,9 @@ function Show-Status {
     $cfg = Read-Cfg (Join-Path $Root "config.cfg")
     $rpcUser = $cfg["rpcuser"]; $rpcPass = $cfg["rpcpassword"]
     $rpcPort = 14022; if ($cfg["rpcport"]) { try { $rpcPort = [int]$cfg["rpcport"] } catch {} }
+    # Internet-facing ports: defaults unless setup-digiasset.ps1 -Mode SetPorts changed them.
+    $ipfsPort = 4001;  if ($cfg["ipfsswarmport"]) { try { $ipfsPort = [int]$cfg["ipfsswarmport"] } catch {} }
+    $dgbPort  = 12024; if ($cfg["digibyteport"])  { try { $dgbPort  = [int]$cfg["digibyteport"] } catch {} }
     $ipfsApi = $cfg["ipfspath"]; if (-not $ipfsApi) { $ipfsApi = "http://localhost:5001/api/v0/" }
     if (-not $ipfsApi.EndsWith("/")) { $ipfsApi += "/" }
     # New nodes are configured on the psp2 (DigiStamp) slot; psp1 is the legacy
@@ -105,7 +108,7 @@ function Show-Status {
                 Line "DigiByte version" $thawLvl ("$ver - must be 9.26.6+ before block 24,490,000 (Thaw Day; {0:N0} blocks away)" -f [math]::Max(0, 24490000 - $dgbHeight))
                 $issues += "DigiByte Core $ver predates the Thaw Day rules at block 24,490,000 - the maintenance task updates it to 9.26.7, or re-run the installer."
             }
-            if ($conns -lt 4) { Line "DigiByte peers" "WARN" "$ver, only $conns connection(s)"; $issues += "DigiByte has only $conns peer connection(s) - it can fall behind or follow a stale tip. Check the internet connection / port 12024." }
+            if ($conns -lt 4) { Line "DigiByte peers" "WARN" "$ver, only $conns connection(s)"; $issues += "DigiByte has only $conns peer connection(s) - it can fall behind or follow a stale tip. Check the internet connection / port $dgbPort." }
             else { Line "DigiByte peers" "OK" "$ver, $conns connections" }
         } catch {}
 
@@ -153,7 +156,7 @@ function Show-Status {
         $peers = 0
         try { $sw = Invoke-RestMethod -Uri ($ipfsApi + "swarm/peers") -Method Post -TimeoutSec 6; if ($sw.Peers) { $peers = $sw.Peers.Count } } catch {}
         if ($peers -ge 10) { Line "IPFS Desktop" "OK" ("running, {0} peers" -f $peers) }
-        elseif ($peers -gt 0) { Line "IPFS Desktop" "WARN" ("running, only {0} peers" -f $peers); $issues += "IPFS has only $peers peers - content fetches will be slow or time out. Usually port 4001 isn't reachable." }
+        elseif ($peers -gt 0) { Line "IPFS Desktop" "WARN" ("running, only {0} peers" -f $peers); $issues += "IPFS has only $peers peers - content fetches will be slow or time out. Usually port $ipfsPort isn't reachable." }
         else { Line "IPFS Desktop" "WARN" "running but 0 peers - still connecting to the IPFS network"; $issues += "IPFS has 0 peers - it can't host content yet; usually connects within a few minutes of starting." }
     } catch {
         Line "IPFS Desktop" "FAIL" "API not responding on 5001 (is the IPFS daemon running?)"
@@ -231,11 +234,11 @@ function Show-Status {
     # --- Hosting ports (must accept INBOUND so others can connect to you) ---
     # Local Windows firewall rules (opened by the installer).
     $fwMissing = @()
-    foreach ($r in "DigiStamp IPFS swarm (TCP 4001)","DigiStamp IPFS swarm (UDP 4001)","DigiByte P2P (TCP 12024)") {
+    foreach ($r in "DigiStamp IPFS swarm (TCP $ipfsPort)","DigiStamp IPFS swarm (UDP $ipfsPort)","DigiByte P2P (TCP $dgbPort)") {
         if (-not (Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue)) { $fwMissing += $r }
     }
-    if ($fwMissing.Count -eq 0) { Line "Local firewall" "OK" "hosting ports open (4001 TCP/UDP, 12024 TCP)" }
-    else { Line "Local firewall" "WARN" ("{0} rule(s) missing - re-run the installer" -f $fwMissing.Count); $issues += "Local firewall is missing a hosting rule - re-run setup-digiasset.ps1 to re-open 4001/12024." }
+    if ($fwMissing.Count -eq 0) { Line "Local firewall" "OK" "hosting ports open ($ipfsPort TCP/UDP, $dgbPort TCP)" }
+    else { Line "Local firewall" "WARN" ("{0} rule(s) missing - re-run the installer" -f $fwMissing.Count); $issues += "Local firewall is missing a hosting rule - re-run setup-digiasset.ps1 to re-open $ipfsPort/$dgbPort." }
 
     # The reachability test uses an external service (ifconfig.co). In -Watch mode
     # don't hammer it every refresh (it will rate-limit and then always read "--");
@@ -250,16 +253,16 @@ function Show-Status {
         return $v
     }
 
-    $r4001 = Test-Reach 4001
+    $r4001 = Test-Reach $ipfsPort
     $port4001ok = ($r4001 -eq $true)
-    if ($r4001 -eq $true) { Line "Port 4001 (DigiAsset)" "OK" "reachable - hosting IPFS/DigiAsset content" }
-    elseif ($r4001 -eq $false) { Line "Port 4001 (DigiAsset)" "WARN" "NOT reachable - forward TCP+UDP 4001 on your router"; $issues += "Port 4001 (DigiAsset/IPFS hosting) isn't reachable - forward TCP+UDP 4001 on your router or you may not be verified/paid." }
-    else { Line "Port 4001 (DigiAsset)" "--" "could not run the online test right now" }
+    if ($r4001 -eq $true) { Line "Port $ipfsPort (DigiAsset)" "OK" "reachable - hosting IPFS/DigiAsset content" }
+    elseif ($r4001 -eq $false) { Line "Port $ipfsPort (DigiAsset)" "WARN" "NOT reachable - forward TCP+UDP $ipfsPort on your router"; $issues += "Port $ipfsPort (DigiAsset/IPFS hosting) isn't reachable - forward TCP+UDP $ipfsPort on your router or you may not be verified/paid." }
+    else { Line "Port $ipfsPort (DigiAsset)" "--" "could not run the online test right now" }
 
-    $r12024 = Test-Reach 12024
-    if ($r12024 -eq $true) { Line "Port 12024 (DigiByte)" "OK" "reachable - hosting DigiByte peers" }
-    elseif ($r12024 -eq $false) { Line "Port 12024 (DigiByte)" "WARN" "NOT reachable - forward TCP 12024 on your router (recommended)" }
-    else { Line "Port 12024 (DigiByte)" "--" "could not run the online test right now" }
+    $r12024 = Test-Reach $dgbPort
+    if ($r12024 -eq $true) { Line "Port $dgbPort (DigiByte)" "OK" "reachable - hosting DigiByte peers" }
+    elseif ($r12024 -eq $false) { Line "Port $dgbPort (DigiByte)" "WARN" "NOT reachable - forward TCP $dgbPort on your router (recommended)" }
+    else { Line "Port $dgbPort (DigiByte)" "--" "could not run the online test right now" }
 
     # --- Pool list: is the pool serving its permanent list, and are we pinning it? ---
     # This is what went wrong on 2026-09-26: the pool's front end stayed up (200 on
@@ -301,7 +304,7 @@ function Show-Status {
         $ids = [regex]::Matches($nodesJson, '"id"\s*:\s*"([^"]+)"') | ForEach-Object { BarePeer $_.Groups[1].Value }
         $count = $ids.Count
         if ($myId -and ($ids -contains $myId)) { $poolRegistered = $true; Line "Pool" "OK" ("REGISTERED - you're in ({0} node(s) online)" -f $count) }
-        elseif ($myId) { Line "Pool" "WARN" ("not listed yet ({0} node(s) online)" -f $count); $issues += "Your node isn't in the pool list yet - it registers after DigiByte syncs and port 4001 is open." }
+        elseif ($myId) { Line "Pool" "WARN" ("not listed yet ({0} node(s) online)" -f $count); $issues += "Your node isn't in the pool list yet - it registers after DigiByte syncs and port $ipfsPort is open." }
         else { Line "Pool" "--" ("{0} node(s) online (can't self-check without IPFS)" -f $count) }
     } catch { Line "Pool" "--" "pool /nodes.json unreachable" }
 
@@ -349,12 +352,12 @@ function Show-Status {
     # --- Plain-English "will I get paid?" verdict (the whole point) ---
     Write-Host ""
     if ($poolRegistered -and $port4001ok -and $payoutSet) {
-        Write-Host "PAYOUT READINESS: you're set to be paid - registered with the pool, port 4001 open, and a payout address is set." -ForegroundColor Green
+        Write-Host "PAYOUT READINESS: you're set to be paid - registered with the pool, port $ipfsPort open, and a payout address is set." -ForegroundColor Green
     } else {
         $need = @()
         if (-not $payoutSet)      { $need += 'set your payout address' }
-        if (-not $port4001ok)     { $need += 'forward port 4001 on your router' }
-        if (-not $poolRegistered) { $need += 'get listed in the pool (needs a full sync + port 4001)' }
+        if (-not $port4001ok)     { $need += "forward port $ipfsPort on your router" }
+        if (-not $poolRegistered) { $need += "get listed in the pool (needs a full sync + port $ipfsPort)" }
         Write-Host ("PAYOUT READINESS: not yet - still need to " + ($need -join '; ') + ".") -ForegroundColor Yellow
     }
     Write-Host ""

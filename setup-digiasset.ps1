@@ -74,7 +74,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Service','LaunchNode','Repair')]
+    [ValidateSet('Install','Service','LaunchNode','Repair','SetPorts')]
     [string]$Mode           = 'Install',
     [string]$DigiByteDir    = 'C:\DigiByte',
     [string]$DigiAssetDir   = 'C:\DigiAssetWindows',
@@ -113,7 +113,12 @@ param(
     # -SkipAutologon: don't offer Windows auto-login during install (it is only ever
     # recommended, never forced). Without it the apps start only when someone logs
     # in, so a reboot (Windows Update!) leaves the node down until then.
-    [switch]$SkipAutologon
+    [switch]$SkipAutologon,
+    # -Mode SetPorts (or a fresh install): the IPFS swarm port (default 4001) and the
+    # DigiByte P2P port (default 12024) - e.g. for a second node behind the same router.
+    # 0 = leave it as it is.
+    [int]$IpfsPort = 0,
+    [int]$DigiBytePort = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -126,7 +131,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.38.0'
+$SCRIPT_VERSION = '2.39.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -415,8 +420,235 @@ function New-Password([int]$len = 32) {
     -join ($bytes | ForEach-Object { $chars[$_ % $chars.Count] })
 }
 
-function Test-PortOpen4001 {
-    try { return ((Invoke-RestMethod 'https://ifconfig.co/port/4001' -TimeoutSec 15).reachable -eq $true) }
+# --- Internet-facing ports ---------------------------------------------------
+# IPFS swarm (default 4001, TCP+UDP: what the pool verifies) and DigiByte P2P
+# (default 12024, TCP). -Mode SetPorts changes them, e.g. for two nodes behind one
+# router, and records them in config.cfg as ipfsswarmport / digibyteport - where the
+# firewall rules, the UPnP forward, the port test and the node itself read them.
+function Get-NodePorts {
+    $c = Read-Conf $NodeConfig
+    $p = @{ ipfs = 4001; dgb = 12024 }
+    foreach ($k in @(@('ipfs', 'ipfsswarmport'), @('dgb', 'digibyteport'))) {
+        $v = 0
+        if ([int]::TryParse("$($c[$k[1]])", [ref]$v) -and $v -ge 1 -and $v -le 65535) { $p[$k[0]] = $v }
+    }
+    return $p
+}
+
+function Get-IpfsApi {
+    $api = 'http://127.0.0.1:5001/api/v0/'
+    $cfg = Read-Conf $NodeConfig
+    if ($cfg['ipfspath']) { $api = $cfg['ipfspath']; if (-not $api.EndsWith('/')) { $api += '/' } }
+    return $api
+}
+
+# Set key=value in a key=value file (config.cfg, digibyte.conf), keeping its comments
+# and its permissions. Only top-level lines count: in digibyte.conf a [test] or
+# [regtest] section has its own port=, which must not be touched. Returns $true when
+# the file changed.
+function Set-ConfKey([string]$path, [string]$key, [string]$value) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $hit = $false; $changed = $false; $inSection = $false; $added = $false
+    foreach ($l in @(Get-Content $path)) {
+        if ($l -match '^\s*\[') {
+            if (-not $hit -and -not $added) { $out.Add("$key=$value"); $added = $true; $changed = $true }
+            $inSection = $true
+        }
+        if (-not $inSection -and $l -match ('^\s*' + [regex]::Escape($key) + '\s*=(.*)$')) {
+            if ($hit) { $changed = $true; continue }   # a duplicate: DigiByte would take the first, drop the rest
+            $hit = $true
+            if ($Matches[1].Trim() -ne $value) { $l = "$key=$value"; $changed = $true }
+        }
+        $out.Add($l)
+    }
+    if (-not $hit -and -not $added) { $out.Add("$key=$value"); $changed = $true }
+    if ($changed) { Set-Content -Path $path -Value $out -Encoding ASCII }   # rewrites the same file, so its ACL stays
+    return $changed
+}
+
+function Stop-IpfsDesktop {
+    try { Invoke-RestMethod -Uri ((Get-IpfsApi) + 'shutdown') -Method Post -TimeoutSec 10 | Out-Null } catch {}
+    for ($i = 0; $i -lt 60 -and (Test-ProcRunning 'ipfs'); $i++) { Start-Sleep -Seconds 1 }
+    Get-Process 'IPFS Desktop', 'ipfs' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 15 -and ((Test-ProcRunning 'IPFS Desktop') -or (Test-ProcRunning 'ipfs')); $i++) { Start-Sleep -Seconds 1 }
+}
+
+# Remove this PC's UPnP mappings for the given ports (only ones pointing at us - on a
+# shared router the other node may hold the same external port).
+function Remove-UpnpForward($maps) {
+    $ip = Get-LocalIPv4
+    try {
+        $col = (New-Object -ComObject HNetCfg.NATUPnP).StaticPortMappingCollection
+        if ($null -eq $col) { return }
+        foreach ($m in $maps) {
+            try {
+                $cur = $col.Item($m.port, $m.proto)
+                if ($cur -and $cur.InternalClient -eq $ip) { $col.Remove($m.port, $m.proto); Log ("  UPnP: removed old {0} {1}" -f $m.proto, $m.port) }
+            } catch {}
+        }
+    } catch {}
+}
+
+# Change the IPFS swarm and/or DigiByte P2P port everywhere it lives: IPFS's own config
+# (Swarm, plus Announce/AppendAnnounce if [F] set them), digibyte.conf, config.cfg, the
+# firewall and UPnP - then restart what has to read it (IPFS, DigiByte, the node).
+# 0 = leave that port alone.
+function Set-NodePorts([int]$NewIpfs = 0, [int]$NewDgb = 0) {
+    $cur = Get-NodePorts
+    $dgbCfg = Read-Conf $DgbConf
+    $taken = @{ 5001 = 'the IPFS API'; 8080 = 'the IPFS gateway'; 8090 = 'the web console'; $RpcPort = 'DigiByte RPC'; 14024 = 'the node RPC' }
+    if ($dgbCfg['rpcport']) { try { $taken[[int]$dgbCfg['rpcport']] = 'DigiByte RPC' } catch {} }
+    foreach ($n in @($NewIpfs, $NewDgb) | Where-Object { $_ }) {
+        if ($n -lt 1024 -or $n -gt 65535) { throw "Port $n is out of range - use 1024 to 65535." }
+        if ($taken.ContainsKey($n)) { throw "Port $n is already used by $($taken[$n]) - pick another." }
+    }
+    if ($NewIpfs -and $NewDgb -and $NewIpfs -eq $NewDgb) { throw 'The IPFS and DigiByte ports must differ.' }
+    $oldDgb = 12024; if ($dgbCfg['port']) { try { $oldDgb = [int]$dgbCfg['port'] } catch {} }
+    $ipfsChanged = $false; $dgbChanged = $false; $oldIpfs = $cur.ipfs
+
+    if ($NewIpfs) {
+        if (-not (Test-IpfsUp)) { throw 'IPFS is not running, and its port can only be changed while it is. Start IPFS Desktop, wait a minute, then run this again.' }
+        $api = Get-IpfsApi
+        $swarm = @((Invoke-RestMethod -Uri ($api + 'config?arg=Addresses.Swarm') -Method Post -TimeoutSec 15).Value)
+        $m = $swarm | ForEach-Object { if ("$_" -match '/tcp/(\d+)') { [int]$Matches[1] } } | Select-Object -First 1
+        if ($m) { $oldIpfs = $m }
+        if ($oldIpfs -ne $NewIpfs) {
+            foreach ($key in 'Addresses.Swarm', 'Addresses.Announce', 'Addresses.AppendAnnounce') {
+                $list = @((Invoke-RestMethod -Uri ($api + "config?arg=$key") -Method Post -TimeoutSec 15).Value | Where-Object { $_ })
+                if ($list.Count -eq 0) { continue }
+                $new = @($list | ForEach-Object { "$_" -replace ('/(tcp|udp)/' + $oldIpfs + '(?=/|$)'), ('/$1/' + $NewIpfs) })
+                if (($new -join ' ') -eq ($list -join ' ')) { continue }
+                $json = ConvertTo-Json -InputObject $new -Compress   # -InputObject keeps a 1-item list an array
+                Invoke-RestMethod -Uri ($api + "config?arg=$key&arg=$([Uri]::EscapeDataString($json))&json=true") -Method Post -TimeoutSec 15 | Out-Null
+                Log "  IPFS $key : port $oldIpfs -> $NewIpfs" 'OK'
+            }
+            $ipfsChanged = $true
+        }
+        Set-ConfKey $NodeConfig 'ipfsswarmport' "$NewIpfs" | Out-Null
+    }
+    if ($NewDgb) {
+        if ($oldDgb -ne $NewDgb) {
+            Set-ConfKey $DgbConf 'port' "$NewDgb" | Out-Null
+            Log "  digibyte.conf: port $oldDgb -> $NewDgb" 'OK'
+            $dgbChanged = $true
+        }
+        Set-ConfKey $NodeConfig 'digibyteport' "$NewDgb" | Out-Null
+    }
+    if (-not ($ipfsChanged -or $dgbChanged)) { Log '  ports already set - nothing to change.' 'OK'; return }
+
+    # Firewall: drop the rules named for the old ports, open the new ones.
+    $old = @()
+    if ($ipfsChanged) { $old += "DigiStamp IPFS swarm (TCP $oldIpfs)", "DigiStamp IPFS swarm (UDP $oldIpfs)" }
+    if ($dgbChanged)  { $old += "DigiByte P2P (TCP $oldDgb)" }
+    foreach ($n in $old) { Remove-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue }
+    Ensure-Firewall
+    if (-not $NoUpnp) {
+        $gone = @()
+        if ($ipfsChanged) { $gone += @{ port = $oldIpfs; proto = 'TCP' }, @{ port = $oldIpfs; proto = 'UDP' } }
+        if ($dgbChanged)  { $gone += @{ port = $oldDgb; proto = 'TCP' } }
+        Remove-UpnpForward $gone
+        Invoke-UpnpForward | Out-Null
+    }
+
+    # Restart what reads the ports. The supervisor is paused meanwhile so it doesn't
+    # restart things half way; it brings everything back once the pause is cleared.
+    Log '  restarting what uses the ports (the node, then IPFS / DigiByte)...' 'STEP'
+    $supervised = $false
+    try { $supervised = ((Get-ScheduledTask -TaskName $TaskNode -ErrorAction Stop).State -eq 'Running') } catch {}
+    Set-SupervisorPause 'changing ports'
+    try {
+        Stop-NodeGracefully
+        if ($ipfsChanged) { Stop-IpfsDesktop }
+        if ($dgbChanged)  { Stop-DigiByteGracefully }
+    } finally { Clear-SupervisorPause }
+    if ($supervised) {
+        Log '  the start-up supervisor brings DigiByte, IPFS and the node back within a minute or two.' 'OK'
+    } else {
+        Start-DigiByteWallet | Out-Null
+        Start-IpfsDesktop | Out-Null
+        if (Wait-ForIpfs 180) { Start-Node | Out-Null; Log '  node restarted.' 'OK' }
+        else { Log '  IPFS did not come back within 3 minutes - start IPFS Desktop and the node by hand.' 'WARN' }
+    }
+}
+
+# --- Start-menu folder + taskbar pins -----------------------------------------
+# The three apps in Start > DigiAsset for Windows, and pinned to the taskbar on
+# Windows 11. Windows has no API to pin; the supported way is a taskbar layout file
+# set as the "Start Layout" policy. On Windows 10 the same policy also locks the Start
+# menu, so there only the Start-menu folder is made.
+$AppFolder     = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\DigiAsset for Windows'
+$TaskbarLayout = Join-Path $DigiAssetDir 'taskbar-layout.xml'
+
+function Set-AppShortcuts {
+    try {
+        Ensure-Dir $AppFolder
+        $shell = New-Object -ComObject WScript.Shell
+        $apps = @(
+            @{ name = 'DigiByte Core';         exe = (Get-DigiByteQt);    args = (Get-DgbQtArgs); dir = $DigiByteDir },
+            @{ name = 'IPFS Desktop';          exe = (Get-IpfsDesktopExe); args = '';              dir = '' },
+            @{ name = 'DigiAsset for Windows'; exe = $NodeExe;            args = '';              dir = $DigiAssetDir })
+        $made = @()
+        foreach ($a in $apps) {
+            if (-not $a.exe -or -not (Test-Path $a.exe)) { continue }
+            $path = Join-Path $AppFolder ($a.name + '.lnk')
+            $lnk = $shell.CreateShortcut($path)
+            $dir = if ($a.dir) { $a.dir } else { Split-Path -Parent $a.exe }
+            if ($lnk.TargetPath -eq $a.exe -and $lnk.Arguments -eq $a.args -and $lnk.WorkingDirectory -eq $dir) { $made += $path; continue }
+            $lnk.TargetPath = $a.exe; $lnk.Arguments = $a.args; $lnk.WorkingDirectory = $dir; $lnk.IconLocation = "$($a.exe),0"
+            $lnk.Save()
+            Log "  + Start menu: DigiAsset for Windows > $($a.name)" 'OK'
+            $made += $path
+        }
+        return $made
+    } catch { Log "  (could not create the Start-menu shortcuts: $($_.Exception.Message))" 'WARN'; return @() }
+}
+
+function Set-TaskbarPins($links) {
+    try {
+        $build = [Environment]::OSVersion.Version.Build
+        if ($build -lt 22000) { Log '  taskbar: Windows 10 - not pinned (its pin policy would lock the Start menu). Pin them from Start > DigiAsset for Windows.'; return }
+        if (-not $links -or @($links).Count -eq 0) { return }
+        $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+        $cur = (Get-ItemProperty $pol -Name StartLayoutFile -ErrorAction SilentlyContinue).StartLayoutFile
+        if ($cur -and $cur -ne $TaskbarLayout) { Log "  taskbar: a Start layout policy is already set ($cur) - left alone, apps not pinned." 'WARN'; return }
+        # PinGeneration lets a user unpin for good. Builds without it (before the June
+        # 2025 update) ignore the WHOLE file when it's there, so it is added only where
+        # supported; there an unpinned app comes back at the next sign-in.
+        $ubr = 0; try { $ubr = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR).UBR } catch {}
+        $gen = ($build -ge 26200) -or ($build -eq 26100 -and $ubr -ge 4484) -or ($build -eq 22631 -and $ubr -ge 5549)
+        $attr = if ($gen) { ' PinGeneration="1"' } else { '' }
+        $pins = @($links | ForEach-Object { "        <taskbar:DesktopApp DesktopApplicationLinkPath=`"$([Security.SecurityElement]::Escape($_))`"$attr/>" })
+        $xml = @(
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<!-- Written by DigiAsset for Windows (setup-digiasset.ps1): pins its apps to the taskbar. -->',
+            '<LayoutModificationTemplate xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"',
+            '    xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"',
+            '    xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"',
+            '    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout" Version="1">',
+            '  <CustomTaskbarLayoutCollection>',
+            '    <defaultlayout:TaskbarLayout>',
+            '      <taskbar:TaskbarPinList>') + $pins + @(
+            '      </taskbar:TaskbarPinList>',
+            '    </defaultlayout:TaskbarLayout>',
+            '  </CustomTaskbarLayoutCollection>',
+            '</LayoutModificationTemplate>')
+        $text = ($xml -join "`r`n") + "`r`n"
+        # Rewrite only on a change: Windows re-applies the layout when the file is newer.
+        $old = if (Test-Path $TaskbarLayout) { [IO.File]::ReadAllText($TaskbarLayout) } else { '' }
+        if ($old -ne $text) { [IO.File]::WriteAllText($TaskbarLayout, $text, (New-Object System.Text.UTF8Encoding($false))) }
+        if (-not (Test-Path $pol)) { New-Item $pol -Force | Out-Null }
+        if ($cur -ne $TaskbarLayout -or $old -ne $text) {
+            New-ItemProperty $pol -Name StartLayoutFile -Value $TaskbarLayout -PropertyType ExpandString -Force | Out-Null
+            New-ItemProperty $pol -Name LockedStartLayout -Value 1 -PropertyType DWord -Force | Out-Null
+            Log "  taskbar: $(@($links).Count) app(s) pinned via policy - they appear at the next sign-in (at once on the newest Windows 11)." 'OK'
+        }
+    } catch { Log "  (could not pin the apps to the taskbar: $($_.Exception.Message))" 'WARN' }
+}
+
+function Set-AppPins { Set-TaskbarPins (Set-AppShortcuts) }
+
+function Test-IpfsPortOpen {
+    try { return ((Invoke-RestMethod "https://ifconfig.co/port/$((Get-NodePorts).ipfs)" -TimeoutSec 15).reachable -eq $true) }
     catch { return $null }   # $null = couldn't run the test (don't treat as closed)
 }
 
@@ -600,6 +832,7 @@ function Repair-StartupTasks($state) {
     $left = @()
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
+    Set-AppPins
     $want = @($TaskMaint)
     if ("$($state.startOnLogon)" -ne 'False') { $want += @($TaskWallet, $TaskNode) }
     foreach ($name in $want) {
@@ -627,9 +860,10 @@ function Open-Port($name, $proto, $port) {
     }
 }
 function Ensure-Firewall {
-    Open-Port 'DigiStamp IPFS swarm (TCP 4001)' TCP 4001
-    Open-Port 'DigiStamp IPFS swarm (UDP 4001)' UDP 4001
-    Open-Port 'DigiByte P2P (TCP 12024)'        TCP 12024
+    $p = Get-NodePorts
+    Open-Port "DigiStamp IPFS swarm (TCP $($p.ipfs))" TCP $p.ipfs
+    Open-Port "DigiStamp IPFS swarm (UDP $($p.ipfs))" UDP $p.ipfs
+    Open-Port "DigiByte P2P (TCP $($p.dgb))"        TCP $p.dgb
     # Backstop: the programs are pre-authorized before they are first launched, but
     # re-assert it here so a repair run fixes an install whose rules were removed or
     # whose exe moved. Port rules alone never suppress the per-program popup.
@@ -643,10 +877,11 @@ function Ensure-Firewall {
 function Invoke-UpnpForward {
     $ip = Get-LocalIPv4
     if (-not $ip) { Log '  UPnP: could not determine this PC''s LAN IP - skipping.' 'WARN'; return $false }
+    $p = Get-NodePorts
     $maps = @(
-        @{ port = 4001;  proto = 'TCP'; desc = 'DigiAsset-IPFS' },
-        @{ port = 4001;  proto = 'UDP'; desc = 'DigiAsset-IPFS-QUIC' },
-        @{ port = 12024; proto = 'TCP'; desc = 'DigiByte-P2P' }
+        @{ port = $p.ipfs; proto = 'TCP'; desc = 'DigiAsset-IPFS' },
+        @{ port = $p.ipfs; proto = 'UDP'; desc = 'DigiAsset-IPFS-QUIC' },
+        @{ port = $p.dgb;  proto = 'TCP'; desc = 'DigiByte-P2P' }
     )
     $any = $false
     try {
@@ -1049,9 +1284,7 @@ function Protect-Wallet {
     }
 }
 function Test-IpfsUp {
-    $api = 'http://127.0.0.1:5001/api/v0/'
-    $cfg = Read-Conf $NodeConfig
-    if ($cfg['ipfspath']) { $api = $cfg['ipfspath']; if (-not $api.EndsWith('/')) { $api += '/' } }
+    $api = Get-IpfsApi
     try { Invoke-RestMethod -Uri ($api + 'id') -Method Post -TimeoutSec 8 | Out-Null; return $true } catch { return $false }
 }
 function Test-ProcRunning($name) { return [bool](Get-Process $name -ErrorAction SilentlyContinue) }
@@ -2224,11 +2457,13 @@ function Invoke-Install {
     Write-Host ""
     Write-Host "  On your router, forward these to that local IP:" -ForegroundColor Gray
     Write-Host ""
+    $pre = Get-NodePorts
+    if ($IpfsPort) { $pre.ipfs = $IpfsPort }; if ($DigiBytePort) { $pre.dgb = $DigiBytePort }
     Write-Host "     PORT    PROTOCOL   WHAT IT HOSTS" -ForegroundColor Cyan
-    Write-Host "     4001    TCP        DigiAsset / IPFS   " -ForegroundColor White -NoNewline
+    Write-Host ("     {0,-7} TCP        DigiAsset / IPFS   " -f $pre.ipfs) -ForegroundColor White -NoNewline
     Write-Host "(REQUIRED - how the pool verifies + pays you)" -ForegroundColor Yellow
-    Write-Host "     4001    UDP        DigiAsset / IPFS   (recommended - QUIC, faster peers)" -ForegroundColor White
-    Write-Host "     12024   TCP        DigiByte peers     (recommended - helps host DigiByte)" -ForegroundColor White
+    Write-Host ("     {0,-7} UDP        DigiAsset / IPFS   (recommended - QUIC, faster peers)" -f $pre.ipfs) -ForegroundColor White
+    Write-Host ("     {0,-7} TCP        DigiByte peers     (recommended - helps host DigiByte)" -f $pre.dgb) -ForegroundColor White
     Write-Host ""
     Write-Host "  Do NOT forward 5001, 14022, or 8090 - those must stay PRIVATE (local only)." -ForegroundColor Red
     Write-Host ""
@@ -2402,23 +2637,26 @@ function Invoke-Install {
     Resolve-PayoutAddress      # creates the payout address in that wallet (no prompt)
     Write-NodeConfig $rpc
     Protect-SecretFile $NodeConfig   # config.cfg mirrors the RPC password (B-INST7)
+    if ($IpfsPort -or $DigiBytePort) { Log '  setting the ports you chose...' 'STEP'; Set-NodePorts $IpfsPort $DigiBytePort; Wait-ForIpfs 300 | Out-Null; Wait-ForDigiByteRpc 300 | Out-Null }
     Protect-Wallet             # applies the passphrase collected up front; may restart the wallet + re-wait for RPC
     Start-Node | Out-Null
     Log '  DigiAsset node dashboard started.' 'OK'
+    Set-AppPins   # Start > DigiAsset for Windows, and the taskbar on Windows 11
 
     # 4. Firewall + automatic router forward ---------------------------------
     Step 4 'Opening the local firewall + trying to auto-forward on your router...'
     Ensure-Firewall
-    Log '  local firewall now allows inbound 4001/TCP + 4001/UDP (DigiAsset/IPFS) and 12024/TCP (DigiByte).' 'OK'
+    $ports = Get-NodePorts
+    Log "  local firewall now allows inbound $($ports.ipfs)/TCP + $($ports.ipfs)/UDP (DigiAsset/IPFS) and $($ports.dgb)/TCP (DigiByte)." 'OK'
     if (-not $NoUpnp) {
         Log '  attempting automatic router port-forward (UPnP)...' 'STEP'
         $upnpAny = Invoke-UpnpForward
-        if ($upnpAny) { Log '  UPnP forward attempted - the port 4001 reachability test below confirms it.' 'OK' }
-        else { Log '  UPnP could not map the ports - forward 4001 (+ 12024) on your router manually (see summary).' 'WARN' }
+        if ($upnpAny) { Log "  UPnP forward attempted - the port $($ports.ipfs) reachability test below confirms it." 'OK' }
+        else { Log "  UPnP could not map the ports - forward $($ports.ipfs) (+ $($ports.dgb)) on your router manually (see summary)." 'WARN' }
     } else {
         Log '  You must forward these on your home router - see the summary below.' 'WARN'
     }
-    Log '  why this matters: without an open port 4001, the pool cannot verify you, so you are NOT paid and cannot host for others.'
+    Log "  why this matters: without an open port $($ports.ipfs), the pool cannot verify you, so you are NOT paid and cannot host for others."
 
     # 5. Maintenance task ----------------------------------------------------
     Step 5 'Installing the auto-update + self-heal maintenance task...'
@@ -2477,11 +2715,11 @@ function Invoke-Install {
     Log "  maintenance task '$TaskMaint' registered (boot + every 6h)." 'OK'
 
     # 6. Reachability --------------------------------------------------------
-    Step 6 'Testing whether port 4001 is reachable from the internet...'
+    Step 6 "Testing whether port $($ports.ipfs) is reachable from the internet..."
     Start-Sleep 2
-    $reach = Test-PortOpen4001
-    if ($reach -eq $true) { Log '  SUCCESS: port 4001 is OPEN. You are set to be verified + paid.' 'OK' }
-    elseif ($reach -eq $false) { Log '  Port 4001 is NOT reachable yet - forward it on your router (below), then re-test.' 'WARN' }
+    $reach = Test-IpfsPortOpen
+    if ($reach -eq $true) { Log "  SUCCESS: port $($ports.ipfs) is OPEN. You are set to be verified + paid." 'OK' }
+    elseif ($reach -eq $false) { Log "  Port $($ports.ipfs) is NOT reachable yet - forward it on your router (below), then re-test." 'WARN' }
     # $null = the online test itself could not run; that says nothing about the router.
     else { Log "  Could not run the online port test right now - re-check later with $DigiAssetDir\monitor-node.ps1." 'WARN' }
 
@@ -2629,7 +2867,7 @@ function Invoke-Install {
     Write-Host ' LAST STEP - FORWARD THESE PORTS ON YOUR ROUTER' -ForegroundColor Cyan
     Write-Host '============================================================' -ForegroundColor Cyan
     Write-Host '  Your Windows firewall is ALREADY open. The installer tried UPnP - if the' -ForegroundColor White
-    Write-Host '  port 4001 test earlier did NOT say OPEN, add these on your router MANUALLY:' -ForegroundColor White
+    Write-Host "  port $($ports.ipfs) test earlier did NOT say OPEN, add these on your router MANUALLY:" -ForegroundColor White
     Write-Host ''
     if ($localIp) {
         Write-Host '  Forward them TO this PC:  ' -ForegroundColor Gray -NoNewline
@@ -2637,9 +2875,9 @@ function Invoke-Install {
     } else {
         Write-Host '  Find this PC IP with  ipconfig  (the IPv4 Address) and forward TO it.' -ForegroundColor Gray
     }
-    Write-Host '     TCP 4001    DigiAsset / IPFS hosting  (REQUIRED - the pool verifies + pays you)' -ForegroundColor White
-    Write-Host '     UDP 4001    DigiAsset / IPFS (QUIC)   (recommended - faster peer connections)' -ForegroundColor White
-    Write-Host '     TCP 12024   DigiByte hosting          (recommended - serve DigiByte peers)' -ForegroundColor White
+    Write-Host ("     TCP {0,-6}  DigiAsset / IPFS hosting  (REQUIRED - the pool verifies + pays you)" -f $ports.ipfs) -ForegroundColor White
+    Write-Host ("     UDP {0,-6}  DigiAsset / IPFS (QUIC)   (recommended - faster peer connections)" -f $ports.ipfs) -ForegroundColor White
+    Write-Host ("     TCP {0,-6}  DigiByte hosting          (recommended - serve DigiByte peers)" -f $ports.dgb) -ForegroundColor White
     Write-Host '  Keep 5001 / 14022 / 8090 PRIVATE - never forward them (local-only).' -ForegroundColor Red
     Write-Host '============================================================' -ForegroundColor Cyan
 
@@ -2653,11 +2891,11 @@ function Invoke-Install {
             '',
             '1. FORWARD PORTS ON YOUR ROUTER (needed to be verified and paid)',
             "   Forward to this PC: $(if ($localIp) { $localIp } else { 'run ipconfig, use the IPv4 Address' })",
-            '     TCP 4001   DigiAsset / IPFS hosting   REQUIRED',
-            '     UDP 4001   DigiAsset / IPFS (QUIC)    recommended',
-            '     TCP 12024  DigiByte peers             recommended',
+            ("     TCP {0,-6} DigiAsset / IPFS hosting   REQUIRED" -f $ports.ipfs),
+            ("     UDP {0,-6} DigiAsset / IPFS (QUIC)    recommended" -f $ports.ipfs),
+            ("     TCP {0,-6} DigiByte peers             recommended" -f $ports.dgb),
             '   Never forward 5001, 14022, 14024 or 8090 - those stay private.',
-            "   Port 4001 test at install: $(if ($reach -eq $true) { 'OPEN - nothing to do' } elseif ($reach -eq $false) { 'NOT reachable yet' } else { 'could not run' })",
+            "   Port $($ports.ipfs) test at install: $(if ($reach -eq $true) { 'OPEN - nothing to do' } elseif ($reach -eq $false) { 'NOT reachable yet' } else { 'could not run' })",
             '',
             '2. BACK UP THE WALLET',
             '   Open the DigiByte wallet > File > Backup Wallet... and keep the copy off this PC.',
@@ -2826,12 +3064,47 @@ function Invoke-Repair {
     if (-not (Test-Path $DgbConf)) { throw "$DgbConf not found - nothing to repair on this PC. Run the installer instead." }
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
+    Set-AppPins
     if (Test-Path $InstalledScript) { Update-SelfScript | Out-Null }   # the maintenance task runs the fixed script from now on
     Log 'Repair done.' 'OK'
     Write-Host ''
     Write-Host "  * You can now edit $DgbConf and $NodeConfig in a normal Notepad." -ForegroundColor White
     Write-Host "  * DigiByte opens $DgbData however it is started. If it is open now, close it" -ForegroundColor White
     Write-Host '    (File > Exit) and start it again from the desktop shortcut.' -ForegroundColor White
+    Write-Host '  * DigiByte, IPFS Desktop and the node are in Start > DigiAsset for Windows; on Windows 11' -ForegroundColor White
+    Write-Host '    they are pinned to the taskbar after you sign out and back in.' -ForegroundColor White
+}
+
+# ---------------------------------------------------------------------------
+#  SET PORTS MODE  (change the IPFS swarm / DigiByte P2P port everywhere)
+# ---------------------------------------------------------------------------
+function Invoke-SetPorts {
+    Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Log "----- set ports (script v$SCRIPT_VERSION) -----" 'STEP'
+    if (-not (Test-Path $NodeConfig) -or -not (Test-Path $DgbConf)) { throw 'No DigiAsset for Windows install found on this PC - run the installer first.' }
+    $cur = Get-NodePorts
+    $ipfs = $IpfsPort; $dgb = $DigiBytePort
+    if (-not $ipfs -and -not $dgb) {
+        if (-not [Environment]::UserInteractive) { throw 'Say which port to change: -IpfsPort <n> and/or -DigiBytePort <n>.' }
+        Write-Host ''
+        Write-Host "  Current ports:  IPFS / DigiAsset $($cur.ipfs) (TCP+UDP)   DigiByte $($cur.dgb) (TCP)" -ForegroundColor Cyan
+        Write-Host '  Change them when another node behind the same router already uses these.' -ForegroundColor Gray
+        $a = Read-Host "  New IPFS port   (Enter keeps $($cur.ipfs))"
+        $b = Read-Host "  New DigiByte port (Enter keeps $($cur.dgb))"
+        if ("$a".Trim()) { $ipfs = [int]"$a".Trim() }
+        if ("$b".Trim()) { $dgb  = [int]"$b".Trim() }
+        if (-not $ipfs -and -not $dgb) { Log 'Nothing changed.' 'OK'; return }
+    }
+    Set-NodePorts $ipfs $dgb
+    $p = Get-NodePorts
+    $ip = Get-LocalIPv4
+    Write-Host ''
+    Write-Host '  Now forward these on your router to this PC' -ForegroundColor Cyan -NoNewline
+    Write-Host $(if ($ip) { " ($ip):" } else { ' (ipconfig shows its IPv4 Address):' }) -ForegroundColor Cyan
+    Write-Host ("     TCP + UDP {0,-6} DigiAsset / IPFS   (REQUIRED - how the pool verifies + pays you)" -f $p.ipfs) -ForegroundColor White
+    Write-Host ("     TCP       {0,-6} DigiByte peers     (recommended)" -f $p.dgb) -ForegroundColor White
+    Write-Host '  and remove the forwards for the old ports if they pointed at this PC.' -ForegroundColor Gray
+    Write-Host '  Once the node is back, press [P] in its window to check the ports from outside.' -ForegroundColor Gray
 }
 
 # ---------------------------------------------------------------------------
@@ -2952,8 +3225,8 @@ function Invoke-Service {
         else { Log 'Pool server installed but not running - start it (start-digistamp.ps1).' 'WARN' }
     }
 
-    $reach = Test-PortOpen4001
-    if ($reach -eq $false) { Log 'Port 4001 not reachable from the internet - forward TCP 4001 on your router.' 'WARN' }
+    $reach = Test-IpfsPortOpen
+    if ($reach -eq $false) { Log "Port $((Get-NodePorts).ipfs) not reachable from the internet - forward TCP $((Get-NodePorts).ipfs) on your router." 'WARN' }
 
     # --- 4. Escalate only if something is still broken ---------------------
     if ($problems.Count -gt 0) {
@@ -2970,7 +3243,7 @@ function Invoke-Service {
 # services, and registers scheduled tasks + firewall rules - all need admin.
 # Service mode runs as SYSTEM from the scheduled task, so it is already elevated
 # (this guard only ever triggers for a manual, non-admin Install).
-if ($Mode -in 'Install','Repair' -and -not (Test-Admin)) {
+if ($Mode -in 'Install','Repair','SetPorts' -and -not (Test-Admin)) {
     if ($PSCommandPath) {
         Write-Host 'This installer needs Administrator rights - approve the UAC prompt that appears...' -ForegroundColor Yellow
         # Relaunch elevated, forwarding every argument the user actually passed.
@@ -2992,6 +3265,7 @@ try {
         'Service'    { Invoke-Service }
         'LaunchNode' { Invoke-LaunchNode }
         'Repair'     { Invoke-Repair }
+        'SetPorts'   { Invoke-SetPorts }
         default      { Invoke-Install }
     }
     # The self-elevated install runs in its own window that would otherwise close the
@@ -2999,7 +3273,7 @@ try {
     # snapshot runs for hours and people walk away - they came back to a closed window
     # and had lost the router-port and wallet-backup steps. Wait for Enter instead (the
     # steps are also saved to the desktop, so closing it loses nothing).
-    if ($Mode -in 'Install','Repair' -and [Environment]::UserInteractive) {
+    if ($Mode -in 'Install','Repair','SetPorts' -and [Environment]::UserInteractive) {
         try {
             Write-Host ''
             Read-Host '  All done. Press Enter to close this window' | Out-Null
@@ -3010,7 +3284,7 @@ try {
 } catch {
     Log ("FATAL: $($_.Exception.Message)") 'ERROR'
     if ($Mode -eq 'Service') { Alert "maintenance run failed: $($_.Exception.Message)" }
-    elseif ($Mode -in 'Install','Repair') {
+    elseif ($Mode -in 'Install','Repair','SetPorts') {
         Write-Host "`nSomething went wrong: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "See $LogFile" -ForegroundColor Gray
         Write-Host 'Fix what the message says (for a download error: check the internet connection,' -ForegroundColor White

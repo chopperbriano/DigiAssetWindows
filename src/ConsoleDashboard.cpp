@@ -1142,7 +1142,7 @@ void ConsoleDashboard::render() {
     // [F] is shown ONLY when the fix is actionable right now:
     //   - initial diagnosis completed
     //   - IPFS is not already announcing a direct address
-    //   - port 4001 is externally reachable (otherwise fix would make it worse)
+    //   - the IPFS swarm port is externally reachable (otherwise fix would make it worse)
     //   - the user hasn't already pressed F (in-flight or awaiting restart)
     // Once any of those stops being true, [F] disappears from the help bar.
     bool showFixKey = false;
@@ -1151,7 +1151,7 @@ void ConsoleDashboard::render() {
         showFixKey = _ipfsAnnounceChecked &&
                      !_ipfsAnnouncedDirectly &&
                      !_ipfsAnnounceFixApplied &&
-                     _ipfsPort4001Open;
+                     _ipfsSwarmPortOpen;
     }
     out << ERASE_LINE << DIM << " [Q] Quit  [A] Assets  [P] Ports  [L] Log Level";
     if (showFixKey) {
@@ -1592,7 +1592,8 @@ void ConsoleDashboard::listPoolNodes() {
         log->addMessage("  Self-check: OK - your node IS registered and visible in this pool.");
     } else {
         log->addMessage("  Self-check: your node is NOT listed. Your peerId: " + myId);
-        log->addMessage("    Registration can take a few minutes; forwarding IPFS port 4001 helps.");
+        log->addMessage("    Registration can take a few minutes; forwarding IPFS port " +
+                        std::to_string(IPFS::swarmPort()) + " helps.");
     }
 }
 
@@ -1695,7 +1696,7 @@ namespace {
 /**
  * Background diagnosis of IPFS external reachability. Reads the WAN IP from the
  * web server; checks whether Kubo's /id already announces an address containing
- * that IP; if not, probes whether TCP 4001 is externally reachable. Publishes
+ * that IP; if not, probes whether the TCP swarm port (IPFS::swarmPort) is externally reachable. Publishes
  * the findings and a user-facing hint under _ipfsAnnounceMutex — telling the user
  * to press [F] when the port is open but not announced, that a relay path is
  * fine when the port is closed, or to restart IPFS after a fix was applied. Bails
@@ -1733,7 +1734,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
     }
 
     // Several public IPs: the online probe below tests the address our outbound traffic
-    // leaves from, which is not necessarily where this box is published - its 4001 can
+    // leaves from, which is not necessarily where this box is published - its swarm port can
     // be forwarded to another machine entirely. With publicip set, the operator has named
     // the published IP, so trust it and skip the probe. Without it, if IPFS says peers see
     // it at a different public IP, [F] would announce the wrong one: offer no fix, say why.
@@ -1743,7 +1744,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
     std::vector<std::string> seenAt;
     if (!publicIpSet) seenAt = otherPublicIpv4s(idJson, wanIp); //even when announced: [F] may have announced the wrong one
 
-    // Step 2: if not announced, probe port 4001 externally to see whether
+    // Step 2: if not announced, probe the swarm port externally to see whether
     // fixing is even possible. If the port isn't reachable, setting
     // Addresses.Announce would advertise a dead address.
     bool portOpen = false;
@@ -1751,7 +1752,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
         portOpen = true; //publicip asserts it is forwarded; the probe cannot test it
     } else if (!announced && seenAt.empty()) {
         try {
-            std::string resp = CurlHandler::get("http://ifconfig.co/port/4001", 10000);
+            std::string resp = CurlHandler::get("http://ifconfig.co/port/" + std::to_string(IPFS::swarmPort()), 10000);
             if (resp.find("\"reachable\": true") != std::string::npos ||
                 resp.find("\"reachable\":true") != std::string::npos) {
                 portOpen = true;
@@ -1763,7 +1764,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
 
     std::lock_guard<std::mutex> lock(_ipfsAnnounceMutex);
     _ipfsAnnouncedDirectly = announced;
-    _ipfsPort4001Open = portOpen;
+    _ipfsSwarmPortOpen = portOpen;
     _ipfsSeenAtOtherIp = seenAt.empty() ? std::string() : seenAt[0];
     _ipfsAnnounceChecked = true;
     _lastIpfsAnnounceCheck = std::chrono::steady_clock::now();
@@ -1782,7 +1783,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
     } else if (portOpen && multiIp) {
         _ipfsAnnounceHint = "IPFS isn't announcing publicip " + wanIp + " - press [F] to fix";
     } else if (portOpen) {
-        _ipfsAnnounceHint = "Port 4001 is open but IPFS isn't announcing it - press [F] to fix";
+        _ipfsAnnounceHint = "Port " + std::to_string(IPFS::swarmPort()) + " is open but IPFS isn't announcing it - press [F] to fix";
     } else {
         _ipfsAnnounceHint.clear(); // NAT'd with no port forward — relay path is the right answer
     }
@@ -1790,10 +1791,10 @@ void ConsoleDashboard::checkIpfsAnnounce() {
 
 /**
  * [F] command handler. Sets Kubo's Addresses.Announce to advertise our WAN IP on
- * TCP and QUIC 4001 via the IPFS config HTTP API, so a port-forwarded but not-yet
+ * TCP and QUIC on the swarm port (IPFS::swarmPort) via the IPFS config HTTP API, so a port-forwarded but not-yet
  * -announced node becomes directly dialable. Guards against misuse: aborts if the
  * WAN IP is unknown, diagnosis hasn't run, IPFS already announces directly, or
- * port 4001 isn't reachable. On success it flags _ipfsAnnounceFixApplied so
+ * the swarm port isn't reachable. On success it flags _ipfsAnnounceFixApplied so
  * render() polls aggressively until Kubo (after a manual IPFS Desktop restart)
  * picks up the change. Returns true if the config was set. Runs on a detached
  * thread.
@@ -1829,16 +1830,20 @@ bool ConsoleDashboard::applyIpfsAnnounceFix() {
             log->addMessage("Nothing to fix: IPFS is already announcing a direct address");
             return false;
         }
-        if (!_ipfsPort4001Open) {
-            log->addMessage("Fix aborted: port 4001 is NOT reachable from the internet. "
-                            "Forward TCP 4001 on your router first (press [P] to recheck).",
+        if (!_ipfsSwarmPortOpen) {
+            std::string port = std::to_string(IPFS::swarmPort());
+            log->addMessage("Fix aborted: port " + port + " is NOT reachable from the internet. "
+                            "Forward TCP " + port + " on your router first (press [P] to recheck).",
                             Log::WARNING);
             return false;
         }
     }
 
-    // Build the JSON array argument: ["/ip4/<wan>/tcp/4001","/ip4/<wan>/udp/4001/quic-v1"]
-    std::string jsonArray = "[\"/ip4/" + wanIp + "/tcp/4001\",\"/ip4/" + wanIp + "/udp/4001/quic-v1\"]";
+    // Build the JSON array argument: ["/ip4/<wan>/tcp/<port>","/ip4/<wan>/udp/<port>/quic-v1"]
+    // with the configured swarm port - the one Kubo listens on and the router forwards; the
+    // default 4001 here would publish a port that reaches another box (or nothing)
+    const std::string swarm = std::to_string(IPFS::swarmPort());
+    std::string jsonArray = "[\"/ip4/" + wanIp + "/tcp/" + swarm + "\",\"/ip4/" + wanIp + "/udp/" + swarm + "/quic-v1\"]";
 
     // Build the IPFS config URL: POST .../config?arg=Addresses.Announce&arg=<encoded>&json=true
     std::string apiBase = getIpfsApiBase();
@@ -1993,8 +1998,8 @@ void ConsoleDashboard::printSwarmConnectCommands() {
 // ---- Port checking ----------------------------------------------------------
 
 /**
- * [P] command handler. For each relevant inbound port (IPFS swarm 4001,
- * DigiByte P2P 12024) asks ifconfig.co/port/<n> to attempt an external
+ * [P] command handler. For each relevant inbound port (IPFS swarm, default 4001;
+ * DigiByte P2P, default 12024 - both as configured) asks ifconfig.co/port/<n> to attempt an external
  * TCP connect back to our WAN IP, and logs each as Open/Closed (WARNING when not
  * reachable). Aborts if the external IP is unknown. Runs on a detached thread.
  */
@@ -2021,8 +2026,8 @@ void ConsoleDashboard::checkPorts() {
     std::vector<PortInfo> ports;
     // No Web UI entry: the web server binds 127.0.0.1 only, so an external test
     // of its port always reports Closed - a false warning, and correct as is.
-    ports.push_back({4001, "IPFS Swarm"});
-    ports.push_back({12024, "DigiByte P2P"});
+    ports.push_back({IPFS::swarmPort(), "IPFS Swarm"});
+    ports.push_back({IPFS::digiBytePort(), "DigiByte P2P"});
 
     log->addMessage("--- Port Check (external IP: " + externalIP + ") ---");
 
@@ -2033,8 +2038,9 @@ void ConsoleDashboard::checkPorts() {
         log->addMessage("  Outbound traffic leaves from " + outbound + ", not publicip " + externalIP +
                         ", so the online checker can only test " + outbound + ".", Log::WARNING);
         log->addMessage("  Test the published IP from a machine on ANOTHER network:");
-        log->addMessage("    Test-NetConnection " + externalIP + " -Port 4001");
-        log->addMessage("    Test-NetConnection " + externalIP + " -Port 12024");
+        for (const auto& p : ports) {
+            log->addMessage("    Test-NetConnection " + externalIP + " -Port " + std::to_string(p.port));
+        }
         return;
     }
 
