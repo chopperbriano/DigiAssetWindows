@@ -31,6 +31,9 @@ param(
     # Set for unattended/scheduled runs: any "are you sure?" prompt safe-aborts
     # (throws) instead of blocking forever on Read-Host in a hidden window.
     [switch]$NonInteractive,
+    # Set by publish-snapshot.ps1, which uploads right after: skips the "nothing has
+    # been uploaded - run publish-snapshot" banner, which is only true for a manual run.
+    [switch]$FromPublish,
     [string]$DigiByteDir  = 'C:\DigiByte',
     [string]$DigiAssetDir = 'C:\DigiAssetWindows',
     # The actual DigiByte data directory (the folder containing blocks\ and
@@ -52,7 +55,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '2.9.1'
+$ScriptVersion = '2.9.2'
 
 $NodeExe = Join-Path $DigiAssetDir 'DigiAssetWindows.exe'
 $CliExe  = Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'
@@ -455,18 +458,20 @@ try {
 Say "`n===== Done ($Component) =====" 'Green'
 Say "Output folder: $OutDir" 'White'
 
-# Be blunt about this: make-snapshot only BUILDS files. Running it and walking
-# away used to look like a completed publish, while the live snapshot.json still
-# pointed at the previous snapshot and nobody noticed for days.
-Say "`n*** NOTHING HAS BEEN UPLOADED. These files are still only on this PC. ***" 'Yellow'
-Say "Nodes keep fast-syncing from the PREVIOUS snapshot until you upload them." 'Yellow'
+if (-not $FromPublish) {
+    # Be blunt about this: make-snapshot only BUILDS files. Running it and walking
+    # away used to look like a completed publish, while the live snapshot.json still
+    # pointed at the previous snapshot and nobody noticed for days.
+    Say "`n*** NOTHING HAS BEEN UPLOADED. These files are still only on this PC. ***" 'Yellow'
+    Say "Nodes keep fast-syncing from the PREVIOUS snapshot until you upload them." 'Yellow'
 
-Say "`nEasiest way to finish - one command that uploads, republishes, and verifies:" 'Cyan'
-Say "  .\publish-snapshot.ps1 -SkipBuild" 'White'
-Say "  (-SkipBuild reuses what you just built instead of recompressing it all again)" 'Gray'
+    Say "`nEasiest way to finish - one command that uploads, republishes, and verifies:" 'Cyan'
+    Say "  .\publish-snapshot.ps1 -SkipBuild" 'White'
+    Say "  (-SkipBuild reuses what you just built instead of recompressing it all again)" 'Gray'
 
-Say "`nOr by hand - archives FIRST, snapshot.json LAST:" 'Cyan'
-if ($Component -in 'digibyte','both')  { Say "  upload: digibyte.tar.gz  +  digibyte-part.json" 'Gray' }
-if ($Component -in 'chaindb','both')   { Say "  upload: digiasset-chaindb.tar.gz  +  chaindb-part.json" 'Gray' }
-if ($Component -in 'manifest','both')  { Say "  upload: snapshot.json  (LAST - publishing it first points nodes at files that aren't up yet)" 'Gray' }
-Say "  rclone copy $OutDir\ r2:<your-bucket>/ --progress" 'White'
+    Say "`nOr by hand - archives FIRST, snapshot.json LAST:" 'Cyan'
+    if ($Component -in 'digibyte','both')  { Say "  upload: digibyte.tar.gz  +  digibyte-part.json" 'Gray' }
+    if ($Component -in 'chaindb','both')   { Say "  upload: digiasset-chaindb.tar.gz  +  chaindb-part.json" 'Gray' }
+    if ($Component -in 'manifest','both')  { Say "  upload: snapshot.json  (LAST - publishing it first points nodes at files that aren't up yet)" 'Gray' }
+    Say "  rclone copy $OutDir\ r2:<your-bucket>/ --progress" 'White'
+}

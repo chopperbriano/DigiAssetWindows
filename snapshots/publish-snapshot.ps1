@@ -62,7 +62,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$SCRIPT_VERSION = '1.5.0'
+$SCRIPT_VERSION = '1.5.1'
 function Say($m,$c='Gray'){ Write-Host $m -ForegroundColor $c }
 function Step($n,$m){ Write-Host ''; Write-Host "[$n] $m" -ForegroundColor Cyan }
 $here     = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -212,7 +212,7 @@ Step 1 'Building snapshot archives (stops + restarts DigiByte / the node)'
 # -DataDir through `powershell.exe -File` drops the empty token, so make-snapshot
 # saw "-DataDir" with no value and failed ("Missing an argument for parameter").
 $snapArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$makeSnap,
-              '-Component',$step1Component,'-NonInteractive',
+              '-Component',$step1Component,'-NonInteractive','-FromPublish',
               '-DigiByteDir',$DigiByteDir,'-DigiAssetDir',$DigiAssetDir,'-OutDir',$OutDir,
               '-StartWaitSec',"$StartWaitSec",'-StopWaitSec',"$StopWaitSec")
 if ($DataDir) { $snapArgs += @('-DataDir',$DataDir) }
@@ -257,7 +257,7 @@ if ($NoManifest) {
     Say '    Publish a consistent pair later with:  .\publish-snapshot.ps1 -Component both' 'Yellow'
 } else {
     Step 3 'Rebuilding + uploading snapshot.json'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $makeSnap -Component manifest -NonInteractive -BaseUrl $BaseUrl -OutDir $OutDir
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $makeSnap -Component manifest -NonInteractive -FromPublish -BaseUrl $BaseUrl -OutDir $OutDir
     $manifest = Join-Path $OutDir 'snapshot.json'
     if (-not (Test-Path $manifest)) { throw 'snapshot.json was not produced.' }
     & rclone copyto $manifest "$remote/snapshot.json" --s3-no-check-bucket
