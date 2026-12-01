@@ -55,6 +55,12 @@
         Starts the DigiByte wallet, IPFS Desktop and the node in order and keeps
         all three running for the session.
 
+    -Mode Repair  (one-off, on a node installed by an older version)
+        Applies the DigiByte launch and file-permission fixes now, without
+        waiting for the maintenance run and without updating anything else:
+        digibyte.conf and config.cfg editable by the node's user, DigiByte-Qt
+        opening C:\DigiByte\Data with our settings however it is started.
+
 .USAGE
     Right-click > Run with PowerShell (it will ask for Administrator), or:
       powershell -ExecutionPolicy Bypass -File .\setup-digiasset.ps1
@@ -68,7 +74,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Service','LaunchNode')]
+    [ValidateSet('Install','Service','LaunchNode','Repair')]
     [string]$Mode           = 'Install',
     [string]$DigiByteDir    = 'C:\DigiByte',
     [string]$DigiAssetDir   = 'C:\DigiAssetWindows',
@@ -120,7 +126,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.37.1'
+$SCRIPT_VERSION = '2.38.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -143,7 +149,6 @@ $PoolExe        = Join-Path $DigiAssetDir 'DigiAssetPoolServer.exe'  # present o
 $LegacyIpfsRepo = Join-Path $DigiAssetDir 'ipfs-repo'
 $NodeConfig     = Join-Path $DigiAssetDir 'config.cfg'
 $DgbConf        = Join-Path $DigiByteDir  'digibyte.conf'  # conf lives in C:\DigiByte (NOT in Data)
-$DgbQtArgs      = "-datadir=$DgbData -conf=$DgbConf"     # every DigiByte-Qt launch + shortcut
 $LogDir         = Join-Path $DigiAssetDir 'logs'
 $LogFile        = Join-Path $LogDir       'setup.log'
 $StateFile      = Join-Path $DigiAssetDir 'state\versions.json'
@@ -254,8 +259,105 @@ function Protect-SecretFile($path) {
     try {
         # SIDs (not names) so this holds on non-English Windows:
         #   *S-1-5-18 = SYSTEM, *S-1-5-32-544 = Administrators.
-        icacls $path /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' 2>&1 | Out-Null
+        # Administrators alone was not enough: with UAC an admin's Notepad - and a
+        # DigiByte-Qt opened from a shortcut - run unelevated, so they could neither
+        # save the file nor read it. The node's own user gets Modify; other local
+        # accounts still can't read the RPC password.
+        $grant = @('*S-1-5-18:(F)', '*S-1-5-32-544:(F)')
+        foreach ($sid in (Get-NodeOwnerSids)) { $grant += "*${sid}:(M)" }
+        icacls $path /inheritance:r /grant:r @grant 2>&1 | Out-Null
     } catch { Log "  (could not restrict permissions on $path)" 'WARN' }
+}
+
+# The people who run this node: the account recorded at install, whoever is signed in
+# at the console, and whoever runs this script (unless that is SYSTEM). Local and
+# domain user SIDs only.
+function Get-NodeOwnerSids {
+    $names = @()
+    if (Get-Command Read-State -ErrorAction SilentlyContinue) { try { $names += (Read-State).user } catch {} }
+    try { $names += (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch {}
+    $sids = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    foreach ($n in ($names | Where-Object { $_ })) {
+        try { $sids += ([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
+    }
+    return @($sids | Where-Object { $_ -like 'S-1-5-21-*' } | Select-Object -Unique)
+}
+
+# DigiByte-Qt must find our data folder and settings however it is started: the logon
+# task, a shortcut, or digibyte-qt.exe double-clicked. Started bare, it used
+# %APPDATA%\DigiByte, showed "Welcome" and offered to download the whole chain.
+#   - A digibyte.conf in the data folder that only includes ours: DigiByte reads the
+#     data folder's conf by itself, so a launch with just -datadir gets our settings.
+#   - Every user's DigiByte-Qt "strDataDir" set to our data folder, which is what a
+#     launch with no -datadir at all uses.
+# With that file in place, launches pass -datadir only: -conf pointing at another file
+# than the data folder's own is a startup error ("digibyte.conf ... is ignored").
+function Get-DgbQtArgs {
+    if (Test-Path (Join-Path $DgbData 'digibyte.conf')) { return "-datadir=$DgbData" }
+    return "-datadir=$DgbData -conf=$DgbConf"
+}
+
+function Ensure-DataDirConf {
+    if (-not (Test-Path $DgbConf)) { return }
+    $stub = Join-Path $DgbData 'digibyte.conf'
+    if (Test-Path $stub) {
+        $txt = Get-Content $stub -Raw -ErrorAction SilentlyContinue
+        if ($txt -notmatch '(?m)^\s*includeconf\s*=') { Log "  note: $stub is a full config of its own, so DigiByte uses it and NOT $DgbConf." 'WARN' }
+        return
+    }
+    try {
+        Ensure-Dir $DgbData
+        Set-Content -Path $stub -Encoding ASCII -Value @(
+            '# DigiByte reads this file because it is in its data folder. It only points at the',
+            "# real settings - edit $DgbConf (not this file), then restart DigiByte.",
+            '# Written by DigiAsset for Windows, so DigiByte gets them however it is started.',
+            "includeconf=$DgbConf")
+        Log "  + $stub (includeconf=$DgbConf)" 'OK'
+    } catch { Log "  (could not write $stub : $($_.Exception.Message))" 'WARN' }
+}
+
+function Set-DigiByteQtDataDir {
+    if (-not (Test-Path $DgbData)) { return }
+    foreach ($h in @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' })) {
+        try {
+            $k = "Registry::HKEY_USERS\$($h.PSChildName)\Software\DigiByte\DigiByte-Qt"
+            $cur = (Get-ItemProperty $k -Name strDataDir -ErrorAction SilentlyContinue).strDataDir
+            if ($cur -eq $DgbData) { continue }
+            if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }   # only when missing: -Force on an existing key wipes its values
+            Set-ItemProperty $k -Name strDataDir -Value $DgbData
+            $who = try { ([Security.Principal.SecurityIdentifier]$h.PSChildName).Translate([Security.Principal.NTAccount]).Value } catch { $h.PSChildName }
+            if ($cur) { Log "  DigiByte-Qt data folder for $who : $cur -> $DgbData (the old folder is no longer used and can be deleted)" 'OK' }
+            else      { Log "  DigiByte-Qt data folder for $who : $DgbData" 'OK' }
+        } catch { Log "  (could not set the DigiByte-Qt data folder for $($h.PSChildName): $($_.Exception.Message))" 'WARN' }
+    }
+}
+
+# Start-up tasks registered before the data folder had its own digibyte.conf start
+# DigiByte with -conf=<ours>, which that file now makes a startup error. Drop it.
+function Update-DigiByteTaskArgs {
+    if (-not (Test-Path (Join-Path $DgbData 'digibyte.conf'))) { return }
+    $pat = '\s+-conf=(["'']?)' + [regex]::Escape($DgbConf) + '\1'
+    foreach ($t in @(Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue)) {
+        $acts = @($t.Actions); $hit = $false
+        foreach ($a in $acts) {
+            if ("$($a.Execute) $($a.Arguments)" -notmatch 'digibyte') { continue }
+            $new = $a.Arguments -replace $pat, ''
+            if ($new -ne $a.Arguments) { $a.Arguments = $new; $hit = $true }
+        }
+        if (-not $hit) { continue }
+        try { Set-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Action $acts -ErrorAction Stop | Out-Null; Log "  start-up task '$($t.TaskName)' now starts DigiByte with -datadir only." 'OK' }
+        catch { Log "  (could not update start-up task '$($t.TaskName)': $($_.Exception.Message))" 'WARN' }
+    }
+}
+
+# Everything above, for a new install and (from maintenance / -Mode Repair) for one
+# installed before it existed.
+function Repair-DigiByteLaunch {
+    Protect-SecretFile $DgbConf
+    Ensure-DataDirConf
+    Set-DigiByteQtDataDir
+    Update-DigiByteTaskArgs
+    Set-DigiByteShortcuts
 }
 
 # Is $latest strictly newer than $current? Numeric compare when both parse as
@@ -496,7 +598,8 @@ function Request-Autologon {
 # that is). Returns a list of problems it could not fix.
 function Repair-StartupTasks($state) {
     $left = @()
-    Set-DigiByteShortcuts
+    Repair-DigiByteLaunch
+    Protect-SecretFile $NodeConfig
     $want = @($TaskMaint)
     if ("$($state.startOnLogon)" -ne 'False') { $want += @($TaskWallet, $TaskNode) }
     foreach ($name in $want) {
@@ -510,7 +613,7 @@ function Repair-StartupTasks($state) {
         if (-not $state.user) { $left += "start-up task '$name' is missing - re-run the installer to recreate it."; continue }
         try {
             if ($name -eq $TaskNode) { Register-NodeLaunchTask $state.user }
-            else { Register-GuardedLogonTask $TaskWallet (Get-DigiByteQt) $DigiByteDir 'digibyte-qt' "-datadir=$DgbData -conf=$DgbConf" $state.user }
+            else { Register-GuardedLogonTask $TaskWallet (Get-DigiByteQt) $DigiByteDir 'digibyte-qt' (Get-DgbQtArgs) $state.user }
             Log "start-up task '$name' was missing - recreated for $($state.user)." 'WARN'
         } catch { $left += "could not recreate start-up task '$name': $($_.Exception.Message)" }
     }
@@ -1126,9 +1229,7 @@ function Set-DigiByteShortcuts {
     try {
         $qt = Get-DigiByteQt
         if (-not (Test-Path $qt)) { return }
-        # A digibyte.conf inside the datadir (a hand-built box) is read by DigiByte itself;
-        # -conf pointing at ours as well would be a startup error, so leave -conf off then.
-        $want  = if (Test-Path (Join-Path $DgbData 'digibyte.conf')) { "-datadir=$DgbData" } else { $DgbQtArgs }
+        $want  = Get-DgbQtArgs
         $shell = New-Object -ComObject WScript.Shell
         $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop")
         foreach ($p in (Get-ChildItem (Split-Path -Parent $env:PUBLIC) -Directory -ErrorAction SilentlyContinue)) {
@@ -1224,7 +1325,7 @@ function Start-DigiByte {
     if (-not (Test-Path $dgb)) { return $false }
     Add-ProgramAllowRule 'DigiByte (digibyted)' $dgb
     if (-not (Test-ProcRunning 'digibyted')) {
-        Start-Process $dgb -ArgumentList "-datadir=`"$DgbData`" -conf=`"$DgbConf`"" -WindowStyle Hidden
+        Start-Process $dgb -ArgumentList (Get-DgbQtArgs) -WindowStyle Hidden
     }
     return $true
 }
@@ -1246,7 +1347,7 @@ function Start-DigiByteWallet {
         # one datadir; only one may hold it). Via RPC `stop` - a hard kill can
         # corrupt chainstate and force a multi-hour reindex; kill is the fallback.
         if (Test-ProcRunning 'digibyted') { Stop-DigiByteGracefully }
-        Start-Process $qt -ArgumentList "-datadir=$DgbData -conf=$DgbConf"   # neither path has spaces
+        Start-Process $qt -ArgumentList (Get-DgbQtArgs)   # neither path has spaces
     }
     return $true
 }
@@ -1820,8 +1921,8 @@ function Write-NodeConfig($rpc) {
     $lines = @(
         '# =============================================================================',
         '# DigiAsset for Windows - node configuration (config.cfg)',
-        '#   Written by setup-digiasset.ps1. Safe to edit by hand - open Notepad with',
-        '#   "Run as administrator" (this file is limited to Administrators). Lines starting with',
+        '#   Written by setup-digiasset.ps1. Safe to edit by hand in Notepad (only you and',
+        '#   Administrators can open it - it holds the RPC password). Lines starting with',
         '#   # are comments. Restart the node (DigiAssetWindows.exe) after any change.',
         '# =============================================================================',
         '',
@@ -2250,9 +2351,9 @@ function Invoke-Install {
     $rpc = Write-DigiByteConf
     Protect-SecretFile $DgbConf   # digibyte.conf holds the RPC password (B-INST7)
     Restore-Snapshot   # fast-sync: extract pre-synced blockchain + chain.db before first launch (fresh install only)
+    Repair-DigiByteLaunch   # data-folder conf, Qt's data folder, shortcuts - before the first launch
     if (Get-ScheduledTask -TaskName $TaskDigiByte -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $TaskDigiByte -Confirm:$false }  # drop legacy headless task
-    if (-not $NoStartOnLogon) { Register-GuardedLogonTask $TaskWallet (Get-DigiByteQt) $DigiByteDir 'digibyte-qt' "-datadir=$DgbData -conf=$DgbConf" }
-    Set-DigiByteShortcuts
+    if (-not $NoStartOnLogon) { Register-GuardedLogonTask $TaskWallet (Get-DigiByteQt) $DigiByteDir 'digibyte-qt' (Get-DgbQtArgs) }
     Start-DigiByteWallet | Out-Null
     Log '  DigiByte wallet (GUI) running + opens at every logon. Blockchain syncs in the background.' 'OK'
     Log '  what this does: runs a FULL DigiByte node - validates + relays the blockchain for the whole network, not just your wallet.'
@@ -2473,9 +2574,7 @@ function Invoke-Install {
     Write-Host ''
     Write-Host 'YOUR SETTINGS (all in one documented file; edit then restart the node):' -ForegroundColor Cyan
     Write-Host "  * Config file : $NodeConfig" -ForegroundColor Gray
-    # Protect-SecretFile limits it to SYSTEM + Administrators (it holds the RPC password),
-    # so a normal Notepad gets "Access denied".
-    Write-Host '                  (to edit: right-click Notepad > Run as administrator, then File > Open.' -ForegroundColor DarkGray
+    Write-Host '                  (to edit: open it in Notepad - only you and Administrators can.' -ForegroundColor DarkGray
     Write-Host '                   Every setting has a # comment explaining it. Restart the node after.)' -ForegroundColor DarkGray
     Write-Host "  * Pool joined : $PoolServer   (key: psp2server - DigiStamp Pool)" -ForegroundColor Gray
     Write-Host "  * Payout addr : $(if ($PayoutAddress) { $PayoutAddress } else { '(pending - created automatically)' })   (key: psp2payout; change with -PayoutAddress)" -ForegroundColor Gray
@@ -2574,7 +2673,7 @@ function Invoke-Install {
             '   Updates install themselves (every 6 hours and at boot).',
             '',
             '5. SETTINGS',
-            "   $NodeConfig - open Notepad with 'Run as administrator' to edit; restart the node after.",
+            "   $NodeConfig - edit it in Notepad; restart the node after.",
             "   Install log: $LogFile"
         )
         $nsFile = Join-Path $desk 'DigiAsset - next steps.txt'
@@ -2719,6 +2818,23 @@ function Invoke-LaunchNode {
 }
 
 # ---------------------------------------------------------------------------
+#  REPAIR MODE  (a node installed before a fix: apply it now, change nothing else)
+# ---------------------------------------------------------------------------
+function Invoke-Repair {
+    Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Log "----- repair (script v$SCRIPT_VERSION) -----" 'STEP'
+    if (-not (Test-Path $DgbConf)) { throw "$DgbConf not found - nothing to repair on this PC. Run the installer instead." }
+    Repair-DigiByteLaunch
+    Protect-SecretFile $NodeConfig
+    if (Test-Path $InstalledScript) { Update-SelfScript | Out-Null }   # the maintenance task runs the fixed script from now on
+    Log 'Repair done.' 'OK'
+    Write-Host ''
+    Write-Host "  * You can now edit $DgbConf and $NodeConfig in a normal Notepad." -ForegroundColor White
+    Write-Host "  * DigiByte opens $DgbData however it is started. If it is open now, close it" -ForegroundColor White
+    Write-Host '    (File > Exit) and start it again from the desktop shortcut.' -ForegroundColor White
+}
+
+# ---------------------------------------------------------------------------
 #  SERVICE MODE  (update + health + aggressive self-heal, non-interactive)
 # ---------------------------------------------------------------------------
 function Invoke-Service {
@@ -2854,7 +2970,7 @@ function Invoke-Service {
 # services, and registers scheduled tasks + firewall rules - all need admin.
 # Service mode runs as SYSTEM from the scheduled task, so it is already elevated
 # (this guard only ever triggers for a manual, non-admin Install).
-if ($Mode -eq 'Install' -and -not (Test-Admin)) {
+if ($Mode -in 'Install','Repair' -and -not (Test-Admin)) {
     if ($PSCommandPath) {
         Write-Host 'This installer needs Administrator rights - approve the UAC prompt that appears...' -ForegroundColor Yellow
         # Relaunch elevated, forwarding every argument the user actually passed.
@@ -2875,6 +2991,7 @@ try {
     switch ($Mode) {
         'Service'    { Invoke-Service }
         'LaunchNode' { Invoke-LaunchNode }
+        'Repair'     { Invoke-Repair }
         default      { Invoke-Install }
     }
     # The self-elevated install runs in its own window that would otherwise close the
@@ -2882,7 +2999,7 @@ try {
     # snapshot runs for hours and people walk away - they came back to a closed window
     # and had lost the router-port and wallet-backup steps. Wait for Enter instead (the
     # steps are also saved to the desktop, so closing it loses nothing).
-    if ($Mode -eq 'Install' -and [Environment]::UserInteractive) {
+    if ($Mode -in 'Install','Repair' -and [Environment]::UserInteractive) {
         try {
             Write-Host ''
             Read-Host '  All done. Press Enter to close this window' | Out-Null
@@ -2893,7 +3010,7 @@ try {
 } catch {
     Log ("FATAL: $($_.Exception.Message)") 'ERROR'
     if ($Mode -eq 'Service') { Alert "maintenance run failed: $($_.Exception.Message)" }
-    elseif ($Mode -eq 'Install') {
+    elseif ($Mode -in 'Install','Repair') {
         Write-Host "`nSomething went wrong: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "See $LogFile" -ForegroundColor Gray
         Write-Host 'Fix what the message says (for a download error: check the internet connection,' -ForegroundColor White

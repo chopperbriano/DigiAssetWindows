@@ -73,6 +73,16 @@ and wallet, backs the wallet up first, and stops DigiByte cleanly before replaci
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1"
 ```
 
+**Fix DigiByte settings and permissions only** — for a node installed before setup
+2.38.0. Use it when `digibyte.conf` or `config.cfg` won't save in Notepad, or when
+DigiByte-Qt shows a "Welcome" screen and offers to download the whole blockchain.
+It changes nothing else, and the maintenance task applies the same fix within 6 hours
+anyway:
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
+```
+
 **Health check** — DigiByte version and whether it agrees with the network, DigiAsset
 sync, IPFS, the pool, port 4001, auto-start. Saves the latest copy next to the node,
 then runs it (add `-Watch` to keep it refreshing):
@@ -88,8 +98,9 @@ both updaters, memory watch) without running anything:
 $b='https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/node'; 'monitor-node.ps1','stop-node.ps1','update-node.ps1','update-binaries.ps1','memwatch.ps1' | % { iwr "$b/$_" -OutFile "C:\DigiAssetWindows\$_" -UseBasicParsing }
 ```
 
-`config.cfg` and `digibyte.conf` are locked to Administrators. To edit one, open
-Notepad with **Run as administrator**, then open the file.
+`config.cfg` and `digibyte.conf` can be opened only by you (the account the node runs
+under) and Administrators, because they hold the RPC password. Edit them in Notepad.
+Edit `C:\DigiByte\digibyte.conf`: the `digibyte.conf` in `C:\DigiByte\Data` only points at it.
 
 ### Snapshot box: refresh the snapshot scripts
 

@@ -20,6 +20,36 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Scripts after win.149 — DigiByte opens its own data folder however it is started; its conf can be edited
+
+- **DigiByte-Qt gets `C:\DigiByte\Data` and our settings however it is started**
+  (`setup-digiasset.ps1` 2.38.0, `install-digibyte.ps1` 1.8.0). Opened without `-datadir`, for
+  example `digibyte-qt.exe` double-clicked or a shortcut the fixer had not reached, DigiByte-Qt used
+  `%APPDATA%\DigiByte`, showed "Welcome" and offered to download the whole blockchain. Two changes:
+  - `C:\DigiByte\Data\digibyte.conf` now holds only `includeconf=C:\DigiByte\digibyte.conf`.
+    DigiByte reads the conf in its data folder by itself, so a launch with just `-datadir` gets
+    our settings. Checked on 9.26.7: the included file's settings and RPC port take effect.
+  - Every signed-in user's DigiByte-Qt data folder (`HKCU\Software\DigiByte\DigiByte-Qt\strDataDir`)
+    is set to `C:\DigiByte\Data`. A launch with no arguments at all uses that folder.
+
+  With that file in place, every launch passes `-datadir` only: the logon task, the shortcuts and
+  the installer's own launches. `-conf` pointing at a file other than the data folder's own is a
+  startup error in DigiByte ("digibyte.conf ... is ignored"), so existing start-up tasks that
+  still pass it are rewritten. A `digibyte.conf` already in `Data` that is a full config of its
+  own (a hand-built box) is left alone and logged.
+- **`digibyte.conf` and `config.cfg` can be edited by the node's user.** They were limited to
+  SYSTEM and Administrators. Under UAC, an administrator's Notepad and a DigiByte-Qt opened from a
+  shortcut both run unelevated, so the file could not be saved, and DigiByte-Qt could not read
+  it. The node's user gets Modify: the account recorded at install, whoever is signed in, and the
+  installer's user. Other local accounts still cannot read the RPC password.
+- **Existing nodes get both fixes from the maintenance run** (every 6 hours and at boot), or at
+  once with `setup-digiasset.ps1 -Mode Repair`, which applies only these fixes.
+- **Snapshot scripts pass `-conf` only when the data folder has no `digibyte.conf`**
+  (`make-snapshot.ps1` 2.9.3, `snapshot-digibyte-datadir.ps1` 1.0.2). 2.9.1 always passed it, which
+  stopped DigiByte from starting on a box with a conf in both places.
+- **`publish-snapshot.ps1` no longer prints "NOTHING HAS BEEN UPLOADED"** in the middle of a publish
+  (1.5.1). That banner from `make-snapshot.ps1` is for a manual build only.
+
 ## 0.3.3-win.149 — publicip for multi-IP boxes; IPFS drops retried; [C] clears the log files; DigiByte-Qt shortcuts
 
 - **Installer: DigiByte-Qt shortcuts point at `C:\DigiByte\Data`** (`setup-digiasset.ps1` 2.37.0,

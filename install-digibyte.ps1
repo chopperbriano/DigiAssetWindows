@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.7.1'
+$SCRIPT_VERSION = '1.8.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -88,7 +88,7 @@ $DataDirExplicit = -not [string]::IsNullOrWhiteSpace($DataDir)
 if (-not $DataDirExplicit) { $DataDir = Join-Path $DigiByteDir 'Data' }
 
 $DgbConf   = Join-Path $DigiByteDir 'digibyte.conf'   # conf lives beside Data, not inside it
-$DgbQtArgs = "-datadir=$DataDir -conf=$DgbConf"   # every DigiByte-Qt launch + shortcut
+$DgbData   = $DataDir   # same name as in setup-digiasset.ps1, for the shared DigiByte-launch helpers
 $LogDir    = Join-Path $DigiByteDir 'logs'
 $LogFile   = Join-Path $LogDir      'install-digibyte.log'
 $Tmp       = Join-Path $env:TEMP    'digibyte-install'
@@ -166,8 +166,105 @@ function Protect-SecretFile($path) {
     try {
         # SIDs (not names) so this holds on non-English Windows:
         #   *S-1-5-18 = SYSTEM, *S-1-5-32-544 = Administrators.
-        icacls $path /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' 2>&1 | Out-Null
+        # Administrators alone was not enough: with UAC an admin's Notepad - and a
+        # DigiByte-Qt opened from a shortcut - run unelevated, so they could neither
+        # save the file nor read it. The node's own user gets Modify; other local
+        # accounts still can't read the RPC password.
+        $grant = @('*S-1-5-18:(F)', '*S-1-5-32-544:(F)')
+        foreach ($sid in (Get-NodeOwnerSids)) { $grant += "*${sid}:(M)" }
+        icacls $path /inheritance:r /grant:r @grant 2>&1 | Out-Null
     } catch { Log "  (could not restrict permissions on $path)" 'WARN' }
+}
+
+# The people who run this node: the account recorded at install, whoever is signed in
+# at the console, and whoever runs this script (unless that is SYSTEM). Local and
+# domain user SIDs only.
+function Get-NodeOwnerSids {
+    $names = @()
+    if (Get-Command Read-State -ErrorAction SilentlyContinue) { try { $names += (Read-State).user } catch {} }
+    try { $names += (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch {}
+    $sids = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    foreach ($n in ($names | Where-Object { $_ })) {
+        try { $sids += ([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
+    }
+    return @($sids | Where-Object { $_ -like 'S-1-5-21-*' } | Select-Object -Unique)
+}
+
+# DigiByte-Qt must find our data folder and settings however it is started: the logon
+# task, a shortcut, or digibyte-qt.exe double-clicked. Started bare, it used
+# %APPDATA%\DigiByte, showed "Welcome" and offered to download the whole chain.
+#   - A digibyte.conf in the data folder that only includes ours: DigiByte reads the
+#     data folder's conf by itself, so a launch with just -datadir gets our settings.
+#   - Every user's DigiByte-Qt "strDataDir" set to our data folder, which is what a
+#     launch with no -datadir at all uses.
+# With that file in place, launches pass -datadir only: -conf pointing at another file
+# than the data folder's own is a startup error ("digibyte.conf ... is ignored").
+function Get-DgbQtArgs {
+    if (Test-Path (Join-Path $DgbData 'digibyte.conf')) { return "-datadir=$DgbData" }
+    return "-datadir=$DgbData -conf=$DgbConf"
+}
+
+function Ensure-DataDirConf {
+    if (-not (Test-Path $DgbConf)) { return }
+    $stub = Join-Path $DgbData 'digibyte.conf'
+    if (Test-Path $stub) {
+        $txt = Get-Content $stub -Raw -ErrorAction SilentlyContinue
+        if ($txt -notmatch '(?m)^\s*includeconf\s*=') { Log "  note: $stub is a full config of its own, so DigiByte uses it and NOT $DgbConf." 'WARN' }
+        return
+    }
+    try {
+        Ensure-Dir $DgbData
+        Set-Content -Path $stub -Encoding ASCII -Value @(
+            '# DigiByte reads this file because it is in its data folder. It only points at the',
+            "# real settings - edit $DgbConf (not this file), then restart DigiByte.",
+            '# Written by DigiAsset for Windows, so DigiByte gets them however it is started.',
+            "includeconf=$DgbConf")
+        Log "  + $stub (includeconf=$DgbConf)" 'OK'
+    } catch { Log "  (could not write $stub : $($_.Exception.Message))" 'WARN' }
+}
+
+function Set-DigiByteQtDataDir {
+    if (-not (Test-Path $DgbData)) { return }
+    foreach ($h in @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' })) {
+        try {
+            $k = "Registry::HKEY_USERS\$($h.PSChildName)\Software\DigiByte\DigiByte-Qt"
+            $cur = (Get-ItemProperty $k -Name strDataDir -ErrorAction SilentlyContinue).strDataDir
+            if ($cur -eq $DgbData) { continue }
+            if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }   # only when missing: -Force on an existing key wipes its values
+            Set-ItemProperty $k -Name strDataDir -Value $DgbData
+            $who = try { ([Security.Principal.SecurityIdentifier]$h.PSChildName).Translate([Security.Principal.NTAccount]).Value } catch { $h.PSChildName }
+            if ($cur) { Log "  DigiByte-Qt data folder for $who : $cur -> $DgbData (the old folder is no longer used and can be deleted)" 'OK' }
+            else      { Log "  DigiByte-Qt data folder for $who : $DgbData" 'OK' }
+        } catch { Log "  (could not set the DigiByte-Qt data folder for $($h.PSChildName): $($_.Exception.Message))" 'WARN' }
+    }
+}
+
+# Start-up tasks registered before the data folder had its own digibyte.conf start
+# DigiByte with -conf=<ours>, which that file now makes a startup error. Drop it.
+function Update-DigiByteTaskArgs {
+    if (-not (Test-Path (Join-Path $DgbData 'digibyte.conf'))) { return }
+    $pat = '\s+-conf=(["'']?)' + [regex]::Escape($DgbConf) + '\1'
+    foreach ($t in @(Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue)) {
+        $acts = @($t.Actions); $hit = $false
+        foreach ($a in $acts) {
+            if ("$($a.Execute) $($a.Arguments)" -notmatch 'digibyte') { continue }
+            $new = $a.Arguments -replace $pat, ''
+            if ($new -ne $a.Arguments) { $a.Arguments = $new; $hit = $true }
+        }
+        if (-not $hit) { continue }
+        try { Set-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Action $acts -ErrorAction Stop | Out-Null; Log "  start-up task '$($t.TaskName)' now starts DigiByte with -datadir only." 'OK' }
+        catch { Log "  (could not update start-up task '$($t.TaskName)': $($_.Exception.Message))" 'WARN' }
+    }
+}
+
+# Everything above, for a new install and (from maintenance / -Mode Repair) for one
+# installed before it existed.
+function Repair-DigiByteLaunch {
+    Protect-SecretFile $DgbConf
+    Ensure-DataDirConf
+    Set-DigiByteQtDataDir
+    Update-DigiByteTaskArgs
+    Set-DigiByteShortcuts
 }
 
 # Parse a "key=value" config file into a hashtable (ignores comments/blanks).
@@ -366,9 +463,7 @@ function Set-DigiByteShortcuts {
     try {
         $qt = Get-DigiByteQt
         if (-not (Test-Path $qt)) { return }
-        # A digibyte.conf inside the datadir (a hand-built box) is read by DigiByte itself;
-        # -conf pointing at ours as well would be a startup error, so leave -conf off then.
-        $want  = if (Test-Path (Join-Path $DataDir 'digibyte.conf')) { "-datadir=$DataDir" } else { $DgbQtArgs }
+        $want  = Get-DgbQtArgs
         $shell = New-Object -ComObject WScript.Shell
         $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop")
         foreach ($p in (Get-ChildItem (Split-Path -Parent $env:PUBLIC) -Directory -ErrorAction SilentlyContinue)) {
@@ -775,7 +870,7 @@ function Start-DigiByteWallet {
         if (-not (Test-Path $dgb)) { return $false }
         Add-ProgramAllowRule 'DigiByte (digibyted)' $dgb
         if (-not (Test-ProcRunning 'digibyted')) {
-            Start-Process $dgb -ArgumentList "-datadir=`"$DataDir`" -conf=`"$DgbConf`"" -WindowStyle Hidden
+            Start-Process $dgb -ArgumentList (Get-DgbQtArgs) -WindowStyle Hidden
         }
         return $true
     }
@@ -796,7 +891,7 @@ function Start-DigiByteWallet {
                 for ($w = 0; $w -lt 15 -and (Test-ProcRunning 'digibyted'); $w++) { Start-Sleep -Seconds 1 }
             }
         }
-        Start-Process $qt -ArgumentList "-datadir=$DataDir -conf=$DgbConf"   # paths validated space-free
+        Start-Process $qt -ArgumentList (Get-DgbQtArgs)   # paths validated space-free
     }
     return $true
 }
@@ -805,7 +900,7 @@ function Start-DigiByteWallet {
 function Register-LogonTask {
     $exe      = if ($Headless) { Get-Digibyted } else { Get-DigiByteQt }
     $procName = if ($Headless) { 'digibyted' } else { 'digibyte-qt' }
-    $arguments = "-datadir=$DataDir -conf=$DgbConf"   # arg must be space-free (no quotes)
+    $arguments = Get-DgbQtArgs   # arg must be space-free (no quotes)
     $guard = "if (-not (Get-Process '$procName' -ErrorAction SilentlyContinue)) { Start-Process -FilePath '$exe' -WorkingDirectory '$DigiByteDir' -ArgumentList '$arguments' }"
     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-WindowStyle Hidden -ExecutionPolicy Bypass -Command `"$guard`""
     $t = New-ScheduledTaskTrigger -AtLogOn
@@ -1037,7 +1132,7 @@ else         { $upnpOk = Invoke-UpnpForward }
 
 # --- 5. Start ---------------------------------------------------------------
 Step 5 'Starting DigiByte...'
-Set-DigiByteShortcuts
+Repair-DigiByteLaunch
 if (-not $NoStartOnLogon) {
     Register-LogonTask
     Log "  + registered '$TaskWallet' - DigiByte starts automatically at logon." 'OK'
