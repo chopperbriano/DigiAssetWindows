@@ -59,7 +59,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 
 function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 function Confirm-OrAbort($prompt) {
@@ -87,6 +87,9 @@ if (-not $DataDir) {
     else   { $DataDir = Join-Path $DigiByteDir 'data' }
 }
 $DgbConf = if (Test-Path (Join-Path $DigiByteDir 'digibyte.conf')) { Join-Path $DigiByteDir 'digibyte.conf' } else { Join-Path $DataDir 'digibyte.conf' }
+# -conf only when the datadir has no digibyte.conf of its own: with one there, DigiByte reads
+# it by itself, and pointing -conf at a different file is a startup error that leaves it down.
+$DgbArgs = if (Test-Path (Join-Path $DataDir 'digibyte.conf')) { "-datadir=`"$DataDir`"" } else { "-datadir=`"$DataDir`" -conf=`"$DgbConf`"" }
 Say "Data dir : $DataDir" 'White'
 
 # ---- small conf reader + RPC + clean-stop helpers --------------------------
@@ -192,10 +195,10 @@ if ($Mode -eq 'Snapshot') {
     # restart the source node
     if ($wasDaemon) {
         $exe = Get-DgbExe 'digibyted.exe'
-        if ($exe) { Say "Restarting digibyted..." 'Cyan'; Start-Process $exe -ArgumentList "-datadir=`"$DataDir`" -conf=`"$DgbConf`"" -WindowStyle Hidden }
+        if ($exe) { Say "Restarting digibyted..." 'Cyan'; Start-Process $exe -ArgumentList $DgbArgs -WindowStyle Hidden }
     } elseif ($wasQt) {
         $exe = Get-DgbExe 'digibyte-qt.exe'
-        if ($exe) { Say "Reopening DigiByte-Qt..." 'Cyan'; Start-Process $exe -ArgumentList "-datadir=`"$DataDir`" -conf=`"$DgbConf`"" }
+        if ($exe) { Say "Reopening DigiByte-Qt..." 'Cyan'; Start-Process $exe -ArgumentList $DgbArgs }
     }
     Say "`n===== Snapshot done =====" 'Green'
     Say "Copy BOTH files to each target box (or a share), then run: -Mode Restore -Archive <path>" 'White'

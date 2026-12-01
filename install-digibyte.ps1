@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.7.0'
+$SCRIPT_VERSION = '1.7.1'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -366,7 +366,9 @@ function Set-DigiByteShortcuts {
     try {
         $qt = Get-DigiByteQt
         if (-not (Test-Path $qt)) { return }
-        $want  = $DgbQtArgs
+        # A digibyte.conf inside the datadir (a hand-built box) is read by DigiByte itself;
+        # -conf pointing at ours as well would be a startup error, so leave -conf off then.
+        $want  = if (Test-Path (Join-Path $DataDir 'digibyte.conf')) { "-datadir=$DataDir" } else { $DgbQtArgs }
         $shell = New-Object -ComObject WScript.Shell
         $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop")
         foreach ($p in (Get-ChildItem (Split-Path -Parent $env:PUBLIC) -Directory -ErrorAction SilentlyContinue)) {

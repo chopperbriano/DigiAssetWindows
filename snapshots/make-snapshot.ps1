@@ -55,7 +55,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '2.9.2'
+$ScriptVersion = '2.9.3'
 
 $NodeExe = Join-Path $DigiAssetDir 'DigiAssetWindows.exe'
 $CliExe  = Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'
@@ -120,6 +120,10 @@ $DgbData = $DataDir
 # Our layout keeps digibyte.conf in C:\DigiByte (parent of Data); a stock install
 # keeps it in the datadir. Prefer the parent, fall back to the datadir.
 $DgbConf = if (Test-Path (Join-Path $DigiByteDir 'digibyte.conf')) { Join-Path $DigiByteDir 'digibyte.conf' } else { Join-Path $DgbData 'digibyte.conf' }
+# Arguments DigiByte-Qt is reopened with. -conf only when the datadir has no digibyte.conf of
+# its own: with one there, DigiByte reads it by itself, and pointing -conf at a different file
+# is a startup error ("digibyte.conf ... is ignored") that leaves DigiByte down.
+$DgbQtArgs = if (Test-Path (Join-Path $DgbData 'digibyte.conf')) { "-datadir=`"$DgbData`"" } else { "-datadir=`"$DgbData`" -conf=`"$DgbConf`"" }
 Say "=== Make DigiAsset fast-sync snapshot ($Component)  (v$ScriptVersion) ===" 'Cyan'
 if ($Component -ne 'manifest' -and -not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) { throw "tar.exe not found (needs Windows 10 1803+ / Windows 11)." }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -215,7 +219,7 @@ function New-DigiByteArchive {
     Write-Utf8NoBom (Join-Path $OutDir 'digibyte-part.json') ($part|ConvertTo-Json)
     Say "  + digibyte-part.json" 'Green'
     if ($running -and $qtPath) {
-        Say "Reopening DigiByte..." 'Cyan'; Start-Process $qtPath -ArgumentList "-datadir=`"$DgbData`" -conf=`"$DgbConf`""   # -conf: C:\DigiByte keeps it outside Data; without it RPC is off
+        Say "Reopening DigiByte..." 'Cyan'; Start-Process $qtPath -ArgumentList $DgbQtArgs
         # Wait (up to -StartWaitSec) for DigiByte to finish loading and answer RPC
         # before moving on: the chain.db step that follows needs the DigiAsset node
         # to be answering, and the node can't until DigiByte is back. RPC returns

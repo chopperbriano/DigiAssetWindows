@@ -120,7 +120,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.37.0'
+$SCRIPT_VERSION = '2.37.1'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -1126,7 +1126,9 @@ function Set-DigiByteShortcuts {
     try {
         $qt = Get-DigiByteQt
         if (-not (Test-Path $qt)) { return }
-        $want  = $DgbQtArgs
+        # A digibyte.conf inside the datadir (a hand-built box) is read by DigiByte itself;
+        # -conf pointing at ours as well would be a startup error, so leave -conf off then.
+        $want  = if (Test-Path (Join-Path $DgbData 'digibyte.conf')) { "-datadir=$DgbData" } else { $DgbQtArgs }
         $shell = New-Object -ComObject WScript.Shell
         $roots = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs", "$env:PUBLIC\Desktop")
         foreach ($p in (Get-ChildItem (Split-Path -Parent $env:PUBLIC) -Directory -ErrorAction SilentlyContinue)) {
