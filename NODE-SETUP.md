@@ -103,6 +103,9 @@ pool verify you and pay you — forward these to your PC's local IP:
 | 4001 | UDP | Recommended | DigiAsset / IPFS (QUIC — faster peer connections) |
 | 12024 | TCP | Recommended | DigiByte — lets you serve DigiByte peers |
 
+If you changed the ports (see [Changing the ports](#changing-the-ports)), forward
+those instead. The monitor and the `P` key in the app show the ports in use.
+
 **Do NOT forward 5001, 14022, or 8090** — those are local-only (IPFS API,
 DigiByte RPC, and the node's web UI) and must stay private.
 
@@ -156,6 +159,34 @@ the binaries and the web console in, and restarts it.
 start-up tasks): re-run the one-line install. It keeps your config, payout address
 and wallet.
 
+**Fix settings and permissions only**: use this when `digibyte.conf` or `config.cfg`
+won't save, when the DigiByte wallet shows a **Welcome** screen offering to download
+the whole blockchain, or to add the Start-menu shortcuts and taskbar pins. Close the
+DigiByte wallet first (click **Cancel** on the Welcome screen). It changes nothing
+else:
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
+```
+
+The pins show up after you sign out and back in (Windows 11). Windows Settings may
+then say "Some settings are managed by your organization"; that is how Windows
+labels the pin setting.
+
+### Changing the ports
+
+Two nodes behind one router can't both use 4001 and 12024. Update the node first
+(above), then run this; it asks for the new ports:
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode SetPorts
+```
+
+It updates IPFS, `digibyte.conf`, `config.cfg`, the Windows firewall and UPnP,
+restarts IPFS, DigiByte and the node, and tells you what to forward on the router.
+**Don't edit `port=` in `digibyte.conf` by hand** — that changes only one of the
+five places the port lives.
+
 **Memory check** (only if you suspect a leak; run once fully synced):
 
 ```powershell
@@ -168,10 +199,12 @@ filling).
 
 ## Editing the config
 
-You normally never edit files by hand. If you must, `config.cfg`
-(`C:\DigiAssetWindows`) and `digibyte.conf` (`C:\DigiByte`) are locked to
-Administrators: open **Notepad with Run as administrator**, then *File > Open* the
-file. Every `config.cfg` key is documented in [example.cfg](example.cfg).
+You normally never edit files by hand (to change ports, use
+[Changing the ports](#changing-the-ports)). If you must, `config.cfg`
+(`C:\DigiAssetWindows`) and `digibyte.conf` (`C:\DigiByte`) can be edited in
+Notepad by the Windows user the node was installed for; other users are kept out
+because the files hold the RPC password. Restart DigiByte / the node after a change.
+Every `config.cfg` key is documented in [example.cfg](example.cfg).
 
 ## What "working" looks like
 
@@ -238,7 +271,9 @@ if you want them gone too.
   yet (check with `monitor-node.ps1`), or it isn't open — open the DigiByte wallet.
 - **Apps didn't come back after a reboot:** they open at **logon**, so either log
   in, or turn on auto-login (see [above](#auto-start--running-it-unattended)).
-- **"Access denied" saving `config.cfg` or `digibyte.conf`:** open Notepad with
-  **Run as administrator** (see [Editing the config](#editing-the-config)).
+- **"Access denied" saving `config.cfg` or `digibyte.conf`, or the DigiByte wallet
+  shows a "Welcome" screen:** run the **Fix settings and permissions only** line
+  (see [Keeping it updated](#keeping-it-updated)). Click **Cancel** on the Welcome
+  screen — don't let it start a new blockchain download.
 - **PowerShell blocked / "cannot be loaded":** make sure you opened PowerShell
   **as Administrator**; the one-liner already passes `-ExecutionPolicy Bypass`.

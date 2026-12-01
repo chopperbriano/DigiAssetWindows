@@ -29,6 +29,10 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
   you and pays you.
 - **Walk away.** It installs DigiByte Core, IPFS Desktop and the node, fast-syncs
   from the published snapshot, and keeps itself updated.
+- The three apps go in **Start > DigiAsset for Windows**. On Windows 11 they are also
+  pinned to the taskbar from your next sign-in.
+- Another node behind the same router already uses 4001? Add `-IpfsPort 4002
+  -DigiBytePort 12025` (any free ports) to the end of the line, and forward those instead.
 
 Your node joins the **DigiStamp pool** (`pool.digistamp.co`) on its own. You don't
 run a pool. Full walkthrough: **[NODE-SETUP.md](NODE-SETUP.md)**.
@@ -74,10 +78,12 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
 ```
 
 **Fix DigiByte settings and permissions only** — for a node installed before setup
-2.38.0. Use it when `digibyte.conf` or `config.cfg` won't save in Notepad, or when
-DigiByte-Qt shows a "Welcome" screen and offers to download the whole blockchain.
-It changes nothing else, and the maintenance task applies the same fix within 6 hours
-anyway:
+2.39.0. Use it when `digibyte.conf` or `config.cfg` won't save in Notepad, when
+DigiByte-Qt shows a "Welcome" screen and offers to download the whole blockchain, or
+to get the Start-menu shortcuts and taskbar pins (they appear after you sign out and
+back in). Close the DigiByte wallet first; if the Welcome screen is showing, click
+**Cancel**. It changes nothing else, and the maintenance task applies the same fix
+within 6 hours anyway:
 
 ```powershell
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
@@ -89,6 +95,8 @@ already uses them. The script asks for the new ports (or pass `-IpfsPort 4002
 -DigiBytePort 12025`). It updates IPFS, `digibyte.conf`, `config.cfg`, the firewall and
 UPnP, then restarts IPFS, DigiByte and the node. Afterwards, forward the new ports on the
 router. Run it after updating the node to win.150 or later; older nodes still assume 4001.
+Don't change `port=` in `digibyte.conf` by hand: the ports are also held by IPFS,
+`config.cfg`, the firewall and UPnP, and this keeps them all in step.
 
 ```powershell
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode SetPorts
