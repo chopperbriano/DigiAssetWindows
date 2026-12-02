@@ -131,7 +131,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.41.0'
+$SCRIPT_VERSION = '2.42.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -623,22 +623,64 @@ function Set-NetworkFootprint {
 function Restart-NodeServices([bool]$ipfs, [bool]$dgb, [string]$why) {
     if (-not ($ipfs -or $dgb)) { return }
     Log '  restarting the node, then IPFS / DigiByte, so they use the new settings...' 'STEP'
-    $supervised = $false
-    try { $supervised = ((Get-ScheduledTask -TaskName $TaskNode -ErrorAction Stop).State -eq 'Running') } catch {}
     Set-SupervisorPause $why
     try {
         Stop-NodeGracefully
         if ($ipfs) { Stop-IpfsDesktop }
         if ($dgb)  { Stop-DigiByteGracefully }
+    } catch { Clear-SupervisorPause; throw }
+    Confirm-NodeStack | Out-Null   # starts them again and clears the pause
+}
+
+# Make sure DigiByte, IPFS Desktop and the node are all running before a mode finishes,
+# and say so. DigiByte can take many minutes to start - it loads and checks its block
+# index (some 25 million blocks) before RPC answers, longer on an old PC or a hard disk
+# - so its progress is shown instead of the window looking hung, and each step is
+# logged with the time it took. The supervisor is paused meanwhile so it can't start a
+# second copy of anything. Returns $true when all three are up.
+function Confirm-NodeStack([int]$dgbWaitMin = 30) {
+    Log '  making sure DigiByte, IPFS and the node are running...' 'STEP'
+    Set-SupervisorPause 'starting DigiByte, IPFS and the node'
+    try {
+        if (-not (Test-ProcRunning 'digibyte-qt') -and -not (Test-ProcRunning 'digibyted')) { Log '  starting DigiByte...'; Start-DigiByteWallet | Out-Null }
+        if (-not (Test-ProcRunning 'IPFS Desktop')) { Log '  starting IPFS Desktop...'; Start-IpfsDesktop | Out-Null }
+        if (-not (Wait-ForIpfs 300)) { Log '  IPFS did not answer within 5 minutes.' 'WARN' }
+
+        $t0 = Get-Date; $stepStart = $t0; $last = ''; $restarted = $false; $nextNote = 2
+        $state = Get-DigiByteState
+        while ($state -ne 'ready' -and ((Get-Date) - $t0).TotalMinutes -lt $dgbWaitMin) {
+            if ($state -eq 'not running' -and -not $restarted) {   # closed, or it stopped while starting
+                Log '  DigiByte is not running - starting it.' 'WARN'; Start-DigiByteWallet | Out-Null; $restarted = $true
+            }
+            if ($state -ne $last) {
+                if ($last) { Log ("    ({0} took {1:N0}s)" -f $last, ((Get-Date) - $stepStart).TotalSeconds) }
+                Log "  DigiByte is starting: $state"; $last = $state; $stepStart = Get-Date
+            }
+            $mins = ((Get-Date) - $t0).TotalMinutes
+            if ($mins -ge $nextNote) { Log ("  ...still starting ({0:N0} min so far: {1}). This is normal on a large chain or an older PC." -f $mins, $state); $nextNote += 2 }
+            Start-Sleep -Seconds 5
+            $state = Get-DigiByteState
+        }
+        if ($last) { Log ("    ({0} took {1:N0}s)" -f $last, ((Get-Date) - $stepStart).TotalSeconds) }
+        if ($state -eq 'ready') {
+            if ($last) { Log ("  DigiByte is ready (start-up took {0:N0} min)." -f ((Get-Date) - $t0).TotalMinutes) 'OK' }
+        } else {
+            Log "  DigiByte still not ready after $dgbWaitMin min ($state) - starting the node anyway; it waits for DigiByte." 'WARN'
+        }
+
+        if (-not (Test-ProcRunning 'DigiAssetWindows')) {
+            Log '  starting the DigiAsset node...'
+            Start-Node | Out-Null
+            Start-Sleep -Seconds 10   # long enough to see it didn't exit straight away
+        }
     } finally { Clear-SupervisorPause }
-    if ($supervised) {
-        Log '  the start-up supervisor brings DigiByte, IPFS and the node back within a minute or two.' 'OK'
-    } else {
-        Start-DigiByteWallet | Out-Null
-        Start-IpfsDesktop | Out-Null
-        if (Wait-ForIpfs 180) { Start-Node | Out-Null; Log '  node restarted.' 'OK' }
-        else { Log '  IPFS did not come back within 3 minutes - start IPFS Desktop and the node by hand.' 'WARN' }
-    }
+
+    $dgbState = Get-DigiByteState; $ipfsUp = Test-IpfsUp; $nodeUp = Test-ProcRunning 'DigiAssetWindows'
+    Log ("  DigiByte: {0}   IPFS: {1}   DigiAsset node: {2}" -f $dgbState, $(if ($ipfsUp) { 'running' } else { 'NOT answering' }), $(if ($nodeUp) { 'running' } else { 'NOT running' })) $(if ($dgbState -eq 'ready' -and $ipfsUp -and $nodeUp) { 'OK' } else { 'WARN' })
+    if (-not $nodeUp) { Log "  The node is not running - open it from Start > DigiAsset for Windows; its window shows why it stopped." 'WARN' }
+    if (-not $ipfsUp) { Log '  IPFS is not answering - open IPFS Desktop from Start > DigiAsset for Windows.' 'WARN' }
+    if ($dgbState -eq 'not running') { Log '  DigiByte is not running - open DigiByte Core from Start > DigiAsset for Windows.' 'WARN' }
+    return ($dgbState -eq 'ready' -and $ipfsUp -and $nodeUp)
 }
 
 # --- Start-menu folder + taskbar pins -----------------------------------------
@@ -1064,6 +1106,31 @@ function Get-DigiByteProgress {
         return [double]$r.result.verificationprogress
     } catch { return $null }
 }
+# What DigiByte is doing right now: 'ready', 'not running', 'not answering yet' (running,
+# RPC not open yet), or its own start-up step - until start-up is finished RPC answers
+# error -28 with "Loading block index...", "Verifying blocks...", "Loading wallet..." etc.
+function Get-DigiByteState {
+    if (-not (Test-ProcRunning 'digibyte-qt') -and -not (Test-ProcRunning 'digibyted')) { return 'not running' }
+    $cfg = Read-Conf $DgbConf
+    $port = $RpcPort; if ($cfg['rpcport']) { try { $port = [int]$cfg['rpcport'] } catch {} }
+    try {
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($cfg['rpcuser']):$($cfg['rpcpassword'])"))
+        Invoke-RestMethod -Uri "http://127.0.0.1:$port" -Method Post -ContentType 'text/plain' `
+            -Headers @{ Authorization = "Basic $b64" } -TimeoutSec 8 `
+            -Body '{"jsonrpc":"1.0","id":"m","method":"getblockchaininfo","params":[]}' | Out-Null
+        return 'ready'
+    } catch {
+        $body = "$($_.ErrorDetails.Message)"
+        if (-not $body) {
+            try { $body = (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd() } catch {}
+        }
+        $msg = $null
+        try { $msg = ($body | ConvertFrom-Json).error.message } catch {}
+        if ($msg) { return ($msg -replace '\u2026', '...').Trim() }
+        return 'not answering yet'
+    }
+}
+
 # Generic DigiByte RPC call - returns the parsed .result (throws on failure).
 function Invoke-DgbRpc([string]$method, [string]$paramsJson = '[]') {
     $cfg = Read-Conf $DgbConf
@@ -2794,6 +2861,8 @@ function Invoke-Install {
     Register-MaintenanceTask
     Log "  maintenance task '$TaskMaint' registered (boot + every 6h)." 'OK'
 
+    Confirm-NodeStack | Out-Null   # everything up before the reachability test and the summary
+
     # 6. Reachability --------------------------------------------------------
     Step 6 "Testing whether port $($ports.ipfs) is reachable from the internet..."
     Start-Sleep 2
@@ -3146,8 +3215,9 @@ function Invoke-Repair {
     Protect-SecretFile $NodeConfig
     Set-AppPins
     $fp = Set-NetworkFootprint
-    Restart-NodeServices $fp.ipfs $fp.dgb 'lighter network settings'
     if (Test-Path $InstalledScript) { Update-SelfScript | Out-Null }   # the maintenance task runs the fixed script from now on
+    if ($fp.ipfs -or $fp.dgb) { Restart-NodeServices $fp.ipfs $fp.dgb 'lighter network settings' }
+    else { Confirm-NodeStack | Out-Null }
     Log 'Repair done.' 'OK'
     Write-Host ''
     Write-Host "  * You can now edit $DgbConf and $NodeConfig in a normal Notepad." -ForegroundColor White
@@ -3179,7 +3249,8 @@ function Invoke-SetPorts {
         if ("$b".Trim()) { $dgb  = [int]"$b".Trim() }
         if (-not $ipfs -and -not $dgb) { Log 'Nothing changed.' 'OK'; return }
     }
-    Set-NodePorts $ipfs $dgb
+    Set-NodePorts $ipfs $dgb   # restarts (and confirms) what reads a changed port
+    if (-not (Test-ProcRunning 'DigiAssetWindows') -or -not (Test-IpfsUp) -or (Get-DigiByteState) -ne 'ready') { Confirm-NodeStack | Out-Null }
     $p = Get-NodePorts
     $ip = Get-LocalIPv4
     Write-Host ''

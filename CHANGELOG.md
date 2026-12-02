@@ -20,8 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Scripts after win.151 — DigiByte lighter still (setup 2.41.0, install-digibyte 1.10.0)
+## Scripts after win.151 — DigiByte lighter still; every mode ends with everything running (setup 2.42.0, install-digibyte 1.10.0)
 
+- **Install, `-Mode Repair` and `-Mode SetPorts` finish with DigiByte, IPFS and the node all
+  running**, and print one line saying so (or what is not, and how to open it). Before, a
+  restart was handed to the start-up supervisor, which brings things back in its own time,
+  and Repair didn't check at all. The supervisor is paused while the script starts things,
+  so the two can't both start DigiByte.
+- **DigiByte's start-up progress is shown.** It loads and checks its block index (about 25
+  million blocks) before RPC answers - many minutes on an older PC or a hard disk - and the
+  window used to look hung meanwhile. The script now shows DigiByte's own step ("Loading
+  block index...", "Verifying blocks...", "Loading wallet...") and logs how long each took
+  to setup.log, waiting up to 30 minutes.
 - **DigiByte `maxconnections=32`** (was 125 in setup 2.40.0, 400 before). DigiByte always
   makes its own 10 outbound connections, so the node follows the chain just as well; only
   the slots for other nodes to connect in shrink.
