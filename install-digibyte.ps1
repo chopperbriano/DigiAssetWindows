@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.9.0'
+$SCRIPT_VERSION = '1.10.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -582,7 +582,7 @@ function Write-DigiByteConf {
         upnp='1'; natpmp='1'
         prune='0'; txindex='1'
         blocksonly='0'; persistmempool='1'; maxmempool='1024'; mempoolexpiry='336'; datacarrier='1'
-        maxconnections='125'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
+        maxconnections='32'; maxuploadtarget='5000'; dbcache="$dbcache"; par='0'; disablewallet='0'
         digidollar='1'
         rpcport="$RpcPort"; rpcbind='127.0.0.1'; rpcallowip='127.0.0.1'; rpcthreads='16'; rpcworkqueue='128'
         rest='0'; logtimestamps='1'; logips='0'; shrinkdebugfile='1'
@@ -651,10 +651,13 @@ mempoolexpiry=336
 datacarrier=1
 
 # --- Peers / bandwidth -------------------------------------------------------
-# 125 (DigiByte's own default): plenty to serve the network, and well inside what a
-# home router can track alongside IPFS. 400 filled some routers' connection tables.
-maxconnections=125
-maxuploadtarget=0
+# DigiByte always makes its own 10 outbound connections, so 32 costs this node nothing
+# in how well it follows the chain; the rest are slots for others to connect in. Light
+# on old PCs and home routers (400 filled some routers' connection tables).
+maxconnections=32
+# MB a day of OLD blocks served to peers syncing from scratch - one of those can saturate
+# a home upload link for hours. New blocks and transactions are always relayed.
+maxuploadtarget=5000
 
 # --- Performance -------------------------------------------------------------
 # dbcache auto-sized to 25% of RAM (capped 8192 MB). par=0 auto-detects cores.

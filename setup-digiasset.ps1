@@ -131,7 +131,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.40.0'
+$SCRIPT_VERSION = '2.41.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -568,16 +568,23 @@ function Set-NodePorts([int]$NewIpfs = 0, [int]$NewDgb = 0) {
 #             announces its own, and the pool dials it at the address it reports;
 #             ConnMgr 32-64 peers; announce only the root of each pinned file
 #             (the pool's coverage check looks up exactly those roots).
-#   DigiByte  maxconnections 125 (DigiByte's own default).
-# Only defaults are changed: a value the operator set is left alone. IPFS has to be
+#   DigiByte  maxconnections 32 (it still makes its own 10 outbound connections) and
+#             maxuploadtarget 5000 MB/day of old blocks served to syncing peers.
+# Only defaults are changed (ours - 400/125 connections, unlimited upload - or no line
+# at all, which means DigiByte's 125 / unlimited): a value the operator set is left alone. IPFS has to be
 # running (its settings go through its API). Takes effect when IPFS / DigiByte next
 # start. Returns @{ ipfs = changed; dgb = changed }.
 function Set-NetworkFootprint {
     $res = @{ ipfs = $false; dgb = $false }
     if (Test-Path $DgbConf) {
-        $mc = (Read-Conf $DgbConf)['maxconnections']
-        if ($mc -eq '400') {   # our old default; with no line at all DigiByte already uses 125
-            if (Set-ConfKey $DgbConf 'maxconnections' '125') { $res.dgb = $true; Log '  digibyte.conf: maxconnections 400 -> 125' 'OK' }
+        $dc = Read-Conf $DgbConf
+        foreach ($k in @(@{ key = 'maxconnections';  old = @('', '400', '125'); new = '32' },
+                         @{ key = 'maxuploadtarget'; old = @('', '0');          new = '5000' })) {
+            $cur = "$($dc[$k.key])"
+            if ($k.old -contains $cur -and (Set-ConfKey $DgbConf $k.key $k.new)) {
+                $res.dgb = $true
+                Log "  digibyte.conf: $($k.key) $(if ($cur) { $cur } else { '(default)' }) -> $($k.new)" 'OK'
+            }
         }
     }
     if (-not (Test-IpfsUp)) { Log '  IPFS is not running - its connection settings are applied on a later run.'; return $res }
@@ -2018,7 +2025,7 @@ function Write-DigiByteConf {
         upnp='1'; natpmp='1'
         prune='0'; txindex='1'
         blocksonly='0'; persistmempool='1'; maxmempool='1024'; mempoolexpiry='336'; datacarrier='1'
-        maxconnections='125'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
+        maxconnections='32'; maxuploadtarget='5000'; dbcache="$dbcache"; par='0'; disablewallet='0'
         digidollar='1'
         rpcport="$RpcPort"; rpcbind='127.0.0.1'; rpcallowip='127.0.0.1'; rpcthreads='16'; rpcworkqueue='128'
         rest='0'; logtimestamps='1'; logips='0'; shrinkdebugfile='1'
@@ -2085,10 +2092,13 @@ mempoolexpiry=336
 datacarrier=1
 
 # --- Peers / bandwidth -------------------------------------------------------
-# 125 (DigiByte's own default): plenty to serve the network, and well inside what a
-# home router can track alongside IPFS. 400 filled some routers' connection tables.
-maxconnections=125
-maxuploadtarget=0
+# DigiByte always makes its own 10 outbound connections, so 32 costs this node nothing
+# in how well it follows the chain; the rest are slots for others to connect in. Light
+# on old PCs and home routers (400 filled some routers' connection tables).
+maxconnections=32
+# MB a day of OLD blocks served to peers syncing from scratch - one of those can saturate
+# a home upload link for hours. New blocks and transactions are always relayed.
+maxuploadtarget=5000
 
 # --- Performance -------------------------------------------------------------
 # dbcache auto-sized to 25% of RAM (capped 8192 MB). par=0 auto-detects cores.
@@ -3145,7 +3155,8 @@ function Invoke-Repair {
     Write-Host '    (File > Exit) and start it again from the desktop shortcut.' -ForegroundColor White
     Write-Host '  * DigiByte, IPFS Desktop and the node are in Start > DigiAsset for Windows; on Windows 11' -ForegroundColor White
     Write-Host '    they are pinned to the taskbar after you sign out and back in.' -ForegroundColor White
-    Write-Host '  * IPFS and DigiByte keep fewer connections open, which a home router copes with much better.' -ForegroundColor White
+    Write-Host '  * IPFS and DigiByte keep fewer connections open (IPFS 32-64, DigiByte 32) and DigiByte uploads' -ForegroundColor White
+    Write-Host '    at most 5 GB a day of old blocks - easier on a home router, a slow line and an old PC.' -ForegroundColor White
 }
 
 # ---------------------------------------------------------------------------

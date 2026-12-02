@@ -20,6 +20,19 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Scripts after win.151 — DigiByte lighter still (setup 2.41.0, install-digibyte 1.10.0)
+
+- **DigiByte `maxconnections=32`** (was 125 in setup 2.40.0, 400 before). DigiByte always
+  makes its own 10 outbound connections, so the node follows the chain just as well; only
+  the slots for other nodes to connect in shrink.
+- **DigiByte `maxuploadtarget=5000`** (MB a day; was unlimited). Serving old blocks to a
+  peer syncing from scratch can saturate a home upload link for hours, timing out
+  everything else on it. Past the cap DigiByte stops serving old blocks; new blocks and
+  transactions are always relayed.
+- New installs get both. `-Mode Repair` and maintenance lower nodes on 400 or 125
+  connections, on unlimited upload, or with no line for either (DigiByte's own 125 /
+  unlimited); other values are left alone.
+
 ## 0.3.3-win.151 — riding out a flaky home connection; lighter on the router
 
 A node in Australia showed "Pool unreachable" every few minutes while the pool and

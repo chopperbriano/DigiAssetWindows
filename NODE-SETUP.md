@@ -274,7 +274,8 @@ if you want them gone too.
   lookups and the pool first. The monitor's **Router / DNS** line shows it: a router
   on your network should answer in a few ms, not hundreds. To fix it:
   1. Run the repair line (Administrator PowerShell). It switches IPFS to a DHT client
-     with 32-64 peers, and DigiByte to 125 connections, then restarts them:
+     with 32-64 peers, and DigiByte to 32 connections and 5 GB a day of old blocks
+     served to other nodes, then restarts them:
 
      ```powershell
      iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
