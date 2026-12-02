@@ -70,6 +70,49 @@ namespace {
         return what + ", body: \"" + snip + (body.size() > 160 ? "...\"" : "\"");
     }
 
+    /**
+     * What a request error means for an operator. Every node talks to the same pool, so
+     * when this one alone can't reach it the trouble is between this PC and the internet,
+     * not at the pool - say so, or people chase the pool.
+     */
+    std::string connectionHint(const std::string& error) {
+        if (error.find("resolve") != std::string::npos) {
+            return " - this PC could not look up the pool's address (DNS), so its internet connection or router is not answering";
+        }
+        if (error.find("Failed to send") != std::string::npos || error.find("Failed to receive") != std::string::npos ||
+            error.find("timed out") != std::string::npos || error.find("connect") != std::string::npos) {
+            return " - the connection from this PC to the internet dropped (if it keeps happening, the router is usually "
+                   "overloaded: see \"Pool unreachable\" in NODE-SETUP.md)";
+        }
+        return "";
+    }
+
+    /**
+     * A home connection that blinks (a busy router, Wi-Fi, DNS) fails a request and the same
+     * request a few seconds later works, so try twice more - 10s, then 30s later - before
+     * calling it a failure. Only transport errors are retried: an HTTP error status comes
+     * back as a reply. Every request retried here is safe to repeat. `running` cuts the wait
+     * short at shutdown.
+     */
+    template<typename Call>
+    auto withRetry(Call call, const std::atomic<bool>& running) -> decltype(call()) {
+        const int waitSeconds[] = {10, 30};
+        for (int attempt = 0;; ++attempt) {
+            try {
+                return call();
+            } catch (const std::exception&) {
+                if (attempt >= 2 || !running.load()) throw;
+            }
+            for (int i = 0; i < waitSeconds[attempt] * 5 && running.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+    }
+
+    ///after a failed keepalive or permanent-page fetch, try again this soon rather than at the
+    ///normal 20 / 10 minute interval - the pool counts a node online by its keepalives
+    const int RETRY_AFTER_FAILURE_SECONDS = 120;
+
     std::string minutesSince(std::chrono::steady_clock::time_point t) {
         auto mins = std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::now() - t).count();
         return std::to_string(mins) + " min";
@@ -323,7 +366,8 @@ void mctrivia::keepAliveTask() {
     Log* log = Log::GetInstance();
     log->addMessage("PSP keepalive thread started (will ping every 20 minutes)", Log::INFO);
     while (_keepRunning.load()) {
-        //make keep alive request
+        //make keep alive request.  _callServer logs a failed keepalive itself (noteKeepaliveResult)
+        //and does not throw for one
         try {
             _callServer(KEEP_ALIVE);
         } catch (const std::exception& e) {
@@ -332,9 +376,10 @@ void mctrivia::keepAliveTask() {
             log->addMessage("PSP keepalive task: unknown exception", Log::WARNING);
         }
 
-        //sleep for 20 minutes, but wake up every 200ms so stop()/shutdown returns
-        //promptly (10s chunks made stop() block up to 10s - still slow to shut down)
-        for (int i = 0; i < 6000 && _keepRunning.load(); ++i) {
+        //sleep for 20 minutes (2 after a failure), but wake up every 200ms so stop()/shutdown
+        //returns promptly (10s chunks made stop() block up to 10s - still slow to shut down)
+        const int ticks = (_keepaliveFailStreak == 0) ? 6000 : RETRY_AFTER_FAILURE_SECONDS * 5;
+        for (int i = 0; i < ticks && _keepRunning.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
@@ -402,9 +447,10 @@ void mctrivia::permanentFetcherTask() {
         }
         probeCounter++;
 
-        // Sleep ~10 minutes between iterations, checking the stop flag every 200ms
-        // so stop()/shutdown returns promptly (was 10s chunks -> up to 10s to stop).
-        for (int i = 0; i < 3000 && _fetcherRunning.load(); ++i) {
+        // Sleep ~10 minutes between iterations (2 after a failed fetch), checking the stop
+        // flag every 200ms so stop()/shutdown returns promptly (was 10s chunks -> up to 10s to stop).
+        const int ticks = (_permanentFailStreak == 0) ? 3000 : RETRY_AFTER_FAILURE_SECONDS * 5;
+        for (int i = 0; i < ticks && _fetcherRunning.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
@@ -458,13 +504,17 @@ void mctrivia::answerStorageChallenge(const std::string& response, const std::st
         h.update(bytes);
         std::string answer = SHA256::toString(h.digest());
 
-        std::string reply = CurlHandler::post(_baseUrl + "/proof",
-                                              {{"peerId", peerId}, {"secret", _secretCode}, {"id", id}, {"sha256", answer}},
-                                              PSP_SERVER_TIMEOUT_MS);
+        std::string reply = withRetry([&]() {
+            return CurlHandler::post(_baseUrl + "/proof",
+                                     {{"peerId", peerId}, {"secret", _secretCode}, {"id", id}, {"sha256", answer}},
+                                     PSP_SERVER_TIMEOUT_MS);
+        }, _keepRunning);
         bool passed = reply.find("\"passed\":true") != std::string::npos;
+        //a retry whose first try did arrive (only the reply was lost) is told "already answered"
+        bool repeat = reply.find("already answered") != std::string::npos;
         log->addMessage(std::string("Pool storage check on ") + cid + ": " +
                                 (passed ? "passed" : "not passed (" + reply + ")"),
-                        passed ? Log::DEBUG : Log::WARNING);
+                        (passed || repeat) ? Log::DEBUG : Log::WARNING);
     } catch (const std::exception& e) {
         log->addMessage(std::string("Pool storage check could not be answered: ") + e.what(), Log::DEBUG);
     } catch (...) {
@@ -507,10 +557,13 @@ bool mctrivia::fetchAndPinPermanentPage(unsigned int page) {
     std::string body;
     long status = 0;
     try {
-        body = CurlHandler::get(url, 30000);
-        status = CurlHandler::lastHttpStatus();
+        body = withRetry([&]() {
+            std::string reply = CurlHandler::get(url, 30000);
+            status = CurlHandler::lastHttpStatus();
+            return reply;
+        }, _fetcherRunning);
     } catch (const std::exception& e) {
-        notePermanentFailure("could not reach " + url + ": " + e.what());
+        notePermanentFailure("could not reach " + url + ": " + e.what() + connectionHint(e.what()));
         return false;
     }
 
@@ -736,9 +789,17 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
             break;
     }
 
-    //get values inside loop in case they have changed
+    //get values inside loop in case they have changed.  getPeerId() looks up this PC's public
+    //IP, which fails the same way the pool request would when the connection is down
     IPFS* ipfs = AppMain::GetInstance()->getIPFS();
-    string peerId = ipfs->getPeerId();
+    string peerId;
+    try {
+        peerId = ipfs->getPeerId();
+    } catch (const std::exception& e) {
+        if (command != KEEP_ALIVE) throw;
+        noteKeepaliveResult(false, "not sent: " + std::string(e.what()));
+        return;
+    }
     // Note: getPeerId() returns a full multiaddress like /ip4/X/tcp/Y/p2p/12D3Koo...
     // The server expects this format (matches upstream Linux behavior).
     string url = _baseUrl + "/" + commandStr;
@@ -756,18 +817,23 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
 
     std::string response;
     long status = 0;
+    auto send = [&]() {
+        std::string reply = CurlHandler::post(url, {{"address", address},
+                                              {"peerId", peerId},
+                                              {"visible", (_visible ? "v" : "h")},
+                                              {"secret", _secretCode}},
+                                              PSP_SERVER_TIMEOUT_MS);   //upstream 20f498d: never wait forever on a pool server
+        status = CurlHandler::lastHttpStatus();   //thread-local: read on the thread that sent it
+        return reply;
+    };
     try {
-        response = CurlHandler::post(url, {{"address", address},
-                                {"peerId", peerId},
-                                {"visible", (_visible ? "v" : "h")},
-                                {"secret", _secretCode}},
-                                PSP_SERVER_TIMEOUT_MS);   //upstream 20f498d: never wait forever on a pool server
-        status = CurlHandler::lastHttpStatus();
+        //a keepalive is retried through a blink in the connection; a report runs on whatever thread
+        //called it (possibly the chain analyzer), so it gets one try
+        response = (command == KEEP_ALIVE) ? withRetry(send, _keepRunning) : send();
     } catch (const std::exception& e) {
-        if (command == KEEP_ALIVE) {
-            noteKeepaliveResult(false, "FAILED - could not reach " + url + ": " + std::string(e.what()));
-        }
-        throw;
+        if (command != KEEP_ALIVE) throw;
+        noteKeepaliveResult(false, "FAILED - could not reach " + url + ": " + std::string(e.what()) + connectionHint(e.what()));
+        return;
     }
 
     if (command == KEEP_ALIVE) {

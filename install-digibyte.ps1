@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.8.0'
+$SCRIPT_VERSION = '1.9.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -271,9 +271,14 @@ function Repair-DigiByteLaunch {
 function Read-Conf([string]$path) {
     $h = @{}
     if (Test-Path $path) {
+        $other = $false
         foreach ($line in Get-Content $path) {
             $t = $line.Trim()
             if ($t -eq '' -or $t.StartsWith('#')) { continue }
+            # digibyte.conf: a [test] / [regtest] / [signet] section holds another network's
+            # settings, so it must not override the mainnet value read above it
+            if ($t -match '^\[(.*)\]$') { $other = ($Matches[1].Trim() -ne 'main'); continue }
+            if ($other) { continue }
             $i = $t.IndexOf('=')
             if ($i -gt 0) { $h[$t.Substring(0,$i).Trim()] = $t.Substring($i+1).Trim() }
         }
@@ -577,7 +582,7 @@ function Write-DigiByteConf {
         upnp='1'; natpmp='1'
         prune='0'; txindex='1'
         blocksonly='0'; persistmempool='1'; maxmempool='1024'; mempoolexpiry='336'; datacarrier='1'
-        maxconnections='400'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
+        maxconnections='125'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
         digidollar='1'
         rpcport="$RpcPort"; rpcbind='127.0.0.1'; rpcallowip='127.0.0.1'; rpcthreads='16'; rpcworkqueue='128'
         rest='0'; logtimestamps='1'; logips='0'; shrinkdebugfile='1'
@@ -646,7 +651,9 @@ mempoolexpiry=336
 datacarrier=1
 
 # --- Peers / bandwidth -------------------------------------------------------
-maxconnections=400
+# 125 (DigiByte's own default): plenty to serve the network, and well inside what a
+# home router can track alongside IPFS. 400 filled some routers' connection tables.
+maxconnections=125
 maxuploadtarget=0
 
 # --- Performance -------------------------------------------------------------

@@ -470,6 +470,11 @@ namespace {
         static std::string* v = new std::string;
         return *v;
     }
+    //the last address getOutboundIP() found, used while the lookup services can't be reached
+    std::string& lastOutboundIpValue() {
+        static std::string* v = new std::string;
+        return *v;
+    }
 }
 
 bool IPFS::setPublicIp(const string& ip) {
@@ -563,11 +568,22 @@ string IPFS::getOutboundIP() {
             string ip = CurlHandler::get(url, IP_LOOKUP_TIMEOUT_MS);
             while (!ip.empty() && isspace(static_cast<unsigned char>(ip.back()))) ip.pop_back();
             if (ip.empty()) continue;
+            lock_guard<mutex> lock(publicIpLock());
+            lastOutboundIpValue() = ip;
             return ip;
-        } catch (const runtime_error& e) {
+        } catch (const std::exception&) {
+            //every failure moves on to the next service.  Catching only runtime_error let a
+            //timeout (CurlHandler::exceptionTimeout) escape after the FIRST service, which
+            //aborted the pool keepalive before it was sent whenever the connection blinked
         }
     }
-    throw exception();
+    //a public IP rarely changes, so a blip in the connection is no reason to stop reporting
+    {
+        lock_guard<mutex> lock(publicIpLock());
+        if (!lastOutboundIpValue().empty()) return lastOutboundIpValue();
+    }
+    throw exception("could not look up this PC's public IP address (api.ipify.org, icanhazip.com and "
+                    "api6.ipify.org all failed) - this PC's internet connection or its DNS is not working");
 }
 
 /**

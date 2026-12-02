@@ -131,7 +131,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.39.0'
+$SCRIPT_VERSION = '2.40.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -399,9 +399,14 @@ function Write-State($state) {
 function Read-Conf([string]$path) {
     $h = @{}
     if (Test-Path $path) {
+        $other = $false
         foreach ($line in Get-Content $path) {
             $t = $line.Trim()
             if ($t -eq '' -or $t.StartsWith('#')) { continue }
+            # digibyte.conf: a [test] / [regtest] / [signet] section holds another network's
+            # settings, so it must not override the mainnet value read above it
+            if ($t -match '^\[(.*)\]$') { $other = ($Matches[1].Trim() -ne 'main'); continue }
+            if ($other) { continue }
             $i = $t.IndexOf('=')
             if ($i -gt 0) { $h[$t.Substring(0,$i).Trim()] = $t.Substring($i+1).Trim() }
         }
@@ -550,16 +555,74 @@ function Set-NodePorts([int]$NewIpfs = 0, [int]$NewDgb = 0) {
         Invoke-UpnpForward | Out-Null
     }
 
-    # Restart what reads the ports. The supervisor is paused meanwhile so it doesn't
-    # restart things half way; it brings everything back once the pause is cleared.
-    Log '  restarting what uses the ports (the node, then IPFS / DigiByte)...' 'STEP'
+    Restart-NodeServices $ipfsChanged $dgbChanged 'changing ports'
+}
+
+# --- Network footprint -----------------------------------------------------------
+# A home router tracks every connection through it, and when its table fills it drops
+# new ones - DNS and the pool first, so the internet seems to come and go every few
+# minutes. Stock IPFS with its port forwarded becomes a full DHT server (hundreds of
+# peers) and re-announces every block it holds, and DigiByte was allowed 400 peers.
+# Hosting and pool verification need none of that:
+#   IPFS      Routing.Type autoclient - a DHT client: it still finds content and
+#             announces its own, and the pool dials it at the address it reports;
+#             ConnMgr 32-64 peers; announce only the root of each pinned file
+#             (the pool's coverage check looks up exactly those roots).
+#   DigiByte  maxconnections 125 (DigiByte's own default).
+# Only defaults are changed: a value the operator set is left alone. IPFS has to be
+# running (its settings go through its API). Takes effect when IPFS / DigiByte next
+# start. Returns @{ ipfs = changed; dgb = changed }.
+function Set-NetworkFootprint {
+    $res = @{ ipfs = $false; dgb = $false }
+    if (Test-Path $DgbConf) {
+        $mc = (Read-Conf $DgbConf)['maxconnections']
+        if ($mc -eq '400') {   # our old default; with no line at all DigiByte already uses 125
+            if (Set-ConfKey $DgbConf 'maxconnections' '125') { $res.dgb = $true; Log '  digibyte.conf: maxconnections 400 -> 125' 'OK' }
+        }
+    }
+    if (-not (Test-IpfsUp)) { Log '  IPFS is not running - its connection settings are applied on a later run.'; return $res }
+    $api = Get-IpfsApi
+    try {
+        $ver = [version]'0.0'
+        try { $v = (Invoke-RestMethod -Uri ($api + 'version') -Method Post -TimeoutSec 15).Version; $ver = [version](($v -split '-')[0]) } catch {}
+        $cfg = Invoke-RestMethod -Uri ($api + 'config/show') -Method Post -TimeoutSec 15
+        $set = {
+            param($key, $value, [switch]$Json)
+            $u = $api + "config?arg=$key&arg=$([Uri]::EscapeDataString("$value"))"
+            if ($Json) { $u += '&json=true' }
+            Invoke-RestMethod -Uri $u -Method Post -TimeoutSec 15 | Out-Null
+            Log "  IPFS $key = $value" 'OK'
+            $res.ipfs = $true
+        }
+        # autoclient arrived in kubo 0.21; an unknown value would stop the daemon starting
+        $rt = "$($cfg.Routing.Type)"
+        if ($ver -ge [version]'0.21' -and ($rt -eq '' -or $rt -eq 'auto')) { & $set 'Routing.Type' 'autoclient' }
+        $cm = $cfg.Swarm.ConnMgr
+        if ("$($cm.Type)" -ne 'none' -and $null -eq $cm.HighWater) {
+            & $set 'Swarm.ConnMgr.LowWater' 32 -Json
+            & $set 'Swarm.ConnMgr.HighWater' 64 -Json
+        }
+        # kubo 0.38 moved Reprovider.Strategy to Provide.Strategy (and migrates the file)
+        $key = if ($cfg.PSObject.Properties['Provide']) { 'Provide.Strategy' } else { 'Reprovider.Strategy' }
+        $cur = if ($key -eq 'Provide.Strategy') { "$($cfg.Provide.Strategy)" } else { "$($cfg.Reprovider.Strategy)" }
+        if ($cur -eq '' -or $cur -eq 'all') { & $set $key 'roots' }
+    } catch { Log "  (could not update the IPFS connection settings: $($_.Exception.Message))" 'WARN' }
+    return $res
+}
+
+# Restart IPFS and/or DigiByte, and the node that needs both, so they read changed
+# settings. The supervisor is paused meanwhile so it doesn't restart things half way;
+# it brings everything back once the pause is cleared.
+function Restart-NodeServices([bool]$ipfs, [bool]$dgb, [string]$why) {
+    if (-not ($ipfs -or $dgb)) { return }
+    Log '  restarting the node, then IPFS / DigiByte, so they use the new settings...' 'STEP'
     $supervised = $false
     try { $supervised = ((Get-ScheduledTask -TaskName $TaskNode -ErrorAction Stop).State -eq 'Running') } catch {}
-    Set-SupervisorPause 'changing ports'
+    Set-SupervisorPause $why
     try {
         Stop-NodeGracefully
-        if ($ipfsChanged) { Stop-IpfsDesktop }
-        if ($dgbChanged)  { Stop-DigiByteGracefully }
+        if ($ipfs) { Stop-IpfsDesktop }
+        if ($dgb)  { Stop-DigiByteGracefully }
     } finally { Clear-SupervisorPause }
     if ($supervised) {
         Log '  the start-up supervisor brings DigiByte, IPFS and the node back within a minute or two.' 'OK'
@@ -833,6 +896,7 @@ function Repair-StartupTasks($state) {
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
     Set-AppPins
+    Set-NetworkFootprint | Out-Null   # takes effect when IPFS / DigiByte next start
     $want = @($TaskMaint)
     if ("$($state.startOnLogon)" -ne 'False') { $want += @($TaskWallet, $TaskNode) }
     foreach ($name in $want) {
@@ -1954,7 +2018,7 @@ function Write-DigiByteConf {
         upnp='1'; natpmp='1'
         prune='0'; txindex='1'
         blocksonly='0'; persistmempool='1'; maxmempool='1024'; mempoolexpiry='336'; datacarrier='1'
-        maxconnections='400'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
+        maxconnections='125'; maxuploadtarget='0'; dbcache="$dbcache"; par='0'; disablewallet='0'
         digidollar='1'
         rpcport="$RpcPort"; rpcbind='127.0.0.1'; rpcallowip='127.0.0.1'; rpcthreads='16'; rpcworkqueue='128'
         rest='0'; logtimestamps='1'; logips='0'; shrinkdebugfile='1'
@@ -2021,7 +2085,9 @@ mempoolexpiry=336
 datacarrier=1
 
 # --- Peers / bandwidth -------------------------------------------------------
-maxconnections=400
+# 125 (DigiByte's own default): plenty to serve the network, and well inside what a
+# home router can track alongside IPFS. 400 filled some routers' connection tables.
+maxconnections=125
 maxuploadtarget=0
 
 # --- Performance -------------------------------------------------------------
@@ -2632,6 +2698,10 @@ function Invoke-Install {
     # address is created in the local DigiByte wallet, which needs RPC answering.
     Log '  waiting for IPFS + DigiByte to be ready before the node starts...'
     Wait-ForIpfs 300 | Out-Null
+    if ((Set-NetworkFootprint).ipfs) {   # light on the router; IPFS reads it at start
+        Set-SupervisorPause 'IPFS settings'
+        try { Stop-IpfsDesktop; Start-IpfsDesktop | Out-Null; Wait-ForIpfs 300 | Out-Null } finally { Clear-SupervisorPause }
+    }
     Wait-ForDigiByteRpc 300 | Out-Null
     Ensure-DigiByteWallet      # a fresh DigiByte Core has no wallet until one is created
     Resolve-PayoutAddress      # creates the payout address in that wallet (no prompt)
@@ -3065,6 +3135,8 @@ function Invoke-Repair {
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
     Set-AppPins
+    $fp = Set-NetworkFootprint
+    Restart-NodeServices $fp.ipfs $fp.dgb 'lighter network settings'
     if (Test-Path $InstalledScript) { Update-SelfScript | Out-Null }   # the maintenance task runs the fixed script from now on
     Log 'Repair done.' 'OK'
     Write-Host ''
@@ -3073,6 +3145,7 @@ function Invoke-Repair {
     Write-Host '    (File > Exit) and start it again from the desktop shortcut.' -ForegroundColor White
     Write-Host '  * DigiByte, IPFS Desktop and the node are in Start > DigiAsset for Windows; on Windows 11' -ForegroundColor White
     Write-Host '    they are pinned to the taskbar after you sign out and back in.' -ForegroundColor White
+    Write-Host '  * IPFS and DigiByte keep fewer connections open, which a home router copes with much better.' -ForegroundColor White
 }
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,7 @@ param(
     [int]$Every = 15
 )
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '1.6.0'
+$ScriptVersion = '1.7.0'
 
 function Read-Cfg([string]$path) {
     $h = @{}
@@ -155,7 +155,8 @@ function Show-Status {
         $myId = $id.ID
         $peers = 0
         try { $sw = Invoke-RestMethod -Uri ($ipfsApi + "swarm/peers") -Method Post -TimeoutSec 6; if ($sw.Peers) { $peers = $sw.Peers.Count } } catch {}
-        if ($peers -ge 10) { Line "IPFS Desktop" "OK" ("running, {0} peers" -f $peers) }
+        if ($peers -gt 150) { Line "IPFS Desktop" "WARN" ("running, {0} peers - a lot for a home router" -f $peers); $issues += "IPFS has $peers peers. That many connections can fill a home router's connection table, so the internet (and the pool) drop out every few minutes. setup-digiasset.ps1 -Mode Repair sets IPFS to a DHT client with 32-64 peers." }
+        elseif ($peers -ge 10) { Line "IPFS Desktop" "OK" ("running, {0} peers" -f $peers) }
         elseif ($peers -gt 0) { Line "IPFS Desktop" "WARN" ("running, only {0} peers" -f $peers); $issues += "IPFS has only $peers peers - content fetches will be slow or time out. Usually port $ipfsPort isn't reachable." }
         else { Line "IPFS Desktop" "WARN" "running but 0 peers - still connecting to the IPFS network"; $issues += "IPFS has 0 peers - it can't host content yet; usually connects within a few minutes of starting." }
     } catch {
@@ -229,6 +230,32 @@ function Show-Status {
         $why = "$($_.ErrorDetails.Message) $($_.Exception.Message)".Trim()
         if ($why -match 'forbidden') { Line "DigiAsset RPC" "WARN" "syncstate is blocked by rpcallow in config.cfg"; $issues += "Allow the health RPCs: add rpcallowsyncstate=1, rpcallowgetnodestats=1, rpcallowgetipfscount=1 to config.cfg (or rpcallow*=1) and restart the node." }
         else { Line "DigiAsset RPC" "FAIL" "not answering on port $assetPort ($why)"; $issues += "The DigiAsset node's RPC (port $assetPort) isn't answering - it may be starting, hung, or waiting on DigiByte." }
+    }
+
+    # --- Home router + DNS: the usual cause of "Pool unreachable" coming and going ---
+    # A router on the same LAN answers a ping in a few ms. Hundreds of ms, lost pings or
+    # failing DNS mean it is overloaded (or the Wi-Fi is poor), and then connections to the
+    # pool are dropped too.
+    $gw = $null
+    try { $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1).NextHop } catch {}
+    if ($gw -and $gw -ne '0.0.0.0') {
+        $times = @(); $lost = 0
+        $ping = New-Object System.Net.NetworkInformation.Ping
+        for ($i = 0; $i -lt 5; $i++) {
+            try { $r = $ping.Send($gw, 1000); if ($r.Status -eq 'Success') { $times += $r.RoundtripTime } else { $lost++ } } catch { $lost++ }
+        }
+        $dnsOk = $true
+        try { [void][Net.Dns]::GetHostAddresses('pool.digistamp.co') } catch { $dnsOk = $false }
+        $worst = if ($times.Count) { ($times | Measure-Object -Maximum).Maximum } else { 0 }
+        $detail = if ($times.Count) { "router $gw answers in $(($times | Measure-Object -Minimum).Minimum)-$worst ms, $lost/5 lost" } else { "router $gw does not answer ping" }
+        if (-not $dnsOk) {
+            Line "Router / DNS" "FAIL" "$detail; DNS lookups are failing"
+            $issues += "DNS lookups are failing on this PC, so it can't reach the pool or anything else by name. Restart the router; if it keeps happening, run setup-digiasset.ps1 -Mode Repair (fewer IPFS/DigiByte connections) and see 'Pool unreachable' in NODE-SETUP.md."
+        } elseif ($times.Count -and ($worst -ge 100 -or $lost -ge 2)) {
+            Line "Router / DNS" "WARN" "$detail - slow for a local router"
+            $issues += "Your router takes up to $worst ms to answer (a few ms is normal) - it is overloaded or the Wi-Fi is poor, and connections to the pool drop when it is. Run setup-digiasset.ps1 -Mode Repair (fewer IPFS/DigiByte connections), use a cable rather than Wi-Fi if you can, and restart the router."
+        } elseif ($times.Count) { Line "Router / DNS" "OK" $detail }
+        else { Line "Router / DNS" "--" "$detail (some routers don't); DNS works" }
     }
 
     # --- Hosting ports (must accept INBOUND so others can connect to you) ---

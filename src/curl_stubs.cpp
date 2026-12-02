@@ -515,6 +515,7 @@ CURLcode curl_easy_perform(CURL* easy_handle) {
                 continue;
             }
             if (err == ERROR_WINHTTP_TIMEOUT)           return CURLE_OPERATION_TIMEDOUT;
+            if (err == ERROR_WINHTTP_NAME_NOT_RESOLVED) return CURLE_COULDNT_RESOLVE_HOST;   //DNS - not the server's fault
             if (err == ERROR_WINHTTP_CANNOT_CONNECT ||
                 err == ERROR_WINHTTP_CONNECTION_ERROR)  return CURLE_COULDNT_CONNECT;
             return CURLE_SEND_ERROR;
@@ -621,6 +622,7 @@ const char* curl_easy_strerror(CURLcode code) {
     switch (code) {
         case CURLE_OK:                  return "No error";
         case CURLE_OPERATION_TIMEDOUT:  return "Operation timed out";
+        case CURLE_COULDNT_RESOLVE_HOST: return "Could not resolve host";
         case CURLE_COULDNT_CONNECT:     return "Could not connect to server";
         case CURLE_URL_MALFORMAT:       return "URL malformed";
         case CURLE_SEND_ERROR:          return "Failed to send data";

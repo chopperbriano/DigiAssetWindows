@@ -20,6 +20,46 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.151 — riding out a flaky home connection; lighter on the router
+
+A node in Australia showed "Pool unreachable" every few minutes while the pool and
+other nodes were fine. Its router answered pings in up to a second and DNS lookups
+failed: the PC's connection was dropping, and the node made each drop worse than it
+had to be.
+
+- **A keepalive is no longer lost to a failed public-IP lookup.** Before each keepalive
+  the node looks up its public IP (to report its address). That lookup caught only one
+  kind of error, so when the first lookup service timed out it gave up without trying
+  the other two, and the keepalive was never sent - logged as "PSP keepalive task
+  exception: request timed out" or "IPFS Exception: Unknown" (that was never IPFS).
+  It now tries all three, then falls back to the last address it found.
+- **Pool requests ride out a short drop.** The keepalive, the permanent-page fetch and
+  storage-check answers are retried 10 s and 30 s later before counting as failed, and
+  after a failure the next attempt comes in 2 minutes instead of 20 (keepalive) or 10
+  (permanent list). The pool counts a node online by its keepalives.
+- **The log says where the problem is.** A failed pool request now adds what it means:
+  a DNS failure ("Could not resolve host", previously reported as "Failed to send
+  data"), or a dropped connection from this PC, pointing to "Pool unreachable" in
+  NODE-SETUP.md.
+- **IPFS and DigiByte keep fewer connections** (setup 2.40.0). Stock IPFS with its port
+  forwarded runs as a full DHT server with hundreds of peers (this node had 254) and
+  re-announces every block it holds; DigiByte was allowed 400 peers. Together they can
+  fill a home router's connection table, after which it drops new connections - DNS
+  and the pool first. Now:
+  - IPFS: `Routing.Type` autoclient (a DHT client; it still finds and announces
+    content, and the pool dials it at the address it reports), 32-64 peers, and only
+    the root of each pinned file announced (`Provide.Strategy` / `Reprovider.Strategy`
+    roots - the pool's coverage check looks up exactly those).
+  - DigiByte: `maxconnections=125`, DigiByte's own default.
+
+  Only defaults are changed; a value the operator set is kept. New installs get these
+  from the start. `-Mode Repair` applies them and restarts IPFS and DigiByte. The
+  maintenance task applies them too, and they take effect at the next restart.
+- **`monitor-node.ps1` 1.7.0 checks the router**: how fast it answers a ping, and whether
+  DNS works, plus a warning when IPFS has more than 150 peers.
+- `Read-Conf` in the setup scripts no longer lets a `[test]` / `[regtest]` section's value
+  override the mainnet one in `digibyte.conf`.
+
 ## 0.3.3-win.150 — ports you can change; apps pinned to the taskbar; DigiByte opens its own data folder however it is started
 
 - **The IPFS and DigiByte ports can be changed** (`setup-digiasset.ps1 -Mode SetPorts`, or

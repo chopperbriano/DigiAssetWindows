@@ -265,6 +265,25 @@ if you want them gone too.
 - **Windows blue "unknown publisher" / SmartScreen box:** the apps aren't
   code-signed yet, so Windows warns on first run. Click **More info → Run anyway**.
   If your antivirus quarantines `DigiAssetWindows.exe`, allow/restore it.
+- **Pool unreachable, coming and going** (the log shows "could not reach
+  https://pool.digistamp.co/...", "Failed to send data", "timed out" or "Could not
+  resolve host" every few minutes, while other nodes are fine): the connection from
+  this PC to the internet is dropping, not the pool. The usual cause is the home
+  router: it keeps track of every connection through it, and IPFS (hundreds of peers)
+  plus DigiByte can fill that table, after which it drops new connections, DNS
+  lookups and the pool first. The monitor's **Router / DNS** line shows it: a router
+  on your network should answer in a few ms, not hundreds. To fix it:
+  1. Run the repair line (Administrator PowerShell). It switches IPFS to a DHT client
+     with 32-64 peers, and DigiByte to 125 connections, then restarts them:
+
+     ```powershell
+     iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
+     ```
+  2. Restart the router.
+  3. Use a network cable rather than Wi-Fi if you can.
+
+  The node retries the pool within 2 minutes of a failure, so short drops no longer
+  cost it its online status.
 - **Payment row not active / not verified:** almost always port 4001 isn't
   forwarded on the router. Fix the forward, then press `P` in the app.
 - **"DigiByte Core not responding":** the DigiByte wallet hasn't finished syncing
