@@ -20,6 +20,17 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Scripts after win.151 — the scripts can talk to IPFS (setup 2.42.2, monitor-node 1.7.1)
+
+- **"IPFS is not answering" while IPFS was plainly running: fixed.** kubo, the engine in
+  IPFS Desktop, answers `403 Forbidden` to any POST whose User-Agent starts with
+  `Mozilla` (its guard against web pages calling the API), and Windows PowerShell's
+  default User-Agent does. So the scripts' IPFS checks always failed, the IPFS connection
+  settings were never applied, and the IPFS `shutdown` call in a restart or in
+  `stop-node.ps1` did nothing. The node itself was never affected. Every script
+  that calls IPFS (setup, stop-node, monitor-node, setup-pool, start-digistamp,
+  verify-pool-stack) now sends its own User-Agent.
+
 ## Scripts after win.151 — DigiByte lighter still; every mode ends with everything running (setup 2.42.0, install-digibyte 1.10.0)
 
 - **Install, `-Mode Repair` and `-Mode SetPorts` finish with DigiByte, IPFS and the node all

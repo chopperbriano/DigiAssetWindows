@@ -32,6 +32,11 @@ param(
     [string]$DigiByteDir     = 'C:\DigiByte'
 )
 $ErrorActionPreference = 'Stop'
+# IPFS (kubo) answers 403 Forbidden to a POST whose User-Agent starts with "Mozilla" (its
+# guard against web pages calling the API), and Windows PowerShell's default User-Agent
+# does - so every web call here identifies itself as this script instead.
+$PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
+$PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $SCRIPT_VERSION = '1.2.0'
 $Repo = 'https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master'

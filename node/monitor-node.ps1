@@ -22,7 +22,12 @@ param(
     [int]$Every = 15
 )
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '1.7.0'
+$ScriptVersion = '1.7.1'
+# IPFS (kubo) answers 403 Forbidden to a POST whose User-Agent starts with "Mozilla" (its
+# guard against web pages calling the API), and Windows PowerShell's default User-Agent
+# does - so every web call here identifies itself as this script instead.
+$PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
+$PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
 
 function Read-Cfg([string]$path) {
     $h = @{}

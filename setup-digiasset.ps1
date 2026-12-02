@@ -122,6 +122,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# IPFS (kubo) answers 403 Forbidden to a POST whose User-Agent starts with "Mozilla" (its
+# guard against web pages calling the API), and Windows PowerShell's default User-Agent
+# does - so every web call here identifies itself as this script instead.
+$PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
+$PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
 # Invoke-WebRequest in Windows PowerShell 5.1 redraws a progress bar per chunk, which
 # slows every download dramatically (DigiByte, IPFS Desktop, VC++, the snapshot
 # fallback). The long steps report progress themselves with Write-Progress.
@@ -131,7 +136,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.42.1'
+$SCRIPT_VERSION = '2.42.2'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to

@@ -33,6 +33,11 @@ param(
     [switch]$WebsiteOnly
 )
 $ErrorActionPreference = "Stop"
+# IPFS (kubo) answers 403 Forbidden to a POST whose User-Agent starts with "Mozilla" (its
+# guard against web pages calling the API), and Windows PowerShell's default User-Agent
+# does - so every web call here identifies itself as this script instead.
+$PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
+$PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
 $ScriptVersion = '1.3.0'
 
 # Restarting the Caddy task + killing a stray caddy.exe needs admin. Elevate,
