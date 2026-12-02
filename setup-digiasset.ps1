@@ -131,7 +131,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.42.0'
+$SCRIPT_VERSION = '2.42.1'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -444,7 +444,9 @@ function Get-IpfsApi {
     $api = 'http://127.0.0.1:5001/api/v0/'
     $cfg = Read-Conf $NodeConfig
     if ($cfg['ipfspath']) { $api = $cfg['ipfspath']; if (-not $api.EndsWith('/')) { $api += '/' } }
-    return $api
+    # "localhost" makes Windows PowerShell try IPv6 ::1 first, and IPFS listens on 127.0.0.1
+    # only: every call paid ~2.5s for the refused attempt, enough to time out a busy node.
+    return ($api -replace '//localhost:', '//127.0.0.1:')
 }
 
 # Set key=value in a key=value file (config.cfg, digibyte.conf), keeping its comments
@@ -512,7 +514,7 @@ function Set-NodePorts([int]$NewIpfs = 0, [int]$NewDgb = 0) {
     $ipfsChanged = $false; $dgbChanged = $false; $oldIpfs = $cur.ipfs
 
     if ($NewIpfs) {
-        if (-not (Test-IpfsUp)) { throw 'IPFS is not running, and its port can only be changed while it is. Start IPFS Desktop, wait a minute, then run this again.' }
+        if (-not (Wait-ForIpfs 120)) { throw "IPFS is not answering ($(Get-IpfsDownReason)), and its port can only be changed while it is. Start IPFS Desktop, wait a minute, then run this again." }
         $api = Get-IpfsApi
         $swarm = @((Invoke-RestMethod -Uri ($api + 'config?arg=Addresses.Swarm') -Method Post -TimeoutSec 15).Value)
         $m = $swarm | ForEach-Object { if ("$_" -match '/tcp/(\d+)') { [int]$Matches[1] } } | Select-Object -First 1
@@ -587,7 +589,11 @@ function Set-NetworkFootprint {
             }
         }
     }
-    if (-not (Test-IpfsUp)) { Log '  IPFS is not running - its connection settings are applied on a later run.'; return $res }
+    if (-not (Test-IpfsUp) -and ((Test-ProcRunning 'IPFS Desktop') -or (Test-ProcRunning 'ipfs'))) {
+        Log '  IPFS is open but not answering yet (it may still be starting) - waiting up to 2 minutes...'
+        Wait-ForIpfs 120 | Out-Null
+    }
+    if (-not (Test-IpfsUp)) { Log "  IPFS connection settings not applied now - $(Get-IpfsDownReason). They are applied on a later run." 'WARN'; return $res }
     $api = Get-IpfsApi
     try {
         $ver = [version]'0.0'
@@ -678,7 +684,7 @@ function Confirm-NodeStack([int]$dgbWaitMin = 30) {
     $dgbState = Get-DigiByteState; $ipfsUp = Test-IpfsUp; $nodeUp = Test-ProcRunning 'DigiAssetWindows'
     Log ("  DigiByte: {0}   IPFS: {1}   DigiAsset node: {2}" -f $dgbState, $(if ($ipfsUp) { 'running' } else { 'NOT answering' }), $(if ($nodeUp) { 'running' } else { 'NOT running' })) $(if ($dgbState -eq 'ready' -and $ipfsUp -and $nodeUp) { 'OK' } else { 'WARN' })
     if (-not $nodeUp) { Log "  The node is not running - open it from Start > DigiAsset for Windows; its window shows why it stopped." 'WARN' }
-    if (-not $ipfsUp) { Log '  IPFS is not answering - open IPFS Desktop from Start > DigiAsset for Windows.' 'WARN' }
+    if (-not $ipfsUp) { Log "  IPFS is not answering - $(Get-IpfsDownReason)." 'WARN' }
     if ($dgbState -eq 'not running') { Log '  DigiByte is not running - open DigiByte Core from Start > DigiAsset for Windows.' 'WARN' }
     return ($dgbState -eq 'ready' -and $ipfsUp -and $nodeUp)
 }
@@ -1421,9 +1427,25 @@ function Protect-Wallet {
         $script:WalletPassphrase = $null
     }
 }
+# Is IPFS's API answering? The IPFS Desktop window and tray icon appear before its engine
+# (kubo) is up, and stay when kubo failed to start, so the app being open says nothing.
+# The reason of the last failure is kept in $script:IpfsApiError for messages.
+$script:IpfsApiError = ''
 function Test-IpfsUp {
     $api = Get-IpfsApi
-    try { Invoke-RestMethod -Uri ($api + 'id') -Method Post -TimeoutSec 8 | Out-Null; return $true } catch { return $false }
+    try {
+        Invoke-RestMethod -Uri ($api + 'id') -Method Post -TimeoutSec 15 | Out-Null   # a busy node with thousands of pins can be slow
+        $script:IpfsApiError = ''; return $true
+    } catch { $script:IpfsApiError = "$($_.Exception.Message)"; return $false }
+}
+# Why IPFS isn't answering, in words someone can act on.
+function Get-IpfsDownReason {
+    $api = Get-IpfsApi
+    if (-not (Test-ProcRunning 'ipfs') -and (Test-ProcRunning 'IPFS Desktop')) {
+        return "IPFS Desktop is open but its IPFS engine is not running - open IPFS Desktop and look at its Status page for the error (API $api)"
+    }
+    if (-not (Test-ProcRunning 'IPFS Desktop') -and -not (Test-ProcRunning 'ipfs')) { return 'IPFS Desktop is not running' }
+    return "its API at $api did not answer: $script:IpfsApiError"
 }
 function Test-ProcRunning($name) { return [bool](Get-Process $name -ErrorAction SilentlyContinue) }
 
@@ -2313,7 +2335,7 @@ function Write-NodeConfig($rpc) {
         '',
         '# --- IPFS (where DigiAsset files are stored) ----------------------------------',
         '#   Local IPFS/Kubo HTTP API the node uses to pin and serve asset content.',
-        'ipfspath=http://localhost:5001/api/v0/',
+        'ipfspath=http://127.0.0.1:5001/api/v0/',
         '',
         '# --- The pool this node joins (psp2 = DigiStamp Pool) ------------------------',
         '#   psp2server = the pool your node registers with and hosts files for.',
