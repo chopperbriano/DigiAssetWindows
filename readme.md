@@ -22,7 +22,7 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
 ```
 
 - It asks for your **DGB payout address**. Press ENTER and it creates one in the
-  local wallet.
+  local wallet: a standard address (dgb1q...), or type T for a Taproot one (dgb1p...).
 - It offers **Windows auto-login**, so the node comes back by itself after a
   reboot. Optional.
 - **Forward TCP 4001** on your router to this PC. That is how the pool verifies

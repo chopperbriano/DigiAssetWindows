@@ -18,6 +18,9 @@
                                 wallet this sets up on your PC (on a re-run, ENTER
                                 keeps the address already configured), or paste one
                                 you control. Pre-answer with -PayoutAddress.
+                                A created address can be standard (dgb1q...) or
+                                Taproot (dgb1p...); -PayoutAddressType Taproot
+                                pre-answers that.
           * auto-login        - offers Sysinternals Autologon so the node comes back
                                 after a reboot. Optional; -SkipAutologon skips it.
           * wallet encryption - offered with the passphrase collected now and
@@ -79,6 +82,11 @@ param(
     [string]$DigiByteDir    = 'C:\DigiByte',
     [string]$DigiAssetDir   = 'C:\DigiAssetWindows',
     [string]$PayoutAddress  = '',
+    # Kind of address made when setup creates the payout address in the wallet:
+    # Standard (dgb1q..., SegWit) or Taproot (dgb1p...). Both sit in the same wallet
+    # behind the same keys; the choice is the owner's. Asked during Install if not given.
+    [ValidateSet('', 'Standard', 'Taproot')]
+    [string]$PayoutAddressType = '',
     [string]$PoolServer     = 'https://pool.digistamp.co',
     # Pinned baseline versions used for a FIRST install. Service mode then
     # tracks the latest releases and updates past these. If a pinned version
@@ -136,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.42.2'
+$SCRIPT_VERSION = '2.43.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -1213,20 +1221,34 @@ function Resolve-PayoutAddress {
     $wallet = ''
     try { $w = @(Invoke-DgbRpc 'listwallets'); if ($w.Count -gt 0) { $wallet = "$($w[0])" } } catch {}
 
+    # Taproot is bech32m. A wallet setup creates is a descriptor wallet, which makes one;
+    # an older (legacy) wallet can't, and then a standard address is made instead.
+    $taproot = ($script:PayoutAddressType -eq 'Taproot')
+
     # The wallet can still be finishing its first load right after createwallet, so
     # give it a few tries rather than dropping the user into an unpaid install.
     for ($try = 1; $try -le 5; $try++) {
+        $params = if ($taproot) { '["DigiAsset hosting payout","bech32m"]' } else { '["DigiAsset hosting payout"]' }
         try {
-            $addr = if ($wallet) { Invoke-DgbWalletRpc $wallet 'getnewaddress' '["DigiAsset hosting payout"]' }
-                    else         { Invoke-DgbRpc 'getnewaddress' '["DigiAsset hosting payout"]' }
+            $addr = if ($wallet) { Invoke-DgbWalletRpc $wallet 'getnewaddress' $params }
+                    else         { Invoke-DgbRpc 'getnewaddress' $params }
             $addr = ("$addr").Trim()
             if ($addr -match '^(D|S|dgb1)[0-9A-Za-z]{6,90}$') {
                 $script:PayoutAddress = $addr
-                Log "  payout address created in your own DigiByte wallet: $addr" 'OK'
+                $kind = if ($addr -like 'dgb1p*') { 'Taproot payout address' } else { 'payout address' }
+                Log "  $kind created in your own DigiByte wallet: $addr" 'OK'
                 Log '  earnings arrive in the DigiByte wallet on this PC - no address to paste, nothing to set up.'
                 return
             }
         } catch {
+            $err = "$($_.Exception.Message) $($_.ErrorDetails.Message)"   # RPC's own message is in the body
+            if (-not $_.ErrorDetails.Message) {
+                try { $err += ' ' + (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd() } catch {}
+            }
+            if ($taproot -and $err -match 'bech32m|[Ll]egacy') {
+                Log '  this wallet is an older kind that cannot make Taproot addresses - making a standard one instead.' 'WARN'
+                $taproot = $false; continue
+            }
             if ($try -eq 5) { Log "  could not create a payout address: $($_.Exception.Message)" 'WARN' }
         }
         Start-Sleep 3
@@ -1339,6 +1361,14 @@ function Get-InstallAnswers {
                     Write-Host '   OK - keeping your current payout address.' -ForegroundColor Green
                 } else {
                     Write-Host '   OK - one will be created in your wallet on this PC.' -ForegroundColor Green
+                    if (-not $script:PayoutAddressType) {
+                        Write-Host '   Press ENTER for a standard address (dgb1q...), or type T for a Taproot address' -ForegroundColor Gray
+                        Write-Host '   (dgb1p...). Both are equally safe - same wallet, same keys.' -ForegroundColor Gray
+                        if ("$(Read-Host '   Address type (Enter or T)')".Trim() -match '^[Tt]') {
+                            $script:PayoutAddressType = 'Taproot'
+                            Write-Host '   OK - a Taproot address (dgb1p...).' -ForegroundColor Green
+                        } else { $script:PayoutAddressType = 'Standard' }
+                    }
                 }
                 break
             }

@@ -87,6 +87,7 @@ New-Item -ItemType Directory -Force C:\snapshots | Out-Null; $b='https://raw.git
 | Do this | Command |
 |---|---|
 | **Install / repair / update everything** (fast-sync is automatic on a fresh install) | `.\setup-digiasset.ps1 -PayoutAddress D_YOUR_ADDR` |
+| Install with a new **Taproot** (dgb1p...) payout address made in the wallet | `.\setup-digiasset.ps1 -PayoutAddressType Taproot` |
 | **Update the binaries** to latest release | `node\update-binaries.ps1` |
 | **Is it healthy?** (one look) | `node\monitor-node.ps1` |
 | Watch health live | `node\monitor-node.ps1 -Watch` |

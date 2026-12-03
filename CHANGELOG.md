@@ -20,6 +20,16 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Scripts after win.152 — a Taproot payout address if you want one (setup 2.43.0)
+
+- **Install asks what kind of payout address to create** when it makes one in the
+  wallet: ENTER for a standard address (dgb1q..., as before) or T for Taproot (dgb1p...).
+  `-PayoutAddressType Taproot` (or `Standard`) pre-answers it for an unattended install.
+  Both are in the same wallet behind the same keys, so neither is safer. The pool
+  accepts and pays either. An older (legacy) wallet can't make Taproot addresses; it
+  gets a standard one and the log says so. An address you paste, or one already
+  configured, is never changed.
+
 ## 0.3.3-win.152 — a quieter log: yellow lines that need nothing from you are gone
 
 - **A file nobody has warns once, not every hour.** Asset metadata and images whose creator

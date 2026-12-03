@@ -17,7 +17,9 @@ It asks three things up front, then runs on its own:
 
 1. **Your DGB payout address** — where you want to be paid. Press ENTER and it
    creates one in the local wallet. On a re-run, ENTER keeps the payout address you
-   already have.
+   already have. A created address is standard (dgb1q...) unless you type T for
+   Taproot (dgb1p...). Both are in the same wallet behind the same keys, so neither
+   is safer. The pool pays either.
 2. **Windows auto-login** — optional; see [below](#auto-start--running-it-unattended).
 3. **Wallet encryption** — a passphrase needed to spend. Receiving works without one.
 
