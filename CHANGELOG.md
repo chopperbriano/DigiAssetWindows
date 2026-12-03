@@ -20,6 +20,22 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.152 — a quieter log: yellow lines that need nothing from you are gone
+
+- **A file nobody has warns once, not every hour.** Asset metadata and images whose creator
+  never published them (no provider anywhere on IPFS) time out on every retry, forever, and
+  filled the log with `IPFS node did not answer "cat/..."` / `"pin/add/..."` for the same
+  few files. The first timeout per file this run is still a warning and now says so; the
+  repeats are DEBUG. Every timeout is still written to `ipfs-failures.log`.
+- **A failed pool storage check says what came back.** It was `not passed ()` when the reply
+  was empty, which says nothing about where it went wrong; it now shows the HTTP status
+  (`not passed (HTTP 502: empty reply)`). A check the pool couldn't judge (it couldn't read
+  its own copy) is no longer a warning.
+- **An ordinary 1-2 block fork is INFO, in one line.** DigiByte's 15-second blocks across
+  five algorithms make these routine. `Fork detected at block N - rewinding` plus two more
+  lines is now `Fork detected at block N - rewound 1 block (a normal DigiByte chain
+  reorganisation)`. A deeper rewind is still a warning.
+
 ## Scripts after win.151 — the scripts can talk to IPFS (setup 2.42.2, monitor-node 1.7.1)
 
 - **"IPFS is not answering" while IPFS was plainly running: fixed.** kubo, the engine in

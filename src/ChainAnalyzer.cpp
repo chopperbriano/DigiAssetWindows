@@ -683,7 +683,7 @@ void ChainAnalyzer::phaseRewind() {
         //Only logged once there is really something to rewind. Upstream (90f0ea6) hit
         //millions of meaningless "Rewinding Phase Started" lines by logging this before
         //the fork check; this message was already inside the check, and names the block.
-        log->addMessage("Fork detected at block " + std::to_string(_height) + " - rewinding", Log::WARNING);
+        //It is written once the depth is known: see below.
         _state = ChainAnalyzer::REWINDING;
 
         //rewind until correct
@@ -700,11 +700,16 @@ void ChainAnalyzer::phaseRewind() {
                 return;
             }
         }
-        log->addMessage("Rewinding " + to_string(originalHeight - _height) + " blocks");
+        //DigiByte's 15-second blocks across five algorithms make a 1-2 block reorganisation
+        //routine, so only a deeper one is a warning
+        unsigned int depth = originalHeight - _height;
+        log->addMessage("Fork detected at block " + std::to_string(originalHeight) + " - rewound " +
+                                to_string(depth) + (depth == 1 ? " block" : " blocks") +
+                                (depth <= 2 ? " (a normal DigiByte chain reorganisation)" : ""),
+                        (depth <= 2) ? Log::INFO : Log::WARNING);
 
         //delete all data above & including _height
         db->clearBlocksAboveHeight(_height);
-        log->addMessage("Rewinding Phase Ended");
 
         //a chain that keeps reorganising back to the same height is either a very busy fork or
         //something undoing the same work over and over.  Rewinds are normal so the first few are

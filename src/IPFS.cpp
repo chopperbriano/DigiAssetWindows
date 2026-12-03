@@ -20,6 +20,7 @@
 #include <mutex>
 #include <iostream>
 #include <regex>
+#include <unordered_set>
 
 using namespace std;
 using namespace chrono;
@@ -390,9 +391,9 @@ string IPFS::_timeoutContext() const {
  * without a trace, so there was no way to find out WHICH files keep failing.  Tab separated so it
  * can be grouped by CID: Import-Csv ipfs-failures.log -Delimiter "`t" -Header time,request,cid,allowed,reason
  */
-static void recordFailure(const string& command, unsigned int timeoutMs, const string& reason) {
-    string request = command;
-    string cid;
+static void splitCommand(const string& command, string& request, string& cid) {
+    request = command;
+    cid.clear();
     size_t arg = command.find("?arg=");
     if (arg != string::npos) {                    //cat?arg=<cid>&offset=...
         request = command.substr(0, arg);
@@ -405,10 +406,32 @@ static void recordFailure(const string& command, unsigned int timeoutMs, const s
             cid = command.substr(slash + 1);
         }
     }
+}
+
+static void recordFailure(const string& command, unsigned int timeoutMs, const string& reason) {
+    string request, cid;
+    splitCommand(command, request, cid);
     string why = reason; //an HTTP error body can span lines, which would break the one-line records
     for (char& c: why) if ((c == '\t') || (c == '\r') || (c == '\n')) c = ' ';
     Log::appendToSideFile("ipfs-failures.log",
                           request + "\t" + cid + "\t" + to_string(timeoutMs / 1000) + "s\t" + why);
+}
+
+/**
+ * True the first time a request for this CID times out this run, false after. A file nobody
+ * on the network has - asset metadata whose creator never published it - times out again on
+ * every retry, forever, and filled the dashboard with the same few CIDs. The first timeout
+ * per file is a warning; repeats go to DEBUG (every one is still in ipfs-failures.log).
+ */
+static bool firstTimeoutFor(const string& command) {
+    static std::mutex* lock = new std::mutex();                                  //leaked: worker
+    static std::unordered_set<string>* seen = new std::unordered_set<string>();  //threads at exit
+    string request, cid;
+    splitCommand(command, request, cid);
+    if (cid.empty()) return true;
+    std::lock_guard<std::mutex> lk(*lock);
+    if (seen->size() >= 100000) seen->clear(); //bounded; a cleared CID just warns once more
+    return seen->insert(cid).second;
 }
 
 string IPFS::_command(const string& command, const map<string, string>& data, unsigned int timeout, const string& outputPath) const {
@@ -425,11 +448,18 @@ string IPFS::_command(const string& command, const map<string, string>& data, un
     } catch (const CurlHandler::exceptionTimeout& e) {
         //shutdown aborts every transfer, which arrives here looking exactly like a timeout
         if (!stopRequested()) recordFailure(command, timeout, "no answer in time");
-        if (!stopRequested() && _shouldWarn(_lastTimeoutWarning)) {
-            Log::GetInstance()->addMessage(
-                    "IPFS node did not answer \"" + command + "\" within " + to_string(timeout / 1000) +
-                            " seconds (" + _timeoutContext() + ").  Raise ipfstimeoutcommand if this is normal for your node",
-                    Log::WARNING);
+        if (!stopRequested()) {
+            if (!firstTimeoutFor(command)) {
+                Log::GetInstance()->addMessage(
+                        "IPFS node did not answer \"" + command + "\" within " + to_string(timeout / 1000) +
+                                " seconds (again - this file has timed out before)",
+                        Log::DEBUG);
+            } else if (_shouldWarn(_lastTimeoutWarning)) {
+                Log::GetInstance()->addMessage(
+                        "IPFS node did not answer \"" + command + "\" within " + to_string(timeout / 1000) +
+                                " seconds (" + _timeoutContext() + ").  Later timeouts for this file are logged at DEBUG only",
+                        Log::WARNING);
+            }
         }
         //A timeout is NOT proof the daemon is down - a legitimate pin is allowed
         //20 minutes and a download an hour. Leave the flag alone rather than

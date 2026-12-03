@@ -509,12 +509,17 @@ void mctrivia::answerStorageChallenge(const std::string& response, const std::st
                                      {{"peerId", peerId}, {"secret", _secretCode}, {"id", id}, {"sha256", answer}},
                                      PSP_SERVER_TIMEOUT_MS);
         }, _keepRunning);
+        long status = CurlHandler::lastHttpStatus(); //of the try that returned (same thread)
         bool passed = reply.find("\"passed\":true") != std::string::npos;
         //a retry whose first try did arrive (only the reply was lost) is told "already answered"
         bool repeat = reply.find("already answered") != std::string::npos;
+        //the pool could not read its own copy, so it judged nothing - not this node's failure
+        bool unjudged = reply.find("\"passed\":null") != std::string::npos;
+        std::string detail = reply.empty() ? std::string("empty reply") : reply;
         log->addMessage(std::string("Pool storage check on ") + cid + ": " +
-                                (passed ? "passed" : "not passed (" + reply + ")"),
-                        (passed || repeat) ? Log::DEBUG : Log::WARNING);
+                                (passed ? std::string("passed")
+                                        : "not passed (HTTP " + std::to_string(status) + ": " + detail + ")"),
+                        (passed || repeat || unjudged) ? Log::DEBUG : Log::WARNING);
     } catch (const std::exception& e) {
         log->addMessage(std::string("Pool storage check could not be answered: ") + e.what(), Log::DEBUG);
     } catch (...) {
