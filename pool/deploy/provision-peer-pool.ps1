@@ -127,7 +127,12 @@ else { Say "  (could not generate a treasury address - set pooldonationaddress i
 # --- 4. write pool.cfg ---------------------------------------------------------
 Head "4. Writing pool.cfg"
 $poolCfg = Join-Path $PoolDir 'pool.cfg'
-if (Test-Path $poolCfg) { Copy-Item $poolCfg "$poolCfg.bak" -Force; Say "  backed up existing pool.cfg -> pool.cfg.bak" 'Gray' }
+if (Test-Path $poolCfg) {
+    Copy-Item $poolCfg "$poolCfg.bak" -Force
+    # Same secrets as pool.cfg, so the same locked ACL.
+    try { icacls "$poolCfg.bak" /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' 2>&1 | Out-Null } catch {}
+    Say "  backed up existing pool.cfg -> pool.cfg.bak" 'Gray'
+}
 $payouts = if ($NoPayouts) { '0' } else { '1' }
 $lines = @(
     "poolport=$PoolPort",

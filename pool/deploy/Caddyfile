@@ -23,6 +23,18 @@
 # run it by hand, dies as a task" symptom.
 {
 	storage file_system {$CADDY_DATA}
+
+	# Slow-client limits. Caddy holds each request until it is complete, so a
+	# client trickling headers or a body a byte at a time is cut off here and
+	# never reaches the pool server's 8 request workers.
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+			write 60s
+			idle 2m
+		}
+	}
 }
 
 {$DOMAIN} {
@@ -31,8 +43,14 @@
 	# Pool wire-protocol + stats + peer endpoints -> the pool server exe.
 	# Keep this list in sync with the routes in pool/PoolServer.cpp.
 	# /peer/* is how peer pools reach each other over HTTPS (token-gated).
-	@api path /permanent/* /list/* /keepalive /nodes.json /map.json /bad.json /pool/stats.json /peer/*
+	# /proof is a node's answer to its storage challenge; without it here the
+	# answer hit the static site, got 405, and no remote node could ever pass.
+	@api path /permanent/* /list/* /keepalive /proof /nodes.json /map.json /bad.json /pool/stats.json /peer/*
 	handle @api {
+		# Every pool request is small; the pool server refuses bodies over 64 KB.
+		request_body {
+			max_size 64KB
+		}
 		reverse_proxy 127.0.0.1:{$POOLPORT}
 	}
 

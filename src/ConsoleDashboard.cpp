@@ -496,11 +496,18 @@ void ConsoleDashboard::render() {
                 interval = 15.0; // aggressive polling until Kubo picks up the change
             }
         }
-        if (elapsed >= interval || !_ipfsAnnounceChecked) {
+        // Until the first check succeeds, retry every 30s rather than on every
+        // frame, and never start a second check while one is still running:
+        // this ran each 500ms frame, so a slow or stopped IPFS piled up threads.
+        if (elapsed >= interval || (!_ipfsAnnounceChecked && elapsed >= 30.0)) {
             // Only run once WebServer has had time to resolve external IP
             WebServer* ws = app->getWebServerIfSet();
-            if (ws && !ws->getExternalIP().empty() && ws->getExternalIP() != "unknown") {
-                std::thread([this]() { checkIpfsAnnounce(); }).detach();
+            if (ws && !ws->getExternalIP().empty() && ws->getExternalIP() != "unknown" &&
+                !_ipfsAnnounceInFlight.exchange(true)) {
+                std::thread([this]() {
+                    checkIpfsAnnounce();
+                    _ipfsAnnounceInFlight = false;
+                }).detach();
             }
         }
     }
@@ -782,10 +789,11 @@ void ConsoleDashboard::render() {
     }
 
     // Row: Balance (single column with DIM "(updates every 4h)" suffix)
-    if (!_payoutBalance.empty()) {
+    std::string balance = payoutBalance();
+    if (!balance.empty()) {
         std::string lp = std::string("Balance:") + std::string(COL1_LABEL_W - 8, ' ');
         out << ERASE_LINE << "  " << lp
-            << FG_GREEN << _payoutBalance << RESET
+            << FG_GREEN << balance << RESET
             << DIM << " (updates every 4h)" << RESET
             << "\n"; totalRows++;
     }
@@ -1606,6 +1614,11 @@ void ConsoleDashboard::listPoolNodes() {
  * balance shows "unavailable". Called from render() every frame but rate-limited
  * internally.
  */
+std::string ConsoleDashboard::payoutBalance() {
+    std::lock_guard<std::mutex> lock(_payoutMutex);
+    return _payoutBalance;
+}
+
 void ConsoleDashboard::loadPayoutInfo() {
     if (!_payoutLoaded) {
         try {
@@ -1630,33 +1643,51 @@ void ConsoleDashboard::loadPayoutInfo() {
 
     // Mirror to NodeStats every frame so the web console shows the payout address
     // immediately and picks up the balance one frame after the periodic fetch below.
-    NodeStats::instance().setPayout(_payoutAddress, _payoutBalance);
+    NodeStats::instance().setPayout(_payoutAddress, payoutBalance());
 
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration<double>(now - _lastBalanceTime).count();
-    if (elapsed < 14400.0 && !_payoutBalance.empty()) return; // refresh every 4 hours
-
-    try {
-        std::string response = CurlHandler::get(
-            "http://chainz.cryptoid.info/dgb/api.dws?q=getbalance&a=" + _payoutAddress, 5000);
-        // Response is a balance string like "21.2103" (varying decimal precision)
-        // Trim whitespace
-        while (!response.empty() && (response.back() == '\n' || response.back() == '\r' || response.back() == ' ')) {
-            response.pop_back();
-        }
-        // Format to exactly 4 decimal places
-        try {
-            double balance = std::stod(response);
-            std::ostringstream oss;
-            oss << std::fixed << std::setprecision(4) << balance;
-            _payoutBalance = oss.str() + " DGB";
-        } catch (...) {
-            _payoutBalance = response + " DGB"; // fallback to raw response
-        }
-        _lastBalanceTime = now;
-    } catch (...) {
-        if (_payoutBalance.empty()) _payoutBalance = "unavailable";
+    {
+        std::lock_guard<std::mutex> lock(_payoutMutex);
+        auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - _lastBalanceTime).count();
+        if (elapsed < 14400.0 && !_payoutBalance.empty()) return; // refresh every 4 hours
     }
+
+    // The lookup runs on its own thread: it used to run inside render(), freezing
+    // the dashboard for up to 5s whenever the explorer was slow or unreachable.
+    if (_payoutFetchInFlight.exchange(true)) return;
+    std::string address = _payoutAddress;
+    std::thread([this, address]() {
+        std::string balance;
+        try {
+            std::string response = CurlHandler::get(
+                "http://chainz.cryptoid.info/dgb/api.dws?q=getbalance&a=" + address, 5000);
+            // Response is a balance string like "21.2103" (varying decimal precision)
+            // Trim whitespace
+            while (!response.empty() && (response.back() == '\n' || response.back() == '\r' || response.back() == ' ')) {
+                response.pop_back();
+            }
+            // Format to exactly 4 decimal places
+            try {
+                double value = std::stod(response);
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(4) << value;
+                balance = oss.str() + " DGB";
+            } catch (...) {
+                balance = response + " DGB"; // fallback to raw response
+            }
+        } catch (...) {}
+        {
+            std::lock_guard<std::mutex> lock(_payoutMutex);
+            auto now = std::chrono::steady_clock::now();
+            if (!balance.empty()) {
+                _payoutBalance = balance;
+                _lastBalanceTime = now;
+            } else {
+                if (_payoutBalance.empty()) _payoutBalance = "unavailable";
+                _lastBalanceTime = now - std::chrono::seconds(14400 - 600); // try again in 10 minutes
+            }
+        }
+        _payoutFetchInFlight = false;
+    }).detach();
 }
 
 // ---- IPFS announce detection & repair --------------------------------------
@@ -1730,6 +1761,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
         std::lock_guard<std::mutex> lock(_ipfsAnnounceMutex);
         _ipfsAnnounceHint.clear();
         _ipfsAnnounceChecked = false;
+        _lastIpfsAnnounceCheck = std::chrono::steady_clock::now();   // retry in 30s, not next frame
         return;
     }
 

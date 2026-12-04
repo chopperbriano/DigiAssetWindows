@@ -73,7 +73,9 @@ void Threaded::_threadFunction() {
                     ++it;
                 }
             }
-            this_thread::sleep_for(chrono::milliseconds(10));// Avoid busy-waiting
+            //wait on the oldest task rather than a fixed 10ms nap: it returns the moment
+            //that task finishes, and otherwise wakes 20 times a second instead of 100
+            if (subThreads.size() >= _parallels) subThreads.front().wait_for(chrono::milliseconds(50));
         }
     }
 

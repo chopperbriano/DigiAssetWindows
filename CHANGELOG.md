@@ -20,6 +20,76 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.154 — security and performance review fixes (pool, node, setup 2.44.0)
+
+From a security and performance review of the pool server, the node and the scripts.
+
+**Pool server** (needs the new `DigiAssetPoolServer.exe` and a Caddy reload on the pool box):
+
+- **Storage-check answers now reach the pool.** Caddy never forwarded `POST /proof`, so every
+  remote node's answer hit the static site, got 405, and no remote node could pass a storage
+  check. `/proof` is now in the Caddyfile's API routes. `update-pool.ps1` flags the missing
+  route on a live box; `setup-caddy.ps1` regenerates the file.
+- **One node is paid once.** Nodes register under their full address (`/ip4/<ip>/.../p2p/<id>`),
+  so a router restart made a second row, and the old row kept passing on DHT provider records
+  for up to a week: the same node was paid twice. Payouts and storage assignments now take
+  one row per IPFS identity, keeping the node's best scores so a new IP doesn't cost it
+  standing.
+- **Someone else's IPFS node can't be registered for payouts.** The oldest registration of
+  an IPFS id owns it (by its secret). A new registration of that id under a different
+  secret is refused and never paid. A claim lapses after 30 days without a check-in, so a
+  reinstall that lost its config can register again.
+- **The pool's own node is matched exactly.** The self-check passed any registration that
+  merely contained the pool node's id. Registrations must now be a real libp2p id or a
+  multiaddr ending in one.
+- **Registration limits.** A payout address must look like a DigiByte address. At most 10
+  new nodes a day from one IP address, and 5,000 active rows in all. Existing nodes always
+  update.
+- **Slow clients can't tie up the pool.** Each request must arrive within 15 seconds in all
+  (the 10-second limit was per read, so a byte every few seconds held a worker for
+  minutes). Caddy now has header and body timeouts and a 64 KB body limit on the API routes.
+- **`POST /peer/announce` queues instead of fetching.** It fetched the announced URL inside
+  the request, holding a worker for up to 8 seconds, and accepted any URL, including the
+  pool's own kubo API. Announced and gossiped URLs must now be public http(s) hosts. They are
+  probed by the discovery thread, and the endpoint replies 202.
+- Token and secret checks are constant-time. `pool.cfg.bak` copies made by `add-peer.ps1` and
+  `provision-peer-pool.ps1` get pool.cfg's locked ACL.
+
+**Node:**
+
+- **No more duplicate pin jobs.** The IPFS job queue had no uniqueness rule, so every start
+  queued another pin for every file on top of the ones still waiting. A slow node worked
+  through the same file two or three times, each up to the pin timeout. Duplicates are
+  removed at start and can't come back, and a file that's already pinned is skipped without
+  asking IPFS.
+- **The web console answers only `localhost`.** A web page could point its own host name at
+  127.0.0.1 and read `/api/status.json` (payout address, balances) as same-origin; requests
+  naming any other host are refused. The console's files are found next to the exe, not
+  relative to the working folder. That could resolve to `C:\web`, which any account can
+  create.
+- **Lighter when idle.** At the chain tip the analyzer checks one block hash per tick
+  instead of two calls (4 RPC a second became 2). The IPFS worker checks its queue once a
+  second per slot after 10 idle seconds, instead of 100 queries and new threads a second.
+  The asset count is cached for 30 seconds.
+- **The dashboard can't stall or pile up threads.** The IPFS-announce check started a new
+  thread every frame while it was due or failing; now one at a time, retrying every 30
+  seconds. The payout-balance lookup ran inside the redraw (up to 5 seconds frozen); it now
+  runs in the background and retries in 10 minutes if the explorer is down.
+- **Pool secret.** New installs get a 32-character secret from the OS random source; the old
+  8-character one came from a generator with at most 2^32 states. An existing secret is
+  kept, since the pool binds it to the node. The secret is no longer written to the log.
+
+**Setup 2.44.0:**
+
+- **The install folders are closed to other accounts.** `C:\DigiAssetWindows` and
+  `C:\DigiByte` inherited "any signed-in user can modify" from `C:\`. The maintenance task
+  runs `setup-digiasset.ps1` from one and restarts `digibyted.exe` from the other, as SYSTEM,
+  so any local account could get SYSTEM rights. Install, Repair and every maintenance run now
+  set them to SYSTEM and Administrators full control, the node's own user Modify, and others
+  read-only. A folder that isn't open to everyone is left alone.
+- **Downloads go to `C:\DigiAssetWindows\tmp`,** not `%TEMP%` (`C:\Windows\Temp` under SYSTEM),
+  where another account could plant the folder and swap an installer before it ran.
+
 ## 0.3.3-win.153 — the dashboard follows a new IP after a router restart
 
 - **External IP is refreshed while the node runs.** The dashboard's External IP, the

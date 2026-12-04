@@ -283,6 +283,24 @@ private:
     // A storage challenge for this node as a JSON object, or "" for none.
     std::string challengeFor(const std::string& peerId);
     void handleProof(const std::string& body, int& outStatus, std::string& outBody);
+    // The one way a node gets into the nodes table (keepalive and /list both
+    // call it). Refuses a malformed peerId or payout address, and limits NEW
+    // rows: NEW_ROWS_PER_IP_PER_DAY per client IP and MAX_NODE_ROWS in all, so a
+    // script can't flood the table (and the verifier's queue) with fake nodes.
+    // Existing rows always update. Returns true if the row exists afterwards.
+    bool registerNode(const std::string& peerId, const std::string& payout,
+                      const std::string& secret, const std::string& clientIp);
+    static const size_t NEW_ROWS_PER_IP_PER_DAY = 10;
+    static const unsigned int MAX_NODE_ROWS = 5000;
+    std::mutex _regMutex;
+    std::map<std::string, std::vector<int64_t>> _newRowsByIp;   // clientIp -> new-row times, last 24h
+
+    // POST /peer/announce only queues the URL; the discovery thread probes it
+    // on its next cycle, so an announcement never holds a request worker for
+    // a slow fetch. Bounded; guarded by _peerMutex.
+    std::set<std::string> _announceQueue;
+    static const size_t MAX_ANNOUNCE_QUEUE = 50;
+
     // GET/POST /list/<floor>.json — registers a payout address and returns
     // the assets a node should pin at/above the given payout floor. Reports
     // the pool's payout-enabled state so the client shows an honest status.

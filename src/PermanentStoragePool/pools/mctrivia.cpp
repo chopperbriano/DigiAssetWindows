@@ -21,6 +21,7 @@
 #include "crypto/SHA256.h"
 #include <jsoncpp/json/json.h>
 #include <algorithm>
+#include <random>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -301,7 +302,14 @@ void mctrivia::_setConfig(const Config& config) {
     // identity each restart. Read from config; generate + persist on first run.
     _secretCode = config.getString(configPrefix() + "secret", "");
     if (_secretCode.empty()) {
-        _secretCode = utils::generateRandom(8, utils::CodeType::ALPHANUMERIC);
+        //32 characters, each drawn straight from the OS random source: 165 bits.  The
+        //old 8 characters came from an mt19937 seeded once, so at most 2^32 secrets
+        //were possible.  An existing secret is kept, since the pool binds it to this node
+        {
+            static const char chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            std::random_device rd;
+            for (int i = 0; i < 32; i++) _secretCode += chars[rd() % 36];
+        }
         try {
             std::lock_guard<std::mutex> cfgLock(configWriteMutex());
             Config writable("config.cfg");
@@ -811,13 +819,14 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
     if (!extra.empty()) url += "/" + extra;
 
     // Diagnostic detail at DEBUG level only — visible after pressing [L] in the
-    // dashboard. Includes the secret, so we never want it at INFO.
+    // dashboard. The secret itself is never logged: logs get pasted into chats
+    // and bug reports, and the secret is what lets this node claim its payouts.
     if (command == KEEP_ALIVE) {
         log->addMessage("PSP keepalive REQUEST: url=" + url, Log::DEBUG);
         log->addMessage("PSP keepalive REQUEST body: address=" + address +
                         "&peerId=" + peerId +
                         "&visible=" + (_visible ? std::string("v") : std::string("h")) +
-                        "&secret=" + _secretCode, Log::DEBUG);
+                        "&secret=" + (_secretCode.empty() ? std::string("(none)") : std::string("(set)")), Log::DEBUG);
     }
 
     std::string response;

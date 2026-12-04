@@ -125,15 +125,21 @@ void IPFS::mainFunction() {
     unsigned int maxSleep; //ms
     IPFSCallbackFunction callback;
     db->getNextIPFSJob(jobIndex, cid, sync, extra, maxSleep, callback);
+    static atomic<int64_t> lastJobSeenMs{0};
+    int64_t nowMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     if (jobIndex == 0) {
-        //no waiting jobs so pause briefly before checking again. While idle
+        //no waiting jobs so pause before checking again. While idle
         //nothing else touches the API, so refresh the liveness flag here or it
         //would stay stuck at its last value (self-throttled to one call/30s).
         _heartbeatIfIdle();
-        chrono::milliseconds dura(100);
-        this_thread::sleep_for(dura);
+        //100ms while work is arriving; after 10 idle seconds, 1s. Every parallel slot
+        //(ipfsparallel, default 10) runs this, so a fixed 100ms meant ~100 job-table
+        //queries and as many new threads a second on a node with nothing to do
+        bool longIdle = nowMs - lastJobSeenMs.load() > 10000;
+        this_thread::sleep_for(chrono::milliseconds(longIdle ? 1000 : 100));
         return;
     }
+    lastJobSeenMs = nowMs;
 
     //check if it is a known bad cid
     if (!isValidCID(cid) || isLostCID(cid)) {
@@ -147,11 +153,13 @@ void IPFS::mainFunction() {
     bool failed = false;
     if (sync == "pin") {
         try {
+            //already pinned: every start re-queues a pin for every file, and asking kubo
+            //again costs a round trip each (or a full timeout when kubo is busy)
             //check if max size exceeded
-            if (
+            if (!isPinned(cid) && (
                     extra.empty() ||              //no restrictions
                     (getSize(cid) < stoul(extra)) //within restrictions
-            ) {
+            )) {
                 _command("pin/add/" + cid, {}, _timeoutPin * 1000);
                 std::lock_guard<std::mutex> lock(_pinnedCacheMutex);
                 _pinnedCache.insert(cid);

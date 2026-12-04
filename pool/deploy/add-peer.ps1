@@ -86,6 +86,9 @@ $lines = Set-Key $lines 'poolpeertoken' $Token
 if (-not (Get-Key $lines 'poolpeerpayoutdedupe')) { $lines = Set-Key $lines 'poolpeerpayoutdedupe' '1' }
 
 Copy-Item -Path $PoolCfg -Destination "$PoolCfg.bak" -Force
+# The backup holds the same tokens and RPC password: give it pool.cfg's locked ACL
+# (SYSTEM + Administrators only), not the folder's inherited one.
+try { icacls "$PoolCfg.bak" /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' 2>&1 | Out-Null } catch {}
 Set-Content -Path $PoolCfg -Value $lines -Encoding ASCII
 Say "  pool.cfg updated: poolpeers=$($peerList -join ','), poolpeertoken set (backup: $PoolCfg.bak)" 'Green'
 

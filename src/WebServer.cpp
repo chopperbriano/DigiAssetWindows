@@ -30,8 +30,12 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <cctype>
 #include <fstream>
 #include <filesystem>
+#ifdef _WIN32
+#include <windows.h>   // GetModuleFileNameW (after Boost, which brings in winsock2 first)
+#endif
 #include <sys/stat.h>
 
 namespace beast = boost::beast;
@@ -60,6 +64,24 @@ static std::string getMimeType(const std::string& path) {
     return "text/html";
 }
 
+// True for a Host header naming this machine's loopback: localhost (or a
+// *.localhost name), 127.x.x.x or [::1], with or without a port. Empty (an
+// HTTP/1.0 client with no Host) is allowed: a browser always sends one.
+static bool isLoopbackHost(std::string host) {
+    if (host.empty()) return true;
+    for (char& c: host) c = (char) std::tolower((unsigned char) c);
+    if (host.rfind("[::1]", 0) == 0) return host.size() == 5 || host[5] == ':';
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    if (host == "localhost") return true;
+    if (host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0) return true;
+    if (host.rfind("127.", 0) == 0) {
+        for (char c: host) if (!(std::isdigit((unsigned char) c) || c == '.')) return false;
+        return true;
+    }
+    return false;
+}
+
 // ---- WebServer implementation -----------------------------------------------
 
 // Reads the "webport" setting (default 8090) from the config file, then locates
@@ -70,19 +92,34 @@ WebServer::WebServer(const std::string& configFile) {
     Config config(configFile);
     _port = static_cast<unsigned short>(config.getInteger("webport", 8090));
 
-    // Determine paths relative to the executable
-    // In a typical layout: exe is in build/src/Release/, web files are in web/
-    _webRoot = "../../../web/";
-    _srcRoot = "../../../src/";
-
-    // If running from the repo root, adjust
-    if (!fileExistsLocal(_webRoot + "index.html")) {
-        _webRoot = "web/";
-        _srcRoot = "src/";
+    // Locate web/ from the EXECUTABLE's folder, never the working directory. The
+    // old CWD-relative "../../../web/" resolved to C:\web for a node started in
+    // C:\DigiAssetWindows, a folder any local account can create - and whatever
+    // it held was served as the dashboard on localhost:8090, with same-origin
+    // access to /api/status.json.
+    //   installed:  <exe dir>/web/
+    //   dev build:  <repo>/build/src/Release/<exe> -> <repo>/web/, and only when
+    //               <repo>/CMakeLists.txt exists, i.e. it really is a checkout.
+    std::filesystem::path exeDir = std::filesystem::current_path();
+#ifdef _WIN32
+    {
+        wchar_t buf[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) exeDir = std::filesystem::path(buf).parent_path();
     }
-    if (!fileExistsLocal(_webRoot + "index.html")) {
-        _webRoot = "../web/";
-        _srcRoot = "../src/";
+#endif
+    std::filesystem::path repo = exeDir.parent_path().parent_path().parent_path();
+    std::error_code fec;
+    if (std::filesystem::exists(exeDir / "web" / "index.html", fec)) {
+        _webRoot = (exeDir / "web").string() + "/";
+        _srcRoot = (exeDir / "src").string() + "/";
+    } else if (std::filesystem::exists(repo / "CMakeLists.txt", fec) &&
+               std::filesystem::exists(repo / "web" / "index.html", fec)) {
+        _webRoot = (repo / "web").string() + "/";
+        _srcRoot = (repo / "src").string() + "/";
+    } else {
+        _webRoot = (exeDir / "web").string() + "/";   // missing: requests 404
+        _srcRoot = (exeDir / "src").string() + "/";
     }
 }
 
@@ -540,6 +577,22 @@ void WebServer::serverLoop() {
                 }
 
                 std::string target(req.target());
+
+                // DNS rebinding guard. A web page on any site can point its own
+                // host name at 127.0.0.1 and then read this server as same-origin,
+                // payout address and wallet balances included. The browser still
+                // sends that site's name as Host, so answer only loopback names.
+                // /api/digidollar.json is exempt: it is public chain data, and a
+                // pool box serves it through Caddy under the pool's own domain.
+                if (target.rfind("/api/digidollar.json", 0) != 0 && !isLoopbackHost(std::string(req[http::field::host]))) {
+                    res.result(http::status::forbidden);
+                    res.set(http::field::content_type, "text/plain");
+                    res.body() = "Open the console at http://localhost:" + std::to_string(_port) + "/";
+                    res.prepare_payload();
+                    http::write(socket, res, ec);
+                    continue;
+                }
+
                 if (target.empty() || target[0] != '/' || target.find("..") != std::string::npos) {
                     res.result(http::status::bad_request);
                     res.set(http::field::content_type, "text/html");

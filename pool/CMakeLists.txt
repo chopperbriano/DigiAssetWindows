@@ -33,6 +33,7 @@ set(HEADER_FILES
         PoolLog.h
         CoreRpc.h
         StoragePlan.h
+        PeerIdent.h
         KuboClient.h
         )
 

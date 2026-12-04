@@ -775,9 +775,17 @@ void Database::initializeClassValues() {
     }
     sqlite3_finalize(stmt1);
 
-    //initialize ipfs(remove all non-permanent jobs and any pauses)
+    //initialize ipfs(remove all non-permanent jobs and any pauses).  Then collapse duplicate
+    //pin/unpin jobs and add a unique index so INSERT OR IGNORE really ignores: without it
+    //every start re-queued a pin for every file on top of the ones still waiting, and a
+    //slow node worked through the same CID several times, each up to the pin timeout.
     char* zErrMsg = nullptr;
-    const char* sqlInt11 = "DELETE FROM ipfs WHERE callback LIKE \"_\";UPDATE ipfs SET pause=NULL,lock=0;";
+    const char* sqlInt11 =
+            "DELETE FROM ipfs WHERE callback LIKE \"_\";UPDATE ipfs SET pause=NULL,lock=0;"
+            "DELETE FROM ipfs WHERE sync IN ('pin','unpin') AND callback='' AND jobIndex NOT IN "
+            "(SELECT MIN(jobIndex) FROM ipfs WHERE sync IN ('pin','unpin') AND callback='' GROUP BY sync, cid);"
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ipfs_pinjob ON ipfs(sync, cid) "
+            "WHERE sync IN ('pin','unpin') AND callback='';";
     rc = sqlite3_exec(_db, sqlInt11, Database::defaultCallback, nullptr, &zErrMsg);
     if (rc != SQLITE_OK) {
         sqlite3_free(zErrMsg);
@@ -2200,7 +2208,13 @@ std::vector<AssetHolder> Database::getAssetHolders(string assetId) {
  * Returns the number of unique assets (distinct assetIds) on the chain.
  */
 uint64_t Database::getAssetCountOnChain() {
-    char* zErrMsg = nullptr;
+    //Cached for 30s.  The assetId index is only built once sync finishes, so until
+    //then this is a full scan of the assets table plus a temporary sort - and the
+    //console dashboard, the web console and getnodestats each asked every few seconds
+    std::lock_guard<std::mutex> lock(_assetCountMutex);
+    auto now = std::chrono::steady_clock::now();
+    if (_assetCountCached != 0 && now - _assetCountAt < std::chrono::seconds(30)) return _assetCountCached;
+
     sqlite3_stmt* stmt = nullptr;
     uint64_t count = 0;
     if (sqlite3_prepare_v2(_db, "SELECT COUNT(DISTINCT assetId) FROM assets", -1, &stmt, nullptr) == SQLITE_OK) {
@@ -2209,6 +2223,8 @@ uint64_t Database::getAssetCountOnChain() {
         }
         sqlite3_finalize(stmt);
     }
+    _assetCountCached = count;
+    _assetCountAt = now;
     return count;
 }
 

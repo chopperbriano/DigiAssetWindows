@@ -44,6 +44,7 @@
 #include <future>
 #include <iomanip>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <sqlite3.h>
 #include <string>
@@ -452,6 +453,10 @@ private:
     std::mutex _mutexGetNextIPFSJob;
     std::mutex _mutexRemoveIPFSJob;
     std::mutex _mutexUpdateStats;
+    //getAssetCountOnChain's 30-second cache (see there)
+    std::mutex _assetCountMutex;
+    uint64_t _assetCountCached = 0;
+    std::chrono::steady_clock::time_point _assetCountAt{};
 
     void buildTables(unsigned int dbVersionNumber = 0);
     void initializeClassValues();

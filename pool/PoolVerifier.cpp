@@ -11,6 +11,7 @@
 #include "PoolDatabase.h"
 #include "CurlHandler.h"
 #include "KuboClient.h"
+#include "PeerIdent.h"
 #include <chrono>
 #include <iostream>
 #include <sstream>
@@ -36,17 +37,11 @@ namespace {
         return out.str();
     }
 
-    // Extract the bare libp2p peerId from a bare id or a /p2p/<id>[/...] multiaddr,
-    // so provider records match a registered peer by EXACT identity. A substring
-    // match let an attacker register a peerId embedding a real provider's id and
-    // pass verification/coverage without hosting anything. (audit M2)
-    std::string extractPeerId(const std::string& s) {
-        size_t p = s.rfind("/p2p/");
-        std::string id = (p == std::string::npos) ? s : s.substr(p + 5);
-        size_t slash = id.find('/');
-        if (slash != std::string::npos) id = id.substr(0, slash);
-        return id;
-    }
+    // Provider records match a registered peer by EXACT identity (the bare
+    // libp2p id). A substring match let an attacker register a peerId embedding
+    // a real provider's id and pass verification/coverage without hosting
+    // anything. (audit M2)
+    using PeerIdent::extractPeerId;
 }
 
 // Hold a reference to the shared pool database and remember the base URL of
@@ -139,12 +134,12 @@ void PoolVerifier::loop() {
             if (!_running.load()) break;
             _probesAttempted.fetch_add(1);
 
-            // Auto-verify if the peer's multiaddr contains the local node's
-            // own peerId. Same-machine = serving by definition.
-            bool isSelf = false;
-            if (!localPeerId.empty() && peer.find(localPeerId) != std::string::npos) {
-                isSelf = true;
-            }
+            // Auto-verify if the row's identity IS the local node's peerId.
+            // Same-machine = serving by definition. Exact match only: a
+            // substring test passed any registration that merely contained
+            // our id (for example one ending in our id plus extra characters),
+            // handing a full coverage score to someone hosting nothing.
+            bool isSelf = !localPeerId.empty() && extractPeerId(peer) == localPeerId;
 
             bool ok = isSelf ? true : verifyPeer(peer, providers);
             if (ok) {

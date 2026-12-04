@@ -95,12 +95,16 @@ private:
     // Zero-initialized time_point means "not currently initializing".
     std::chrono::steady_clock::time_point _initializingSince{};
 
-    // Payout address and balance (refreshed every 60 seconds)
+    // Payout address and balance (balance refreshed every 4 hours, on a
+    // background thread; _payoutMutex guards the balance and its timestamp)
     std::string _payoutAddress;
     std::string _payoutBalance;
     std::chrono::steady_clock::time_point _lastBalanceTime;
     bool _payoutLoaded = false;
+    std::mutex _payoutMutex;
+    std::atomic<bool> _payoutFetchInFlight{false};
     void loadPayoutInfo();
+    std::string payoutBalance();
 
     // PSP pool status (refreshed every 10 minutes). checkPspRegistration()
     // runs on a detached background thread, so every touch of these fields
@@ -186,6 +190,7 @@ private:
     bool _ipfsSwarmPortOpen = false;         // ifconfig.co reports the swarm port reachable
     std::string _ipfsSeenAtOtherIp;         // IPFS seen at a public IP that isn't ours; publicip unset
     bool _ipfsAnnounceChecked = false;      // we've completed at least one check
+    std::atomic<bool> _ipfsAnnounceInFlight{false}; // a checkIpfsAnnounce thread is running
     bool _ipfsAnnounceFixApplied = false;   // F was pressed; poll aggressively until Kubo catches up
     std::string _ipfsAnnounceHint;          // dashboard status line, empty if all good
     std::chrono::steady_clock::time_point _lastIpfsAnnounceCheck;

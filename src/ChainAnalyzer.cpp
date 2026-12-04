@@ -900,6 +900,14 @@ void ChainAnalyzer::phaseSync() {
                 db->walCheckpoint();
                 lastCheckpointTime = chrono::steady_clock::now();
             }
+            //one cheap call per tick while nothing changes: the tip is still the block we
+            //are on.  This polled getblockhash + getblock every 500ms (4 RPC a second)
+            //for a chain that moves once every 15 seconds
+            try {
+                if (dgb->getbestblockhash() == hash) continue;
+            } catch (...) {
+                //fall through to the full check, which reports errors the usual way
+            }
             string currentHash = dgb->getBlockHash(_height);
             if (hash != currentHash) {
                 if (pipelineActive) { dgb->stopPrefetch(); pipelineActive = false; }

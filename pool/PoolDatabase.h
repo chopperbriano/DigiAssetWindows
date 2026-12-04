@@ -41,10 +41,19 @@ public:
     // the same peerId may only change payoutAddress if it presents the matching
     // secret - this stops a payout-address takeover by re-POSTing a victim's
     // peerId (audit M1). A mismatched secret is rejected entirely.
-    void upsertNode(const std::string& peerId,
-                    const std::string& payoutAddress,
-                    const std::string& secret = "",
-                    const std::string& observedIp = "");
+    // A NEW row is also refused when its libp2p id (the /p2p/<id> at the end)
+    // already belongs to another secret: the oldest row for an id owns it, so a
+    // stranger can't register someone else's node under a new address.
+    // allowNew=false refuses new rows outright (the server's registration limit)
+    // while still updating existing ones.
+    enum class Upsert { Inserted, Updated, Rejected, Limited };
+    Upsert upsertNode(const std::string& peerId,
+                      const std::string& payoutAddress,
+                      const std::string& secret = "",
+                      const std::string& observedIp = "",
+                      bool allowNew = true);
+    // Is there a row for exactly this peerId?
+    bool nodeExists(const std::string& peerId);
 
     // Dial-back verification state. The PoolVerifier thread calls these
     // after each probe attempt.
@@ -162,7 +171,10 @@ public:
 
     // Storage plan inputs. Eligible nodes (seen 7d, verified 24h, fewer than 3
     // consecutive failures) with their scores, and every distinct CID with its
-    // measured size (0 = not measured yet).
+    // measured size (0 = not measured yet). One node per libp2p identity: the
+    // owner's most recently seen row, carrying the best scores of the owner's
+    // eligible rows, so an IP change neither pays twice nor resets the node's
+    // standing (see PeerIdent::payableRows).
     std::vector<StoragePlan::Node> getPlanNodes();
     std::vector<StoragePlan::Cid> getPlanCids();
     std::vector<std::string> getCidsMissingSize(unsigned int limit);

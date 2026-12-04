@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.43.0'
+$SCRIPT_VERSION = '2.44.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
@@ -171,7 +171,10 @@ $LogDir         = Join-Path $DigiAssetDir 'logs'
 $LogFile        = Join-Path $LogDir       'setup.log'
 $StateFile      = Join-Path $DigiAssetDir 'state\versions.json'
 $InstalledScript= Join-Path $DigiAssetDir 'setup-digiasset.ps1'
-$Tmp            = Join-Path $env:TEMP     'digiasset-setup'
+# Downloads land in the install folder, not %TEMP%: run as SYSTEM, %TEMP% is
+# C:\Windows\Temp, where any account can create digiasset-setup first and swap an
+# installer between download and launch. See Protect-InstallDir / Protect-TmpDir.
+$Tmp            = Join-Path $DigiAssetDir 'tmp'
 
 $TaskDigiByte   = 'DigiStampDigiByte'   # legacy headless task (removed on upgrade)
 $TaskIpfs       = 'DigiStampIPFS'       # legacy headless task (removed on upgrade)
@@ -287,6 +290,67 @@ function Protect-SecretFile($path) {
     } catch { Log "  (could not restrict permissions on $path)" 'WARN' }
 }
 
+# Close an install folder to other local accounts. A folder made directly under C:\
+# inherits "Authenticated Users: Modify" from the drive root, so ANY signed-in account
+# could replace setup-digiasset.ps1 or digibyted.exe - and the maintenance task runs
+# the one and restarts the other as SYSTEM. New ACL: SYSTEM + Administrators full
+# control, the node's own user(s) Modify (the node and DigiByte-Qt run as them and
+# write here), everyone else read-only. Only touches a folder that everyone can
+# write to today, so a folder the operator already locked down (or one inside
+# Program Files) is left exactly as it is. Secret files keep their own tighter ACL
+# (Protect-SecretFile removed their inheritance, so this doesn't loosen them).
+function Protect-InstallDir($dir) {
+    if (-not $dir -or -not (Test-Path $dir)) { return }
+    if (-not (Test-Admin)) { return }
+    try {
+        # Everyone, Authenticated Users, Users, Interactive
+        $open = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4')
+        # Write bits only: Modify and FullControl also carry the read bits, which
+        # would make plain read access look like write access.
+        $writeBits = [Security.AccessControl.FileSystemRights]'CreateFiles, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        $acl = Get-Acl -LiteralPath $dir
+        $exposed = $false
+        foreach ($rule in $acl.Access) {
+            if ($rule.AccessControlType -ne 'Allow') { continue }
+            try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+            if ($open -contains $sid -and ($rule.FileSystemRights -band $writeBits)) { $exposed = $true; break }
+        }
+        if (-not $exposed) { return }
+        $owners = @(Get-NodeOwnerSids | Where-Object { $_ -and $_ -ne 'S-1-5-18' })
+        if ($owners.Count -eq 0) {
+            # Without the node's own user the node could no longer write its database.
+            Log "  (left permissions on $dir open: could not tell which account runs the node)" 'WARN'
+            return
+        }
+        $grant = @('*S-1-5-18:(OI)(CI)(F)', '*S-1-5-32-544:(OI)(CI)(F)', '*S-1-5-32-545:(OI)(CI)(RX)')
+        foreach ($sid in $owners) { $grant += "*${sid}:(OI)(CI)(M)" }
+        icacls $dir /inheritance:r /grant:r @grant 2>&1 | Out-Null
+        # Owner too: an owner can always rewrite the ACL, and whoever made the folder
+        # first (on a fresh PC, possibly not us) owns it.
+        if ($LASTEXITCODE -eq 0) { icacls $dir /setowner '*S-1-5-32-544' 2>&1 | Out-Null }
+        if ($LASTEXITCODE -eq 0) { Log "  locked $dir to SYSTEM, Administrators and the node's user (other accounts read-only)" 'OK' }
+        else { Log "  (could not restrict permissions on $dir - icacls exit $LASTEXITCODE)" 'WARN' }
+    } catch { Log "  (could not restrict permissions on ${dir}: $($_.Exception.Message))" 'WARN' }
+}
+
+# Reset the download folder to what it inherits from the (locked) install folder,
+# owned by Administrators, so nothing planted in it earlier keeps its own ACL.
+function Protect-TmpDir {
+    Ensure-Dir $Tmp
+    if (-not (Test-Admin)) { return }
+    try {
+        icacls $Tmp /reset /T /Q 2>&1 | Out-Null
+        icacls $Tmp /setowner '*S-1-5-32-544' /T /Q 2>&1 | Out-Null
+    } catch {}
+}
+
+# Both install folders, then the download folder inside one of them.
+function Protect-InstallDirs {
+    Protect-InstallDir $DigiAssetDir
+    Protect-InstallDir $DigiByteDir
+    Protect-TmpDir
+}
+
 # The people who run this node: the account recorded at install, whoever is signed in
 # at the console, and whoever runs this script (unless that is SYSTEM). Local and
 # domain user SIDs only.
@@ -298,7 +362,7 @@ function Get-NodeOwnerSids {
     foreach ($n in ($names | Where-Object { $_ })) {
         try { $sids += ([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value } catch {}
     }
-    return @($sids | Where-Object { $_ -like 'S-1-5-21-*' } | Select-Object -Unique)
+    return @($sids | Where-Object { $_ -like 'S-1-5-21-*' -or $_ -like 'S-1-12-1-*' } | Select-Object -Unique)   # local/domain, or Entra ID
 }
 
 # DigiByte-Qt must find our data folder and settings however it is started: the logon
@@ -2050,7 +2114,7 @@ function Install-DigiAsset {
 # next to the exe; they ship as web.zip in the release. Non-fatal: an older
 # release without web.zip simply leaves the previous web/ (or none) in place.
 function Install-WebAssets {
-    $zip = Join-Path $env:TEMP 'digiasset-web.zip'
+    $zip = Join-Path $Tmp 'digiasset-web.zip'
     if (-not (Get-File "https://github.com/$Repo/releases/latest/download/web.zip" $zip)) {
         Log '  (web console assets not in this release - skipping)' 'WARN'; return
     }
@@ -2631,6 +2695,7 @@ function Invoke-Install {
 
     Ensure-Dir $DigiAssetDir; Ensure-Dir $DigiByteDir; Ensure-Dir $Tmp; Ensure-Dir $LogDir
     Log "===== DigiAsset for Windows - installer (script v$SCRIPT_VERSION) =====" 'OK'
+    Protect-InstallDirs
 
     $localIp = Get-LocalIPv4
 
@@ -3267,6 +3332,7 @@ function Invoke-LaunchNode {
 function Invoke-Repair {
     Ensure-Dir $Tmp; Ensure-Dir $LogDir
     Log "----- repair (script v$SCRIPT_VERSION) -----" 'STEP'
+    Protect-InstallDirs
     if (-not (Test-Path $DgbConf)) { throw "$DgbConf not found - nothing to repair on this PC. Run the installer instead." }
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
@@ -3326,6 +3392,7 @@ function Invoke-Service {
     Ensure-Dir $Tmp; Ensure-Dir $LogDir
     Log "----- maintenance run (script v$SCRIPT_VERSION) -----"
     if (-not (Test-Admin)) { Log 'not elevated - some update/heal actions may fail (this normally runs as SYSTEM).' 'WARN' }
+    Protect-InstallDirs
     $state = Read-State
     $problems = @()
 

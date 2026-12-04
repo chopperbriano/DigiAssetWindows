@@ -22,6 +22,8 @@
 #include "CurlHandler.h"
 #include "WalletLock.h"
 #include "KuboClient.h"
+#include "PeerIdent.h"
+#include "PoolLog.h"
 #include "StoragePlan.h"
 #include "crypto/SHA256.h"
 #include "Version.h"
@@ -536,11 +538,16 @@ void PoolServer::handleConnection(boost::asio::ip::tcp::socket socket, uint64_t 
         // Hard read/write deadline so a slow client (slowloris / RUDY) can't park
         // a worker thread forever - without this, 8 trickle connections take the
         // whole pool offline. (audit MUST-FIX #6)
+        // SO_RCVTIMEO bounds ONE read, so a client sending a byte every few
+        // seconds still held the worker for minutes; the whole request must
+        // also arrive within REQUEST_DEADLINE.
         {
-            int timeoutMs = 10000;   // 10s; Windows SO_RCVTIMEO optval is ms
+            int timeoutMs = 5000;   // 5s per read; Windows SO_RCVTIMEO optval is ms
             setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, (const char*) &timeoutMs, sizeof(timeoutMs));
             setsockopt(socket.native_handle(), SOL_SOCKET, SO_SNDTIMEO, (const char*) &timeoutMs, sizeof(timeoutMs));
         }
+        const auto REQUEST_DEADLINE = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        auto pastDeadline = [&]() { return std::chrono::steady_clock::now() > REQUEST_DEADLINE; };
         // Read request headers. HTTP headers are terminated by \r\n\r\n.
         // We read in chunks until we see the terminator or exceed a sanity
         // cap. For the pool server's tiny requests, 16 KB is plenty.
@@ -550,7 +557,7 @@ void PoolServer::handleConnection(boost::asio::ip::tcp::socket socket, uint64_t 
         char chunk[1024];
         size_t bodyStart = std::string::npos;
 
-        while (buf.size() < MAX_HEADER) {
+        while (buf.size() < MAX_HEADER && !pastDeadline()) {
             boost::system::error_code ec;
             size_t n = socket.read_some(boost::asio::buffer(chunk, sizeof(chunk)), ec);
             if (ec || n == 0) break;
@@ -612,11 +619,13 @@ void PoolServer::handleConnection(boost::asio::ip::tcp::socket socket, uint64_t 
         // Read the body (part already in buf + any remainder from the socket).
         std::string body = buf.substr(bodyStart);
         while (body.size() < contentLength) {
+            if (pastDeadline()) return;
             boost::system::error_code ec;
             size_t n = socket.read_some(boost::asio::buffer(chunk, sizeof(chunk)), ec);
             if (ec || n == 0) break;
             body.append(chunk, n);
         }
+        if (body.size() < contentLength) return;   // client gave up or timed out mid-body
         if (body.size() > contentLength) body.resize(contentLength);
 
         // Resolve the registering node's real IP (X-Forwarded-For behind the
@@ -1136,7 +1145,7 @@ void PoolServer::setPeers(const std::vector<std::string>& peers, const std::stri
 
 bool PoolServer::peerAuthOk(const std::string& query) const {
     if (_peerToken.empty()) return true;   // no token configured = open peer API
-    return queryParam(query, "token") == _peerToken;
+    return PeerIdent::constTimeEquals(queryParam(query, "token"), _peerToken);
 }
 
 std::vector<PoolServer::PeerState> PoolServer::getPeerStates() {
@@ -1362,12 +1371,21 @@ void PoolServer::discoveryLoop() {
                 std::string u = arr.substr(p + 1, e - p - 1);
                 p = e + 1;
                 if (u.empty() || u == _publicUrl) continue;
-                if (u.rfind("https://", 0) != 0 && u.rfind("http://", 0) != 0) continue;
+                if (!PeerIdent::isSafePoolUrl(u)) continue;
                 toProbe.insert(u);
+                if (toProbe.size() >= MAX_DIR) break;
             }
+        }
+        // URLs announced to us since the last cycle (POST /peer/announce).
+        {
+            std::lock_guard<std::mutex> lk(_peerMutex);
+            toProbe.insert(_announceQueue.begin(), _announceQueue.end());
+            _announceQueue.clear();
         }
         // On-chain: scan new blocks for peer announcements (seedless discovery).
         onchainScan(toProbe);
+        for (auto it = toProbe.begin(); it != toProbe.end();)
+            it = PeerIdent::isSafePoolUrl(*it) ? std::next(it) : toProbe.erase(it);
 
         // Probe + refresh the directory.
         for (const auto& u: toProbe) {
@@ -1419,29 +1437,28 @@ void PoolServer::handlePeerList(const std::string& /*query*/, int& /*outStatus*/
 void PoolServer::handlePeerAnnounce(const std::string& body, int& outStatus, std::string& outBody) {
     std::string url = peerJsonStr(body, "url");
     while (!url.empty() && url.back() == '/') url.pop_back();
-    if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
+    // A public http(s) host only: the pool fetches this URL, so a loopback or
+    // LAN address would let anyone make it poke its own kubo API or Core RPC.
+    if (!PeerIdent::isSafePoolUrl(url)) {
         outStatus = 400;
-        outBody = "{\"error\":\"url must be http(s)\"}";
+        outBody = "{\"error\":\"url must be a public http(s) address\"}";
         return;
     }
     if (url == _publicUrl) { outBody = "{\"ok\":true}"; return; }
-    // Validate: it must actually serve a pool stats page before we list it.
-    DiscoveredPool dp;
-    std::string nodes;
-    if (!probePool(url, dp, nodes)) {
-        outStatus = 400;
-        outBody = "{\"error\":\"that url did not respond as a pool (/pool/stats.json)\"}";
-        return;
-    }
+    // Queue it; the discovery thread probes /pool/stats.json on its next cycle
+    // and lists it only if it answers as a pool. Probing here held a request
+    // worker for up to 8 s per call, and 8 workers is the whole server.
     {
         std::lock_guard<std::mutex> lk(_peerMutex);
-        const size_t MAX_DIR = 1000;
-        if (_directory.size() < MAX_DIR || _directory.count(url)) {
-            _directory[url] = dp;
-            _directoryNodesJson[url] = nodes;
+        if (!_directory.count(url) && _announceQueue.size() >= MAX_ANNOUNCE_QUEUE) {
+            outStatus = 503;
+            outBody = "{\"error\":\"too many announcements waiting - try again later\"}";
+            return;
         }
+        if (!_directory.count(url)) _announceQueue.insert(url);
     }
-    outBody = "{\"ok\":true}";
+    outStatus = 202;
+    outBody = "{\"ok\":true,\"queued\":true}";
 }
 
 // ===========================================================================
@@ -1502,7 +1519,7 @@ void PoolServer::onchainAnnounce() {
 void PoolServer::handlePeerTestAnnounce(const std::string& query, int& outStatus, std::string& outBody) {
     // Strict gate - this spends a tiny fee, so require a matching token even if
     // the peer API is otherwise open.
-    if (_peerToken.empty() || queryParam(query, "token") != _peerToken) {
+    if (_peerToken.empty() || !PeerIdent::constTimeEquals(queryParam(query, "token"), _peerToken)) {
         outStatus = 403;
         outBody = "{\"error\":\"set poolpeertoken and pass ?token=<it> to use this\"}";
         return;
@@ -1584,8 +1601,8 @@ void PoolServer::handlePermanentAdd(const std::string& body, int& outStatus, std
         return;
     }
     std::string token = jsonField(body, "token");
-    // Length check first, then a full compare (rejects empty/short guesses).
-    if (token.size() != _ingestToken.size() || token != _ingestToken) {
+    // Constant-time compare, so reply timing does not leak how much of a guess is right.
+    if (!PeerIdent::constTimeEquals(token, _ingestToken)) {
         outStatus = 403;
         outBody = "{\"error\":\"forbidden\"}";
         return;
@@ -1671,7 +1688,7 @@ void PoolServer::handlePermanentRemove(const std::string& body, int& outStatus, 
         return;
     }
     std::string token = jsonField(body, "token");
-    if (token.size() != _ingestToken.size() || token != _ingestToken) {
+    if (!PeerIdent::constTimeEquals(token, _ingestToken)) {
         outStatus = 403;
         outBody = "{\"error\":\"forbidden\"}";
         return;
@@ -1766,8 +1783,9 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
         try {
             auto secIt = form.find("secret");
             std::string secret = (secIt != form.end()) ? secIt->second : "";
-            _db.upsertNode(peerIt->second, addrIt->second, secret, clientIp);
-            if (_db.nodeSecretMatches(peerIt->second, secret)) challenge = challengeFor(peerIt->second);
+            if (registerNode(peerIt->second, addrIt->second, secret, clientIp) &&
+                _db.nodeSecretMatches(peerIt->second, secret))
+                challenge = challengeFor(peerIt->second);
         } catch (...) {}
     }
     // Match mctrivia's server response exactly — existing clients parse it
@@ -1775,6 +1793,42 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
     outBody = "{\"error\":\"unsubscribe failed will time out anyways\"";
     if (!challenge.empty()) outBody += ",\"challenge\":" + challenge;
     outBody += "}";
+}
+
+bool PoolServer::registerNode(const std::string& peerId, const std::string& payout,
+                              const std::string& secret, const std::string& clientIp) {
+    if (!PeerIdent::isValidRegistration(peerId) || !PeerIdent::isPlausiblePayoutAddress(payout) ||
+        secret.size() > 128)
+        return false;
+
+    // A new row costs a verifier probe every round for a week, so cap how fast
+    // they can be made. Keepalives from known rows never touch the limit.
+    bool allowNew = true;
+    if (!_db.nodeExists(peerId)) {
+        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lk(_regMutex);
+        if (_newRowsByIp.size() > 10000) _newRowsByIp.clear();   // memory bound; limits reset
+        auto& times = _newRowsByIp[clientIp];
+        times.erase(std::remove_if(times.begin(), times.end(), [now](int64_t t) { return t < now - 86400; }), times.end());
+        if (times.size() >= NEW_ROWS_PER_IP_PER_DAY || _db.countNodesSeenSince(now - 7 * 86400) >= MAX_NODE_ROWS) {
+            allowNew = false;
+        } else {
+            times.push_back(now);
+        }
+    }
+    auto r = _db.upsertNode(peerId, payout, secret, clientIp, allowNew);
+    if (r == PoolDatabase::Upsert::Limited) {
+        static std::atomic<int64_t> lastWarn{0};
+        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        int64_t prev = lastWarn.load();
+        if (now - prev > 300 && lastWarn.compare_exchange_strong(prev, now))
+            PoolLog::line("WARNING: new node registration refused from " + clientIp +
+                          " (more than " + std::to_string(NEW_ROWS_PER_IP_PER_DAY) +
+                          " new registrations a day from one address, or the node table is full)");
+    }
+    return r == PoolDatabase::Upsert::Inserted || r == PoolDatabase::Upsert::Updated;
 }
 
 // The node's open challenge, or a new one: a byte range of a file the plan
@@ -1868,7 +1922,7 @@ void PoolServer::handleList(const std::string& path, const std::string& body, co
     std::string secret = jsonField(body, "secret");
     if (!peerId.empty() && !payout.empty()) {
         try {
-            _db.upsertNode(peerId, payout, secret, clientIp);
+            registerNode(peerId, payout, secret, clientIp);
         } catch (...) {}
     }
 

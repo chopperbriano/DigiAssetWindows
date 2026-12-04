@@ -327,7 +327,10 @@ discovery for the network view; explicit peers for shared list + payout dedup.**
 
 The discovery endpoints (`GET /peer/list`, `POST /peer/announce`) are open (no
 token) and ride over the same Caddy HTTPS front end (`/peer/*` is already
-proxied). `verify-peers.ps1` reports the directory it has learned.
+proxied). `verify-peers.ps1` reports the directory it has learned. An announced
+URL must be a public `http(s)` host (no loopback or LAN addresses); it is queued
+(`202`) and probed on the next discovery cycle (up to 10 minutes), then listed
+only if it answers `/pool/stats.json` as a pool.
 
 #### On-chain discovery (no seed needed)
 
