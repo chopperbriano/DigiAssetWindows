@@ -47,10 +47,11 @@ namespace RPC {
     bool Response::empty() const {
         return (_size == sizeof(Response));
     }
-    //A response marked blocksGoodFor<0 must NEVER be cached. Eviction otherwise
-    //relies on newBlockAdded(), which the analyzer skips during bulk sync - so a
-    //"never cache" (or blocksGoodFor==0) live response would be served stale for
-    //the whole initial sync. The cache consults this before storing.
+    //A response marked blocksGoodFor<0 must NEVER be cached. Every other response
+    //relies on newBlockAdded()/addressChanged() for eviction, and the analyzer skips
+    //both while bulk syncing (>110 blocks behind) - so the cache itself stores
+    //nothing at all during a bulk sync (Cache::setBulkSync), rather than serve
+    //answers that went stale blocks ago. The cache consults this before storing.
     bool Response::isCacheable() const {
         return _blocksGoodFor >= 0;
     }

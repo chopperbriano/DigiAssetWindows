@@ -51,6 +51,7 @@ namespace RPC {
 
         //functions to check if the cache should get deleted
         size_t addressChanged(const std::string& address) const;    //returns size if should delete, 0 if shouldn't
+        const std::vector<std::string>& invalidateOnAddressChange() const { return _invalidateOnAddressChange; } //for the cache's address index
         size_t newBlockAdded();                                     //returns size if should delete, 0 if shouldn't
         size_t newAssetIssued();                                    //returns size if should delete, 0 if shouldn't
 

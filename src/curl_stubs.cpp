@@ -411,6 +411,21 @@ CURLcode curl_easy_perform(CURL* easy_handle) {
 
     DWORD timeout = (h->timeoutMs > 0) ? (DWORD)h->timeoutMs : 30000;
 
+    // CURLOPT_TIMEOUT_MS limits the WHOLE transfer in libcurl, but WinHTTP's timeouts are
+    // per operation: each receive gets the full allowance again, so a server that trickles
+    // a few bytes every so often never trips them and holds the calling thread forever.
+    // Track the overall deadline here, and before each blocking receive shrink the
+    // request's receive timeout to whatever is left of it.
+    const ULONGLONG deadline = GetTickCount64() + timeout;
+    auto remainingMs = [deadline]() -> DWORD {
+        ULONGLONG now = GetTickCount64();
+        return (now >= deadline) ? 0 : (DWORD)(deadline - now);
+    };
+    auto limitReceive = [](HINTERNET hRequest, DWORD ms) {
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof(ms));
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof(ms));
+    };
+
     // Ensure we have a persistent session handle
     CURLcode rc = ensureSession(h, timeout);
     if (rc != CURLE_OK) return rc;
@@ -521,12 +536,19 @@ CURLcode curl_easy_perform(CURL* easy_handle) {
             return CURLE_SEND_ERROR;
         }
 
+        // 0 would mean "no timeout" to WinHTTP, so an exhausted budget ends here instead
+        DWORD left = remainingMs();
+        if (left == 0) {
+            releaseRequest(reqId);
+            return CURLE_OPERATION_TIMEDOUT;
+        }
+        limitReceive(hRequest, left);
         if (!WinHttpReceiveResponse(hRequest, nullptr)) {
             DWORD err = GetLastError();
             bool cancelled = requestCancelled(reqId);
             releaseRequest(reqId);
             if (cancelled) return CURLE_ABORTED_BY_CALLBACK;
-            return (err == ERROR_WINHTTP_TIMEOUT) ? CURLE_OPERATION_TIMEDOUT : CURLE_RECV_ERROR;
+            return ((err == ERROR_WINHTTP_TIMEOUT) || (remainingMs() == 0)) ? CURLE_OPERATION_TIMEDOUT : CURLE_RECV_ERROR;
         }
 
         // HTTP status code
@@ -562,10 +584,21 @@ CURLcode curl_easy_perform(CURL* easy_handle) {
                     result = CURLE_ABORTED_BY_CALLBACK;
                     break;
                 }
+                // whole-transfer deadline (see the top of this function)
+                DWORD bodyLeft = remainingMs();
+                if (bodyLeft == 0) {
+                    result = CURLE_OPERATION_TIMEDOUT;
+                    break;
+                }
+                limitReceive(hRequest, bodyLeft);
                 DWORD available = 0;
                 if (!WinHttpQueryDataAvailable(hRequest, &available)) {
-                    // connection dropped before body finished - or an abort closed it
-                    result = requestCancelled(reqId) ? CURLE_ABORTED_BY_CALLBACK : CURLE_PARTIAL_FILE;
+                    // connection dropped before body finished - or an abort closed it, or
+                    // the deadline ran out while waiting for the next chunk
+                    DWORD err = GetLastError();
+                    if (requestCancelled(reqId)) result = CURLE_ABORTED_BY_CALLBACK;
+                    else if ((err == ERROR_WINHTTP_TIMEOUT) || (remainingMs() == 0)) result = CURLE_OPERATION_TIMEDOUT;
+                    else result = CURLE_PARTIAL_FILE;
                     break;
                 }
                 if (available == 0) break; // clean end of body
@@ -573,7 +606,10 @@ CURLcode curl_easy_perform(CURL* easy_handle) {
                 DWORD bytesRead = 0;
                 if (!WinHttpReadData(hRequest, buf.data(), available, &bytesRead)) {
                     // read failed mid-stream (also avoids a busy spin) - or an abort closed it
-                    result = requestCancelled(reqId) ? CURLE_ABORTED_BY_CALLBACK : CURLE_RECV_ERROR;
+                    DWORD err = GetLastError();
+                    if (requestCancelled(reqId)) result = CURLE_ABORTED_BY_CALLBACK;
+                    else if ((err == ERROR_WINHTTP_TIMEOUT) || (remainingMs() == 0)) result = CURLE_OPERATION_TIMEDOUT;
+                    else result = CURLE_RECV_ERROR;
                     break;
                 }
                 if (bytesRead == 0) break; // no more data

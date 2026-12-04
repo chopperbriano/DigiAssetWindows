@@ -68,12 +68,27 @@ namespace CurlHandler {
         }
 
         /**
+         * Where a response body is collected.  maxBytes 0 means no limit; otherwise the
+         * transfer is refused (writeCallback returns 0, which curl reports as a write
+         * error) as soon as the body would grow past it, and exceeded records why.
+         */
+        struct BodyBuffer {
+            string* s;
+            size_t maxBytes;
+            bool exceeded;
+        };
+
+        /**
          * Private callback function for curl to build a string with returned data
          */
-        size_t writeCallback(void* contents, size_t size, size_t nmemb, string* s) {
+        size_t writeCallback(void* contents, size_t size, size_t nmemb, BodyBuffer* body) {
             size_t newLength = size * nmemb;
+            if ((body->maxBytes > 0) && (body->s->size() + newLength > body->maxBytes)) {
+                body->exceeded = true;
+                return 0;
+            }
             try {
-                s->append((char*) contents, newLength);
+                body->s->append((char*) contents, newLength);
                 return newLength;
             } catch (bad_alloc& e) {
                 // handle memory problem
@@ -135,20 +150,25 @@ namespace CurlHandler {
     // Blocking HTTP GET. Accumulates the response body into a string and
     // returns it. timeout in ms (0 disables). Throws exceptionTimeout on
     // timeout, runtime_error on handle-init failure or other curl errors.
-    string get(const string& url, unsigned int timeout) {
+    string get(const string& url, unsigned int timeout, size_t maxBytes) {
         CURL* curl = acquireHandle();
         if (!curl) {
             throw runtime_error("Failed to initialize CURL");
         }
 
         string readBuffer;
+        BodyBuffer body{&readBuffer, maxBytes, false};
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         applyCommonOptions(curl, timeout);
         tl_lastStatus = 0;
         CURLcode res = curl_easy_perform(curl);
         if (res == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &tl_lastStatus);
+        if (body.exceeded) {
+            discardHandle();
+            throw exceptionTooLarge(maxBytes);
+        }
         if ((res == CURLE_OPERATION_TIMEDOUT) || (res == CURLE_ABORTED_BY_CALLBACK)) {
             discardHandle();
             throw exceptionTimeout();
@@ -164,7 +184,7 @@ namespace CurlHandler {
     // it, and returns the response body. timeout in ms (0 disables). Throws
     // exceptionTimeout on timeout, runtime_error on other curl errors.
     // Note: keys/values are not URL-encoded by this helper.
-    string post(const string& url, const map<string, string>& data, unsigned int timeout) {
+    string post(const string& url, const map<string, string>& data, unsigned int timeout, size_t maxBytes) {
         //preprocess post data
         string postData;
         for (const auto& entry: data) {
@@ -180,15 +200,20 @@ namespace CurlHandler {
         }
 
         string readBuffer;
+        BodyBuffer body{&readBuffer, maxBytes, false};
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
         applyCommonOptions(curl, timeout);
         tl_lastStatus = 0;
         CURLcode res = curl_easy_perform(curl);
         if (res == CURLE_OK) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &tl_lastStatus);
+        if (body.exceeded) {
+            discardHandle();
+            throw exceptionTooLarge(maxBytes);
+        }
         if ((res == CURLE_OPERATION_TIMEDOUT) || (res == CURLE_ABORTED_BY_CALLBACK)) {
             discardHandle();
             throw exceptionTimeout();
@@ -221,9 +246,10 @@ namespace CurlHandler {
 
         //make post request
         string readBuffer;
+        BodyBuffer body{&readBuffer, 0, false};
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
         applyCommonOptions(curl, timeout);
         CURLcode res = curl_easy_perform(curl);
@@ -252,12 +278,13 @@ namespace CurlHandler {
         }
 
         responseBody.clear();
+        BodyBuffer response{&responseBody, 0, false};
         struct curl_slist* headers = nullptr;
         headers = curl_slist_append(headers, "Content-Type: application/json");
 
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long) body.size());

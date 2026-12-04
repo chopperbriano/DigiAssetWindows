@@ -26,7 +26,11 @@
       -Restore <file>   Load a -Backup file into this PC's profile.
       -Public           Print the public key.
       -Sign <file>      Write <file>.sig (base64 RSA-SHA256 over the file's bytes).
-      -Verify <file>    Check <file>.sig against the public key in setup-digiasset.ps1.
+                        Refuses unless all three scripts carry the same public key
+                        and it matches the private key.
+      -Verify <file>    Check <file>.sig against the public key in the scripts.
+      -CheckKeys        Only check that setup-digiasset.ps1, node\update-binaries.ps1
+                        and node\update-node.ps1 carry the same $ReleasePublicKey.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\release-key.ps1 -Sign .\release-staging\SHA256SUMS
@@ -38,7 +42,8 @@ param(
     [Parameter(ParameterSetName = 'Restore')][string]$Restore,
     [Parameter(ParameterSetName = 'Public')][switch]$Public,
     [Parameter(ParameterSetName = 'Sign')][string]$Sign,
-    [Parameter(ParameterSetName = 'Verify')][string]$Verify
+    [Parameter(ParameterSetName = 'Verify')][string]$Verify,
+    [Parameter(ParameterSetName = 'CheckKeys')][switch]$CheckKeys
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
@@ -92,11 +97,25 @@ function Unprotect-WithPassword([string]$text, [Security.SecureString]$pw) {
     $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $key; $aes.IV = $iv
     return [Text.Encoding]::UTF8.GetString($aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length))
 }
+# The public key the scripts carry. All three scripts that verify releases must hold
+# the SAME key: a release signed with a key only one of them knows would update some
+# nodes and be refused by others (or by the manual updaters). Throws if any differ.
+$KeyScripts = @('setup-digiasset.ps1', 'node\update-binaries.ps1', 'node\update-node.ps1')
 function Get-ScriptPublicKey {
-    $raw = Get-Content -Raw (Join-Path $RepoRoot 'setup-digiasset.ps1')
-    $m = [regex]::Match($raw, "\`$ReleasePublicKey\s*=\s*'(<RSAKeyValue>.*?</RSAKeyValue>)'")
-    if (-not $m.Success) { throw 'No $ReleasePublicKey in setup-digiasset.ps1' }
-    return $m.Groups[1].Value
+    $keys = [ordered]@{}
+    foreach ($s in $KeyScripts) {
+        $raw = Get-Content -Raw (Join-Path $RepoRoot $s)
+        $m = [regex]::Matches($raw, "(?m)^\s*\`$ReleasePublicKey\s*=\s*'(<RSAKeyValue>.*?</RSAKeyValue>)'")
+        if ($m.Count -ne 1) { throw "expected exactly one `$ReleasePublicKey in $s, found $($m.Count)" }
+        $keys[$s] = $m[0].Groups[1].Value
+    }
+    $distinct = @($keys.Values | Select-Object -Unique)
+    if ($distinct.Count -ne 1) {
+        $first = $keys[$KeyScripts[0]]
+        $bad = @($keys.Keys | Where-Object { $keys[$_] -ne $first })
+        throw "`$ReleasePublicKey differs between the scripts ($($bad -join ', ') differ from $($KeyScripts[0])) - nodes would disagree about which releases to trust. Make all three identical."
+    }
+    return $distinct[0]
 }
 
 switch ($PSCmdlet.ParameterSetName) {
@@ -132,11 +151,11 @@ switch ($PSCmdlet.ParameterSetName) {
     'Sign' {
         $rsa = Get-Rsa (Get-PrivateXml)
         $sig = $rsa.SignData([IO.File]::ReadAllBytes($Sign), 'SHA256')
-        # Self-check against the key the SCRIPTS carry, so a release is never
-        # signed with a key the nodes don't know.
+        # Self-check against the key the SCRIPTS carry (all three, and they must
+        # agree), so a release is never signed with a key the nodes don't know.
         $pub = Get-Rsa (Get-ScriptPublicKey)
         if (-not $pub.VerifyData([IO.File]::ReadAllBytes($Sign), 'SHA256', $sig)) {
-            throw 'This key does not match $ReleasePublicKey in setup-digiasset.ps1 - nodes would reject the release. Not signed.'
+            throw "This key does not match `$ReleasePublicKey in $($KeyScripts -join ', ') - nodes would reject the release. Not signed."
         }
         [IO.File]::WriteAllText("$Sign.sig", [Convert]::ToBase64String($sig) + "`n", (New-Object Text.ASCIIEncoding))
         Write-Host "Signed: $Sign.sig" -ForegroundColor Green
@@ -146,5 +165,9 @@ switch ($PSCmdlet.ParameterSetName) {
         $sig = [Convert]::FromBase64String(([IO.File]::ReadAllText("$Verify.sig")).Trim())
         if ($pub.VerifyData([IO.File]::ReadAllBytes($Verify), 'SHA256', $sig)) { Write-Host 'Signature OK' -ForegroundColor Green }
         else { Write-Host 'Signature BAD' -ForegroundColor Red; exit 1 }
+    }
+    'CheckKeys' {
+        $null = Get-ScriptPublicKey   # throws if any differ
+        Write-Host "Release public key identical in $($KeyScripts -join ', ')" -ForegroundColor Green
     }
 }

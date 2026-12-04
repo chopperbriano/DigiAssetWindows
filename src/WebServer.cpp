@@ -33,6 +33,8 @@
 #include <cctype>
 #include <fstream>
 #include <filesystem>
+#include <chrono>
+#include <mutex>
 #ifdef _WIN32
 #include <windows.h>   // GetModuleFileNameW (after Boost, which brings in winsock2 first)
 #endif
@@ -44,6 +46,9 @@ namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
 // ---- Helpers ----------------------------------------------------------------
+
+// How long /api/digidollar.json reuses an answer it built.
+static const int DIGIDOLLAR_JSON_CACHE_SECONDS = 15;
 
 // True if the named path exists on disk (any type). Used both to locate the
 // web root at construction and to resolve request targets to files.
@@ -216,6 +221,78 @@ std::string WebServer::getOutboundIP() {
     return st->ip;
 }
 
+// ---- DigiDollar -----------------------------------------------------------
+// Everything here is best-effort: a node with trackdigidollar=0, or one still
+// running the activation backfill, has nothing meaningful to report and must
+// not fail the whole /status response over it.
+//
+// "indexed" is the field the UI needs most. Straight after upgrading, a node
+// legitimately sits at supply=0 / no price while it rewinds and re-scans, and
+// showing that as "$0.00 supply" would look like a broken node rather than one
+// that is still working. indexed=false means "don't trust these numbers yet".
+//
+// Its own function so /api/digidollar.json can build just this part instead of the
+// whole status snapshot (which makes RPC calls to DigiByte Core and the wallet).
+static Json::Value digiDollarStatusJson() {
+    Json::Value dd;
+    dd["activationHeight"] = DigiAssetConstants::DIGIDOLLAR_ACTIVATION_HEIGHT;
+    dd["indexed"] = false;
+    dd["available"] = false;
+    // With trackdigidollar=0 the index never catches up, so without this the
+    // UI would show "indexing" forever. Ask the analyzer what it actually loaded.
+    AppMain* app = AppMain::GetInstance();
+    ChainAnalyzer* ddAnalyzer = app->getChainAnalyzerIfSet();
+    dd["tracking"] = ddAnalyzer ? ddAnalyzer->shouldTrackDigiDollar() : true;
+    try {
+        Database* ddb = app->getDatabase();
+        if (ddb != nullptr) {
+            unsigned int ddSync = ddb->getDigiDollarSyncHeight();
+            bool indexed = (ddSync >= DigiAssetConstants::DIGIDOLLAR_ACTIVATION_HEIGHT);
+            dd["indexed"] = indexed;
+            dd["syncHeight"] = ddSync;
+
+            DigiDollarSummary s = ddb->getDigiDollarSummary();
+            dd["supplyCents"] = static_cast<Json::UInt64>(s.supply);
+            dd["supply"] = utils::toDecimalString(s.supply, 2);
+            dd["holders"] = s.holders;
+            dd["collateralSats"] = static_cast<Json::UInt64>(s.collateral);
+            dd["collateral"] = utils::toDecimalString(s.collateral, 8);
+            dd["vaults"] = s.vaults;
+
+            //price 0 means "no oracle commitment seen yet", which is NOT the same
+            //as a price of zero - keep them distinguishable for the UI.
+            if (s.price > 0) {
+                dd["microUSDPerDGB"] = static_cast<Json::UInt64>(s.price);
+                dd["usdPerDGB"] = static_cast<double>(s.price) / 1e6;
+                dd["hasPrice"] = true;
+                //The summary carries the price but not who signed it. Fetch the
+                //commitment itself for the participant count, the epoch, and the
+                //height it was seen at - "price $0.004216 from 7 oracles" is a far
+                //more trustworthy statement than the number on its own. Best
+                //effort: a missing commitment must not cost us the price we
+                //already have.
+                try {
+                    DigiDollarRate rate = ddb->getCurrentDigiDollarRate();
+                    dd["oracles"] = rate.participants;
+                    dd["priceEpoch"] = rate.epoch;
+                    dd["priceHeight"] = rate.height;
+                    dd["priceTime"] = rate.time;
+                } catch (...) {
+                    //price known but commitment detail unavailable
+                }
+            } else {
+                dd["hasPrice"] = false;
+            }
+            dd["available"] = indexed;
+        }
+    } catch (const std::exception& e) {
+        dd["error"] = e.what();
+    } catch (...) {
+        dd["error"] = "unavailable";
+    }
+    return dd;
+}
+
 // Assembles the live node-status snapshot served at /api/status.json. Pulls from
 // the same null-safe AppMain singletons the console dashboard reads, so the
 // browser dashboard and the terminal dashboard always agree. Every subsystem is
@@ -309,73 +386,7 @@ std::string WebServer::statusJson() {
     bitswap["blocksPerMin"] = snap.blocksPerMin;
     ipfs["bitswap"] = bitswap;
 
-    // ---- DigiDollar -------------------------------------------------------
-    // Everything here is best-effort: a node with trackdigidollar=0, or one still
-    // running the activation backfill, has nothing meaningful to report and must
-    // not fail the whole /status response over it.
-    //
-    // "indexed" is the field the UI needs most. Straight after upgrading, a node
-    // legitimately sits at supply=0 / no price while it rewinds and re-scans, and
-    // showing that as "$0.00 supply" would look like a broken node rather than one
-    // that is still working. indexed=false means "don't trust these numbers yet".
-    {
-        Json::Value dd;
-        dd["activationHeight"] = DigiAssetConstants::DIGIDOLLAR_ACTIVATION_HEIGHT;
-        dd["indexed"] = false;
-        dd["available"] = false;
-        // With trackdigidollar=0 the index never catches up, so without this the
-        // UI would show "indexing" forever. Ask the analyzer what it actually loaded.
-        ChainAnalyzer* ddAnalyzer = app->getChainAnalyzerIfSet();
-        dd["tracking"] = ddAnalyzer ? ddAnalyzer->shouldTrackDigiDollar() : true;
-        try {
-            Database* ddb = app->getDatabase();
-            if (ddb != nullptr) {
-                unsigned int ddSync = ddb->getDigiDollarSyncHeight();
-                bool indexed = (ddSync >= DigiAssetConstants::DIGIDOLLAR_ACTIVATION_HEIGHT);
-                dd["indexed"] = indexed;
-                dd["syncHeight"] = ddSync;
-
-                DigiDollarSummary s = ddb->getDigiDollarSummary();
-                dd["supplyCents"] = static_cast<Json::UInt64>(s.supply);
-                dd["supply"] = utils::toDecimalString(s.supply, 2);
-                dd["holders"] = s.holders;
-                dd["collateralSats"] = static_cast<Json::UInt64>(s.collateral);
-                dd["collateral"] = utils::toDecimalString(s.collateral, 8);
-                dd["vaults"] = s.vaults;
-
-                //price 0 means "no oracle commitment seen yet", which is NOT the same
-                //as a price of zero - keep them distinguishable for the UI.
-                if (s.price > 0) {
-                    dd["microUSDPerDGB"] = static_cast<Json::UInt64>(s.price);
-                    dd["usdPerDGB"] = static_cast<double>(s.price) / 1e6;
-                    dd["hasPrice"] = true;
-                    //The summary carries the price but not who signed it. Fetch the
-                    //commitment itself for the participant count, the epoch, and the
-                    //height it was seen at - "price $0.004216 from 7 oracles" is a far
-                    //more trustworthy statement than the number on its own. Best
-                    //effort: a missing commitment must not cost us the price we
-                    //already have.
-                    try {
-                        DigiDollarRate rate = ddb->getCurrentDigiDollarRate();
-                        dd["oracles"] = rate.participants;
-                        dd["priceEpoch"] = rate.epoch;
-                        dd["priceHeight"] = rate.height;
-                        dd["priceTime"] = rate.time;
-                    } catch (...) {
-                        //price known but commitment detail unavailable
-                    }
-                } else {
-                    dd["hasPrice"] = false;
-                }
-                dd["available"] = indexed;
-            }
-        } catch (const std::exception& e) {
-            dd["error"] = e.what();
-        } catch (...) {
-            dd["error"] = "unavailable";
-        }
-        root["digidollar"] = dd;
-    }
+    root["digidollar"] = digiDollarStatusJson();
     root["ipfs"] = ipfs;
 
     Json::Value coverage;
@@ -634,29 +645,36 @@ void WebServer::serverLoop() {
                 // so a pool box can safely expose it through Caddy for its landing
                 // page. Add nothing node-identifying here.
                 if (target.rfind("/api/digidollar.json", 0) == 0) {
+                    //Public, so anyone can call it as fast as they like: build only the
+                    //DigiDollar figures (it used to build the whole status snapshot, RPC
+                    //calls to DigiByte Core included, and throw the rest away) and reuse the
+                    //answer for a few seconds. The figures change once a block at most.
+                    static std::mutex ddCacheMutex;
+                    static std::string ddCacheJson;
+                    static std::chrono::steady_clock::time_point ddCacheAt{};
                     std::string json;
-                    try {
-                        Json::Value full;
-                        Json::Reader reader;
-                        if (reader.parse(statusJson(), full) && full.isMember("digidollar")) {
-                            Json::Value out = full["digidollar"];
-                            //sync height is useful context for "is this node caught up",
-                            //but it is node state rather than chain state - drop it.
-                            out.removeMember("syncHeight");
-                            Json::StreamWriterBuilder w;
-                            w["indentation"] = "";
-                            json = Json::writeString(w, out);
-                        } else {
-                            json = "{\"error\":\"unavailable\"}";
+                    {
+                        std::lock_guard<std::mutex> ddLock(ddCacheMutex);
+                        auto now = std::chrono::steady_clock::now();
+                        if (ddCacheJson.empty() || (now - ddCacheAt >= std::chrono::seconds(DIGIDOLLAR_JSON_CACHE_SECONDS))) {
+                            try {
+                                Json::Value out = digiDollarStatusJson();
+                                //sync height is useful context for "is this node caught up",
+                                //but it is node state rather than chain state - drop it.
+                                out.removeMember("syncHeight");
+                                Json::StreamWriterBuilder w;
+                                w["indentation"] = "";
+                                ddCacheJson = Json::writeString(w, out);
+                            } catch (...) {
+                                ddCacheJson = "{\"error\":\"unavailable\"}";
+                            }
+                            ddCacheAt = now;
                         }
-                    } catch (const std::exception& e) {
-                        json = std::string("{\"error\":\"") + e.what() + "\"}";
-                    } catch (...) {
-                        json = "{\"error\":\"unknown\"}";
+                        json = ddCacheJson;
                     }
                     res.result(http::status::ok);
                     res.set(http::field::content_type, "application/json");
-                    res.set(http::field::cache_control, "no-store");
+                    res.set(http::field::cache_control, "public, max-age=" + std::to_string(DIGIDOLLAR_JSON_CACHE_SECONDS));
                     //served through a reverse proxy onto a public site
                     res.set(http::field::access_control_allow_origin, "*");
                     res.body() = json;

@@ -526,6 +526,9 @@ int main(int argc, char* argv[]) {
         log->addMessage("PSP info: to the DigiByte ecosystem.");
     } catch (const DigiByteException& e) {
         log->addMessage("Error PSP payout address not set and couldn't auto create one", Log::CRITICAL);
+        // Stop the IPFS worker before returning, as the normal shutdown does: left
+        // running, its queued pins are aborted and logged as failed IPFS calls.
+        try { ipfs.stop(); } catch (...) {}
         return 0;
     }
 

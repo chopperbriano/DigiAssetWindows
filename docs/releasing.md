@@ -31,13 +31,18 @@ workflow, and that is deliberate — see [Why there is no CI release](#why-there
    powershell -ExecutionPolicy Bypass -File .\tools\stage-release.ps1
    ```
 
-   This collects the published assets (the exes, `example.cfg`, `seed-digibyte.ps1`, and the
-   scripts nodes update themselves from), **regenerates `web.zip` from `web\`**, writes
-   `SHA256SUMS` over them, **signs it** (`SHA256SUMS.sig`, with the release key on this PC),
-   and reads the version back out of the built binary so a stale build cannot be staged
-   against a bumped `WIN_BUILD`. It refuses to finish without a signature.
+   This checks that the three scripts carrying the release key agree on it, collects the
+   published assets (the exes, `example.cfg`, `seed-digibyte.ps1`, and the scripts nodes
+   update themselves from), **regenerates `web.zip` from `web\`**, scans every staged script
+   with Windows Defender (AMSI) and stops if one is flagged, writes `SHA256SUMS` over the
+   assets with a first line naming the release (`# release v<version>-win.<N>`; the tag is
+   read back out of the built binary, or pass `-Tag`), and **signs it** (`SHA256SUMS.sig`,
+   with the release key on this PC). It refuses to finish without a signature. Reading the
+   version from the binary means a stale build cannot be staged against a bumped `WIN_BUILD`.
 
-4. **Create the release** with the command the script prints, from `release-staging`.
+4. **Create the release** with the command the script prints, from `release-staging`. The
+   tag MUST be exactly the one `SHA256SUMS` was signed for (the script prints it): nodes
+   refuse a release whose signed `SHA256SUMS` names another tag.
 
 5. **Verify from the published release**, not from the staging folder:
 
@@ -84,14 +89,79 @@ exes, `web.zip`, the pool server, and the scripts the maintenance task runs as S
 - If the key is lost, nodes can't be updated automatically any more; each would need setup
   re-run by hand with a script carrying a new public key. Keep the backup.
 - `tools\release-key.ps1 -Verify release-staging\SHA256SUMS` checks a signature by hand.
+- `setup-digiasset.ps1`, `node/update-binaries.ps1` and `node/update-node.ps1` must carry the
+  **same** `$ReleasePublicKey`. `release-key.ps1 -Sign` (and `-CheckKeys`, which
+  `stage-release.ps1` runs first) refuses when they differ.
 - Script changes reach nodes **with the next release**: the maintenance task self-updates
   from the signed release, no longer from `master`. The one-line installer still fetches
   `master` (that first download is the trust anchor).
 
+## Release line and rollback protection (win.156 and later)
+
+The first line of `SHA256SUMS` names the release it belongs to, and is covered by the
+signature:
+
+```
+# release v0.3.3-win.156
+<sha256>  DigiAssetPoolServer.exe
+...
+```
+
+Setup 2.46+, `update-binaries.ps1` 2.7+ and `update-node.ps1` 1.3+:
+
+- use a release only if that line **equals the tag they downloaded it from**, so an old
+  signed `SHA256SUMS` re-published under a new tag is refused;
+- accept a signed `SHA256SUMS` **without** the line only for releases up to `v0.3.3-win.155`
+  (the last one published before it existed: `$LastUntaggedRelease` in those scripts);
+- never install a release **older** than the one installed (tags compare by version, then
+  by the `win.<N>` number), and setup never replaces itself with a lower `$SCRIPT_VERSION`
+  (nor a node tool with a lower `$ScriptVersion`).
+
+The installed release is recorded in both `state\versions.json` (`digiasset`) and
+`.installed-tag`; the maintenance task and both updaters read the newer of the two and
+write both.
+
+Older nodes (setup 2.45) ignore the line - their parser only reads `<hash>  <name>`
+lines - so they still install a tagged release and update themselves to 2.46.
+`sha256sum -c` skips lines starting with `#` (coreutils, also with `--strict`).
+
+## What SYSTEM runs (setup 2.46 and later)
+
+The node's user can write `C:\DigiAssetWindows` (the node keeps its database, logs and
+`config.cfg` there), so nothing the SYSTEM maintenance task runs or trusts lives directly
+in it any more:
+
+- `C:\DigiAssetWindows\maintenance\setup-digiasset.ps1` is the copy both scheduled tasks
+  run; `maintenance\tmp\` is where every download is verified and every installer launched.
+  Both are admin-only. The copy in `C:\DigiAssetWindows` is kept identical for people who
+  run it by hand, and locked like the exes.
+- The exes, the node tools, `.installed-tag`, `state\` and `web\` are admin-only.
+- `C:\DigiByte`'s program files are admin-only; the node's user keeps Modify on `Data\`
+  and `wallet-backups\`. A DigiByte install found elsewhere is only adopted when it is
+  admin-only too.
+- The node is stopped over its JSON-RPC (`shutdown` on `rpcassetport`), not with
+  `DigiAssetWindows-cli.exe`; DigiByte is started as SYSTEM only from an admin-only folder.
+  A running pool server is no longer swapped by the maintenance task (it could not be
+  restarted without running it as SYSTEM): update it with `update-binaries.ps1 -IncludePool`.
+
+The first 2.46 maintenance run migrates an existing install by itself: it creates the
+locked folders, downloads the signed setup into `maintenance\`, points the tasks at it,
+and locks the files.
+
+## Windows Defender (AMSI)
+
+Defender judges a PowerShell script as a whole. `setup-digiasset.ps1` does things malware
+also does (a Defender exclusion for the DigiByte installer, permission changes, deletes),
+and a 2.46 draft was flagged as "malicious content" - on a node that blocks the
+maintenance task for good. `stage-release.ps1` therefore scans every staged script and
+stops if one is flagged. Restructure the change, or report the false positive to
+Microsoft; never obfuscate.
+
 ## Checksums
 
 `SHA256SUMS` is published with every release. A **mismatch is fatal** and leaves the working
-binary untouched, and since setup 2.45.0 so is a file **missing** from it.
+binary untouched, and since setup 2.45.0 so is a file **missing** from it. Since setup 2.46
+every file is verified in an admin-only folder and checked again once it is in place.
 
 It is written with **LF** line endings. `Set-Content` emits CRLF on Windows, and coreutils
 `sha256sum` then reads the trailing `\r` as part of the filename — every line fails while the

@@ -51,6 +51,7 @@ namespace RPC {
         if (!response.isCacheable()) return;
         std::array<uint8_t, 32> key = generateKey(method, params);
         std::lock_guard<std::mutex> lock(_cacheMutex);
+        if (_bulkSync) return; //nothing would ever evict it (see setBulkSync)
 
         // Check if the entry already exists and update it
         auto it = _cacheMap.find(key);
@@ -58,6 +59,7 @@ namespace RPC {
             // Update existing entry - adjust the running total by the size delta.
             // Safe as size_t modular arithmetic: the old entry already contributed
             // its size, so _currentCacheSize >= the old size and cannot underflow.
+            unlinkEntry(key, it->second.response);
             _currentCacheSize += response.size() - it->second.response.size();
             it->second.response = response;
             it->second.timestamp = std::chrono::steady_clock::now();
@@ -66,24 +68,74 @@ namespace RPC {
             _currentCacheSize += response.size() + _entryOverhead;
             _cacheMap.emplace(key, CacheEntry(response));
         }
+        linkEntry(key, response);
 
         // Ensure cache does not exceed max size
         removeOldestEntries();
     }
 
-    // Under lock, ask each cached Response whether it must be dropped because
-    // the given address changed. A non-zero returned size means invalidate:
-    // subtract its size and overhead from the total and erase the entry.
+    // Record the entry under every address that invalidates it. Caller holds _cacheMutex.
+    void Cache::linkEntry(const Key& key, const Response& response) {
+        for (const std::string& address: response.invalidateOnAddressChange()) {
+            _addressIndex[address].insert(key);
+        }
+    }
+
+    // Undo linkEntry, dropping addresses left with no entries. Caller holds _cacheMutex.
+    void Cache::unlinkEntry(const Key& key, const Response& response) {
+        for (const std::string& address: response.invalidateOnAddressChange()) {
+            auto indexIt = _addressIndex.find(address);
+            if (indexIt == _addressIndex.end()) continue;
+            indexIt->second.erase(key);
+            if (indexIt->second.empty()) _addressIndex.erase(indexIt);
+        }
+    }
+
+    // The single exit from _cacheMap: unlinks the entry from the address index and
+    // reclaims its size. Returns the iterator after it. Caller holds _cacheMutex.
+    Cache::CacheMap::iterator Cache::eraseEntry(CacheMap::iterator it) {
+        unlinkEntry(it->first, it->second.response);
+        _currentCacheSize -= (it->second.response.size() + _entryOverhead);
+        return _cacheMap.erase(it);
+    }
+
+    // Drop every entry the given address invalidates, found through the address
+    // index rather than by asking every cached response. Caller holds _cacheMutex.
+    void Cache::addressChangedLocked(const std::string& address) {
+        auto indexIt = _addressIndex.find(address);
+        if (indexIt == _addressIndex.end()) return;
+        //copy: eraseEntry edits this very set (and removes it once empty)
+        std::vector<Key> keys(indexIt->second.begin(), indexIt->second.end());
+        for (const Key& key: keys) {
+            auto it = _cacheMap.find(key);
+            if (it != _cacheMap.end()) eraseEntry(it);
+        }
+        _addressIndex.erase(address); //normally already gone; never leave a stale entry
+    }
+
+    // Under lock, drop every cached Response that depends on the given address.
     void Cache::addressChanged(const std::string& address) {
         std::lock_guard<std::mutex> lock(_cacheMutex);
-        for (auto it = _cacheMap.begin(); it != _cacheMap.end(); ) {
-            size_t deleteSize=it->second.response.addressChanged(address);
-            if ( deleteSize > 0) {
-                _currentCacheSize -= (deleteSize + _entryOverhead);
-                it = _cacheMap.erase(it);
-            } else {
-                ++it;
-            }
+        addressChangedLocked(address);
+    }
+
+    // Under one lock, drop every cached Response that depends on any of the addresses.
+    void Cache::addressesChanged(const std::vector<std::string>& addresses) {
+        if (addresses.empty()) return;
+        std::lock_guard<std::mutex> lock(_cacheMutex);
+        if (_cacheMap.empty()) return;
+        for (const std::string& address: addresses) addressChangedLocked(address);
+    }
+
+    // Enter (empty the cache, stop storing) or leave bulk-sync mode. See Cache.h.
+    void Cache::setBulkSync(bool bulkSync) {
+        std::lock_guard<std::mutex> lock(_cacheMutex);
+        if (bulkSync == _bulkSync) return;
+        _bulkSync = bulkSync;
+        if (bulkSync) {
+            _cacheMap.clear();
+            _addressIndex.clear();
+            _currentCacheSize = 0;
         }
     }
 
@@ -93,10 +145,8 @@ namespace RPC {
     void Cache::newBlockAdded() {
         std::lock_guard<std::mutex> lock(_cacheMutex);
         for (auto it = _cacheMap.begin(); it != _cacheMap.end(); ) {
-            size_t deleteSize=it->second.response.newBlockAdded();
-            if ( deleteSize > 0) {
-                _currentCacheSize -= (deleteSize + _entryOverhead);
-                it = _cacheMap.erase(it);
+            if (it->second.response.newBlockAdded() > 0) {
+                it = eraseEntry(it);
             } else {
                 ++it;
             }
@@ -108,10 +158,8 @@ namespace RPC {
     void Cache::newAssetIssued() {
         std::lock_guard<std::mutex> lock(_cacheMutex);
         for (auto it = _cacheMap.begin(); it != _cacheMap.end(); ) {
-            size_t deleteSize=it->second.response.newAssetIssued();
-            if ( deleteSize > 0) {
-                _currentCacheSize -= (deleteSize + _entryOverhead);
-                it = _cacheMap.erase(it);
+            if (it->second.response.newAssetIssued() > 0) {
+                it = eraseEntry(it);
             } else {
                 ++it;
             }
@@ -129,8 +177,7 @@ namespace RPC {
                     oldest = it;
                 }
             }
-            _currentCacheSize -= (oldest->second.response.size() + _entryOverhead);
-            _cacheMap.erase(oldest);
+            eraseEntry(oldest);
         }
     }
 }

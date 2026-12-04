@@ -386,7 +386,7 @@ void Database::initializeClassValues() {
     _stmtGetAssetUTXO.prepare(_db, "SELECT address,aout,assetIndex,amount FROM utxos WHERE txid=? AND vout=? ORDER BY aout ASC;");
 
     //statement to get asset holders
-    _stmtGetAssetHolders.prepare(_db, "SELECT address,SUM(amount) FROM utxos WHERE assetIndex=? AND heightDestroyed IS NULL GROUP BY address;");
+    _stmtGetAssetHolders.prepare(_db, "SELECT address,SUM(amount) FROM utxos WHERE assetIndex=? AND heightDestroyed IS NULL GROUP BY address ORDER BY address LIMIT ? OFFSET ?;");
 
     //statement to get all assetIndexs on a specific utxo
     _stmtGetAssetIndexOnUTXO.prepare(_db, "SELECT assetIndex FROM utxos WHERE txid=? AND vout=? AND aout IS NOT NULL;");
@@ -781,7 +781,9 @@ void Database::initializeClassValues() {
     //slow node worked through the same CID several times, each up to the pin timeout.
     char* zErrMsg = nullptr;
     const char* sqlInt11 =
-            "DELETE FROM ipfs WHERE callback LIKE \"_\";UPDATE ipfs SET pause=NULL,lock=0;"
+            //one-shot callbacks ("_", "_p<n>") died with the last run, so their jobs go too.
+            //(LIKE "_" only matched single character names)
+            "DELETE FROM ipfs WHERE substr(callback,1,1)='_';UPDATE ipfs SET pause=NULL,lock=0;"
             "DELETE FROM ipfs WHERE sync IN ('pin','unpin') AND callback='' AND jobIndex NOT IN "
             "(SELECT MIN(jobIndex) FROM ipfs WHERE sync IN ('pin','unpin') AND callback='' GROUP BY sync, cid);"
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_ipfs_pinjob ON ipfs(sync, cid) "
@@ -792,8 +794,35 @@ void Database::initializeClassValues() {
         throw exceptionFailedUpdate();
     }
 
+    //Permanent Storage Pool tables were created without keys, so "INSERT OR IGNORE" never
+    //ignored anything: every re-announcement of an asset or file added another identical row,
+    //and every lookup by cid or assetIndex was a full table scan.  Collapse the duplicates
+    //and add the unique keys those inserts assume.  The unique indexes also serve the
+    //lookups by assetIndex and by cid (each is the leading column), so no separate index is
+    //needed for those.  Skipped once the indexes exist, so later starts pay nothing.
+    if (!indexExists("idx_pspAssets_unique") || !indexExists("idx_pspFiles_unique")) {
+        const char* sqlPsp =
+                "BEGIN TRANSACTION;"
+                "DELETE FROM pspAssets WHERE rowid NOT IN (SELECT MIN(rowid) FROM pspAssets GROUP BY assetIndex, poolIndex);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pspAssets_unique ON pspAssets(assetIndex, poolIndex);"
+                "DELETE FROM pspFiles WHERE rowid NOT IN (SELECT MIN(rowid) FROM pspFiles GROUP BY cid, poolIndex);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pspFiles_unique ON pspFiles(cid, poolIndex);"
+                "COMMIT;";
+        rc = sqlite3_exec(_db, sqlPsp, Database::defaultCallback, nullptr, &zErrMsg);
+        if (rc != SQLITE_OK) {
+            std::string err = zErrMsg ? zErrMsg : sqlite3_errmsg(_db);
+            sqlite3_free(zErrMsg);
+            zErrMsg = nullptr;
+            sqlite3_exec(_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            throw exceptionFailedToCreateTable("Permanent Storage Pool index upgrade failed (rc=" + std::to_string(rc) + "): " + err);
+        }
+    }
+
     //remove non-permanent IPFS callbacks and pauses from ram
-    _ipfsCurrentlyPaused.clear();
+    {
+        std::lock_guard<std::mutex> pausedLock(_ipfsPausedMutex);
+        _ipfsCurrentlyPaused.clear();
+    }
     {
         std::lock_guard<std::mutex> lk(ipfsCallbacksMutex()); // (audit M5)
         auto it = ipfsCallbacks().begin();
@@ -991,14 +1020,81 @@ Database::~Database() {
  */
 void Database::startTransaction() {
     if (_transactionDepth == 0) {
+        //keep every other thread's writes out of this transaction (see _txGateMutex)
+        txGateEnter();
         char* zErrMsg = nullptr;
         int rc = sqlite3_exec(_db, "BEGIN TRANSACTION", nullptr, nullptr, &zErrMsg);
         if (rc != SQLITE_OK) {
             if (zErrMsg) sqlite3_free(zErrMsg);
+            txGateLeave();
             throw exceptionFailedSQLCommand();
         }
     }
     _transactionDepth++;
+}
+
+namespace {
+    //how many OutsideWrite tokens this thread holds, so a guarded method that calls another
+    //(removeFromPermanent -> addIPFSJob) does not wait on a gate its own token is holding open
+    thread_local unsigned int t_outsideWriteDepth = 0;
+}
+
+/**
+ * Takes the write gate for a transaction on this thread: waits for writes other threads
+ * already have in flight to finish (new ones are held back while it waits, so a steady
+ * stream of IPFS jobs can't starve the analyzer), then marks the gate held.
+ */
+void Database::txGateEnter() {
+    std::unique_lock<std::mutex> lk(_txGateMutex);
+    _txWaiting++;
+    _txGateCv.wait(lk, [this] { return (_outsideWriters == 0) && !_txOpen; });
+    _txWaiting--;
+    _txOpen = true;
+    _txOwner = std::this_thread::get_id();
+}
+
+/**
+ * Releases the write gate once the transaction has been committed or rolled back.
+ */
+void Database::txGateLeave() {
+    {
+        std::lock_guard<std::mutex> lk(_txGateMutex);
+        _txOpen = false;
+        _txOwner = std::thread::id();
+    }
+    _txGateCv.notify_all();
+}
+
+Database::OutsideWrite::OutsideWrite(Database& db, int maxWaitMs) : _db(db) {
+    if (t_outsideWriteDepth > 0) { //this thread is already inside a guarded write
+        _acquired = true;
+        return;
+    }
+    std::unique_lock<std::mutex> lk(db._txGateMutex);
+    if (db._txOpen && (db._txOwner == std::this_thread::get_id())) {
+        _acquired = true; //the transaction's own thread: the write belongs in it
+        return;
+    }
+    auto gateFree = [&db] { return !db._txOpen && (db._txWaiting == 0); };
+    if (maxWaitMs >= 0) {
+        if (!db._txGateCv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), gateFree)) return; //not acquired - caller retries later
+    } else {
+        db._txGateCv.wait(lk, gateFree);
+    }
+    db._outsideWriters++;
+    t_outsideWriteDepth++;
+    _acquired = true;
+    _counted = true;
+}
+
+Database::OutsideWrite::~OutsideWrite() {
+    if (!_counted) return;
+    t_outsideWriteDepth--;
+    {
+        std::lock_guard<std::mutex> lk(_db._txGateMutex);
+        _db._outsideWriters--;
+    }
+    _db._txGateCv.notify_all();
 }
 
 /**
@@ -1018,9 +1114,11 @@ void Database::endTransaction() {
             //commit failed — rollback to release the transaction so WAL can be checkpointed
             sqlite3_exec(_db, "ROLLBACK", nullptr, nullptr, nullptr);
             _transactionDepth = 0;
+            txGateLeave();
             throw exceptionFailedSQLCommand();
         }
         _transactionDepth = 0;
+        txGateLeave();
     } else {
         _transactionDepth--;
     }
@@ -1038,6 +1136,7 @@ void Database::abortTransaction() {
     if (_transactionDepth == 0) return;                        // nothing open
     sqlite3_exec(_db, "ROLLBACK", nullptr, nullptr, nullptr);  // best-effort; ignore result
     _transactionDepth = 0;
+    txGateLeave();
 }
 
 /**
@@ -1108,23 +1207,41 @@ void Database::disableWriteVerification() {
     sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, &zErrMsg);
     // Memory-map up to 1GB of the DB file for fast reads bypassing syscalls
     sqlite3_exec(_db, "PRAGMA mmap_size = 1073741824", nullptr, nullptr, &zErrMsg);
+    _bulkSyncMemory = true; //lowered again by useSteadyStateMemory once caught up
 }
 
 /**
  * Restores durable, shareable write settings after a fast catch-up. Used at the
  * chain tip when the operator set verifydatabasewrite=true: the genesis->tip
  * sync ran with relaxed durability (safe - re-derivable), but steady-state
- * operation honors the durability request. The read-side perf pragmas
- * (cache/temp/mmap) are kept because they don't affect durability.
+ * operation honors the durability request. Cache and mmap sizes are left to
+ * useSteadyStateMemory(), which the analyzer calls at the tip either way.
  */
 void Database::enableWriteVerification() {
     char* zErrMsg = nullptr;
     sqlite3_exec(_db, "PRAGMA synchronous = FULL", nullptr, nullptr, &zErrMsg);
     sqlite3_exec(_db, "PRAGMA journal_mode = WAL", nullptr, nullptr, &zErrMsg);
-    // Keep the durability-neutral read accelerators.
-    sqlite3_exec(_db, "PRAGMA cache_size = -262144", nullptr, nullptr, &zErrMsg);
+    // durability-neutral, and cheap
     sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, &zErrMsg);
-    sqlite3_exec(_db, "PRAGMA mmap_size = 1073741824", nullptr, nullptr, &zErrMsg);
+}
+
+/**
+ * The 256MB page cache and 1GB mmap disableWriteVerification sets are what make the
+ * genesis->tip catch-up fast, but once at the tip the node only touches a few blocks'
+ * worth of pages a minute, and the page cache is private memory the process keeps for
+ * as long as it runs - on a home PC that also runs DigiByte Core and IPFS.  Go back to
+ * the constructor's defaults.  Shrinking cache_size frees the surplus pages; the
+ * smaller mmap applies once the connection's current readers finish.
+ */
+void Database::useSteadyStateMemory() {
+    if (!_bulkSyncMemory) return;
+    sqlite3_exec(_db, "PRAGMA cache_size = -65536;", nullptr, nullptr, nullptr); //64MB, as the constructor
+#if INTPTR_MAX == INT64_MAX
+    sqlite3_exec(_db, "PRAGMA mmap_size = 268435456;", nullptr, nullptr, nullptr); //256MB
+#else
+    sqlite3_exec(_db, "PRAGMA mmap_size = 33554432;", nullptr, nullptr, nullptr); //32MB
+#endif
+    _bulkSyncMemory = false;
 }
 
 /*
@@ -1176,13 +1293,18 @@ void Database::reset() {
                       "UPDATE \"flags\" set \"value\"=0 WHERE \"key\"=\"ddSyncHeight\";"
                       "COMMIT;";
 
+    //its own transaction, so it takes the write gate like startTransaction does
+    bool ownGate = (_transactionDepth == 0);
+    if (ownGate) txGateEnter();
     rc = sqlite3_exec(_db, sql, Database::defaultCallback, nullptr, &zErrMsg);
 
     if (rc != SQLITE_OK) {
         sqlite3_free(zErrMsg);
         sqlite3_exec(_db, "ROLLBACK;", nullptr, nullptr, nullptr); // don't leave a half-reset DB / open tx
+        if (ownGate) txGateLeave();
         throw exceptionFailedReset();
     }
+    if (ownGate) txGateLeave();
 }
 
 
@@ -1736,6 +1858,7 @@ void Database::clearBlocksAboveHeight(uint height) {
     // try; on failure it rolls back and logs, and the analyzer re-reads state and
     // retries. Only manages a transaction if none is already open.
     bool ownTx = (_transactionDepth == 0);
+    if (ownTx) txGateEnter(); //keep other threads' writes out of it, as startTransaction does
     if (ownTx) sqlite3_exec(_db, "BEGIN", nullptr, nullptr, nullptr);
     bool failed = false;
     for (const string& sql: sqlCommands) {
@@ -1750,6 +1873,7 @@ void Database::clearBlocksAboveHeight(uint height) {
         }
     }
     if (ownTx) sqlite3_exec(_db, failed ? "ROLLBACK" : "COMMIT", nullptr, nullptr, nullptr);
+    if (ownTx) txGateLeave();
 }
 
 /**
@@ -2145,13 +2269,17 @@ std::vector<AssetUTXO> Database::getAddressUTXOs(const string& address, unsigned
 }
 
 /**
- * Returns a list of asset holders for a specific assetIndex
+ * Returns a list of asset holders for a specific assetIndex, sorted by address
  * @param assetIndex
+ * @param limit - most holders to return, -1 for all
+ * @param offset - holders to skip first (paging)
  * @return
  */
-std::vector<AssetHolder> Database::getAssetHolders(uint64_t assetIndex) {
+std::vector<AssetHolder> Database::getAssetHolders(uint64_t assetIndex, int64_t limit, int64_t offset) {
     LockedStatement getAssetHolders{_stmtGetAssetHolders};
     getAssetHolders.bindInt64(1, assetIndex);
+    getAssetHolders.bindInt64(2, limit);
+    getAssetHolders.bindInt64(3, offset);
     vector<AssetHolder> result;
     while (getAssetHolders.executeStep() == SQLITE_ROW) {
         string address = getAssetHolders.getColumnText(0);
@@ -2165,42 +2293,47 @@ std::vector<AssetHolder> Database::getAssetHolders(uint64_t assetIndex) {
 }
 
 /**
- * Returns a list of asset holders for a specific assetIndex
- * @param assetIndex
+ * Returns a list of asset holders for every variant(assetIndex) of an assetId, sorted by
+ * address, with each address's holdings of all variants summed
+ * @param assetId
+ * @param limit - most holders to return, -1 for all
+ * @param offset - holders to skip first (paging)
  * @return
  */
-std::vector<AssetHolder> Database::getAssetHolders(string assetId) {
+std::vector<AssetHolder> Database::getAssetHolders(string assetId, int64_t limit, int64_t offset) {
     //get list of asset Indexes
     vector<uint64_t> assetIndexes = getAssetIndexes(assetId);
 
     //handle simple cases
     if (assetIndexes.empty()) return {};
-    if (assetIndexes.size() == 1) return getAssetHolders(assetIndexes[0]);
+    if (assetIndexes.size() == 1) return getAssetHolders(assetIndexes[0], limit, offset);
 
-    //get all holders
-    vector<AssetHolder> allHolders;
-    for (uint64_t assetIndex: assetIndexes) {
-        std::vector<AssetHolder> holders = getAssetHolders(assetIndex);
-        allHolders.insert(allHolders.end(), holders.begin(), holders.end());
+    //Several variants: merge them in SQL, so the page is cut before anything reaches memory.
+    //Merging every variant's full holder list here first made one call cost as much as the
+    //asset's whole holder history.
+    string sql = "SELECT address,SUM(amount) FROM utxos WHERE assetIndex IN (";
+    for (size_t i = 0; i < assetIndexes.size(); i++) sql += (i == 0) ? "?" : ",?";
+    sql += ") AND heightDestroyed IS NULL GROUP BY address ORDER BY address LIMIT ? OFFSET ?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(_db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        throw exceptionCreatingStatement();
     }
-
-    // Merge holders by address and sum their counts
-    std::sort(allHolders.begin(), allHolders.end(), [](const AssetHolder& a, const AssetHolder& b) {
-        return a.address < b.address; // Sort by address
-    });
+    int bindIndex = 1;
+    for (uint64_t assetIndex: assetIndexes) sqlite3_bind_int64(stmt, bindIndex++, static_cast<sqlite3_int64>(assetIndex));
+    sqlite3_bind_int64(stmt, bindIndex++, limit);
+    sqlite3_bind_int64(stmt, bindIndex, offset);
     vector<AssetHolder> mergedHolders;
-    if (!allHolders.empty()) {
-        AssetHolder currentHolder = allHolders[0];
-        for (size_t i = 1; i < allHolders.size(); ++i) {
-            if (allHolders[i].address == currentHolder.address) {
-                currentHolder.count += allHolders[i].count; // Merge counts
-            } else {
-                mergedHolders.push_back(currentHolder);
-                currentHolder = allHolders[i];
-            }
-        }
-        mergedHolders.push_back(currentHolder); // Add the last holder
+    int rc;
+    while ((rc = executeSqliteStepWithRetry(stmt)) == SQLITE_ROW) {
+        AssetHolder holder;
+        const unsigned char* address = sqlite3_column_text(stmt, 0);
+        holder.address = address ? reinterpret_cast<const char*>(address) : "";
+        holder.count = static_cast<uint64_t>(sqlite3_column_int64(stmt, 1));
+        mergedHolders.emplace_back(holder);
     }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) throw exceptionFailedSelect();
     return mergedHolders;
 }
 
@@ -2481,6 +2614,7 @@ bool Database::isWatchAddress(const string& address) {
  *  exceptionFailedInsert
  */
 void Database::addWatchAddress(const string& address) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     //make sure not already on watch list
     if (isWatchAddress(address)) return;
 
@@ -3175,23 +3309,35 @@ unsigned int Database::getIPFSJobCount() {
  *                  "_" means a promise has been made for this job and that the job will be canceled if the app closes
  *                  "" means there is no callback
  * @param extra - a string that can be used for any purpose by the caller
- * @param maxSleep - max number of ms allowed to wait before should give up
+ * @param maxSleep - ms left before the job's deadline. UINT_MAX = no deadline, 0 = the deadline
+ *                   has already passed and the job must be failed rather than run
  * @param callback - callback function to be run when done.
+ * @param callbackSymbol - the registry key the callback came from; hand it back to removeIPFSJob
  */
 void Database::getNextIPFSJob(unsigned int& jobIndex, string& cid, string& sync, string& extra, unsigned int& maxSleep,
-                              IPFSCallbackFunction& callback) {
+                              IPFSCallbackFunction& callback, string& callbackSymbol) {
     //make sure only 1 thread can call at a time
     std::lock_guard<std::mutex> lock(_mutexGetNextIPFSJob);
 
-    //clear pauses that are done
-    if (!_ipfsCurrentlyPaused.empty()) {
-        //get current time
-        uint64_t currentTime = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count();
+    //Everything below may write (expired pauses, the job lock). While the analyzer has a
+    //transaction open those writes would land inside it and be undone by a rollback, so
+    //wait a little for it to commit (one block's worth of work), and failing that report
+    //"no job this pass" - the worker polls again shortly. Bounded, so a long rewind can't
+    //park the workers here.
+    OutsideWrite writeToken(*this, IPFS_JOB_GATE_WAIT_MS);
+    if (!writeToken.acquired()) {
+        jobIndex = 0;
+        return;
+    }
 
+    //clear pauses that are done
+    bool removed = false;
+    uint64_t currentTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+    {
         //look through ram paused list and see if any ready to be unpaused
-        bool removed = false;
+        std::lock_guard<std::mutex> pausedLock(_ipfsPausedMutex);
         auto it = _ipfsCurrentlyPaused.begin();
         while (it != _ipfsCurrentlyPaused.end()) {
             if (it->second < currentTime) {
@@ -3201,30 +3347,28 @@ void Database::getNextIPFSJob(unsigned int& jobIndex, string& cid, string& sync,
                 it++;
             }
         }
+    }
 
-        //clear from database
-        if (removed) {
-            LockedStatement clearIPFSPause{_stmtClearIPFSPause};
-            clearIPFSPause.bindInt64(1, currentTime);
-            int rc = clearIPFSPause.executeStep();
-            //Same reasoning as the job lock below: this is housekeeping on a 100ms
-            //poll, so losing a race with a long analyzer transaction is expected and
-            //not worth a CRITICAL. The in-RAM entries were already dropped above, so
-            //a skipped DELETE leaves expired rows in the table until the next entry
-            //expires - harmless, because the statement sweeps by time rather than by
-            //id and so clears the stragglers along with it, and every reader filters
-            //on time anyway. Only a real error is worth raising.
-            if ((rc != SQLITE_DONE) && (rc != SQLITE_BUSY) && (rc != SQLITE_LOCKED)) {
-                handleSpecialErrors(__LINE__);
-                throw exceptionFailedUpdate();
-            }
+    //clear from database
+    if (removed) {
+        LockedStatement clearIPFSPause{_stmtClearIPFSPause};
+        clearIPFSPause.bindInt64(1, currentTime);
+        int rc = clearIPFSPause.executeStep();
+        //Same reasoning as the job lock below: this is housekeeping on a 100ms
+        //poll, so losing a race with a long analyzer transaction is expected and
+        //not worth a CRITICAL. The in-RAM entries were already dropped above, so
+        //a skipped DELETE leaves expired rows in the table until the next entry
+        //expires - harmless, because the statement sweeps by time rather than by
+        //id and so clears the stragglers along with it, and every reader filters
+        //on time anyway. Only a real error is worth raising.
+        if ((rc != SQLITE_DONE) && (rc != SQLITE_BUSY) && (rc != SQLITE_LOCKED)) {
+            handleSpecialErrors(__LINE__);
+            throw exceptionFailedUpdate();
         }
     }
 
     //lookup the next job(if there is one)
-    uint64_t currentTime;
     uint64_t maxTime;
-    string callbackSymbol;
     {
         LockedStatement getNextIPFSJob{_stmtGetNextIPFSJob};
         int rc = getNextIPFSJob.executeStep();
@@ -3248,21 +3392,35 @@ void Database::getNextIPFSJob(unsigned int& jobIndex, string& cid, string& sync,
         //if null return forever
         maxSleep = std::numeric_limits<unsigned int>::max();
     } else if (currentTime >= maxTime) {
-        //its already expired
+        //already expired.  0 tells the worker to fail it straight away (callback with
+        //failed=true) - it used to be read as "no deadline", so a promise whose caller had
+        //given up got the full hour-long download and, on a timeout, was paused without its
+        //callback ever firing: the waiting rpc call never got an answer
         maxSleep = 0;
-        //todo we should cancel it and get a new one
     } else {
-        maxSleep = maxTime - currentTime;
+        uint64_t left = maxTime - currentTime;
+        maxSleep = (left >= std::numeric_limits<unsigned int>::max())
+                           ? std::numeric_limits<unsigned int>::max() - 1
+                           : static_cast<unsigned int>(left);
     }
 
 
-    //look up callback function
+    //look up callback function.  "_" on its own is the old one-shot form keyed by jobIndex;
+    //addIPFSJobPromise now stores a unique "_p<n>" key that it registered before the job
+    //became visible
     if (callbackSymbol == "_") {
         callbackSymbol += to_string(jobIndex);
     }
     {
         std::lock_guard<std::mutex> lk(ipfsCallbacksMutex()); // (audit M5)
-        callback = ipfsCallbacks()[callbackSymbol]; //get callback(note there is a default callback if empty)
+        //find, not operator[]: indexing inserted an empty std::function for an unknown key,
+        //which then threw bad_function_call on the worker thread
+        auto it = ipfsCallbacks().find(callbackSymbol);
+        if (it != ipfsCallbacks().end()) {
+            callback = it->second;
+        } else {
+            callback = ipfsCallbacks()[""]; //the do-nothing callback - the job itself still runs
+        }
     }
 
 
@@ -3310,6 +3468,8 @@ void Database::getNextIPFSJob(unsigned int& jobIndex, string& cid, string& sync,
  *  exceptionFailedDelete
  */
 void Database::pauseIPFSSync(unsigned int jobIndex, const string& sync, unsigned int pauseLengthInMilliSeconds) {
+    OutsideWrite writeToken(*this); //never inside the analyzer's transaction (see _txGateMutex)
+
     //get current time
     uint64_t currentTime = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::system_clock::now().time_since_epoch())
@@ -3330,7 +3490,10 @@ void Database::pauseIPFSSync(unsigned int jobIndex, const string& sync, unsigned
         rc = setIPFSPauseSync.executeStep();
 
         //update ram
-        if (rc == SQLITE_DONE) _ipfsCurrentlyPaused.emplace_back(sync, unpauseTime);
+        if (rc == SQLITE_DONE) {
+            std::lock_guard<std::mutex> pausedLock(_ipfsPausedMutex);
+            _ipfsCurrentlyPaused.emplace_back(sync, unpauseTime);
+        }
     }
     if (rc != SQLITE_DONE) { //there should always be one
         handleSpecialErrors(__LINE__);
@@ -3341,8 +3504,13 @@ void Database::pauseIPFSSync(unsigned int jobIndex, const string& sync, unsigned
 /**
  * This function is only meant to be called by IPFS thread and assumes that the job is not paused since it was just executed
  * @param jobIndex
+ * @param sync
+ * @param callbackSymbol - the key getNextIPFSJob returned.  One-shot ("_" prefixed) callbacks
+ *                         are dropped from the registry along with the job
  */
-void Database::removeIPFSJob(unsigned int jobIndex, const string& sync) {
+void Database::removeIPFSJob(unsigned int jobIndex, const string& sync, const string& callbackSymbol) {
+    OutsideWrite writeToken(*this); //never inside the analyzer's transaction (see _txGateMutex)
+
     //make sure only 1 thread can call at a time
     std::lock_guard<std::mutex> lock(_mutexRemoveIPFSJob);
 
@@ -3366,10 +3534,12 @@ void Database::removeIPFSJob(unsigned int jobIndex, const string& sync) {
         }
     }
 
-    //remove callback from ram if temp callback
-    if (sync == "_") {
+    //remove callback from ram if temp callback.  Keyed on the callback symbol: this used to
+    //test sync=="_", but promise jobs are queued with sync "" - so every promise's callback
+    //(and the promise and everything it captured) stayed in the registry until restart
+    if (!callbackSymbol.empty() && (callbackSymbol[0] == '_')) {
         std::lock_guard<std::mutex> lk(ipfsCallbacksMutex()); // (audit M5)
-        ipfsCallbacks().erase("_" + to_string(jobIndex));
+        ipfsCallbacks().erase(callbackSymbol == "_" ? "_" + to_string(jobIndex) : callbackSymbol);
     }
 }
 
@@ -3390,12 +3560,19 @@ void Database::removeIPFSJob(unsigned int jobIndex, const string& sync) {
 unsigned int
 Database::addIPFSJob(const string& cid, const string& sync, const string& extra, unsigned int maxSleep,
                      const string& callbackSymbol) {
+    //from any thread but the analyzer's own, wait out an open analyzer transaction rather
+    //than join it - a rollback would silently drop the job (see _txGateMutex)
+    OutsideWrite writeToken(*this);
+
     //see if paused
     uint64_t pause = 0;
-    for (pair<std::string, uint64_t> pausePair: _ipfsCurrentlyPaused) {
-        //just in case there are more than one pause in ram use the greater value
-        if ((pausePair.first == sync) && (pausePair.second > pause)) {
-            pause = pausePair.second;
+    {
+        std::lock_guard<std::mutex> pausedLock(_ipfsPausedMutex);
+        for (const pair<std::string, uint64_t>& pausePair: _ipfsCurrentlyPaused) {
+            //just in case there are more than one pause in ram use the greater value
+            if ((pausePair.first == sync) && (pausePair.second > pause)) {
+                pause = pausePair.second;
+            }
         }
     }
 
@@ -3435,7 +3612,7 @@ vector<tuple<string, string, IPFSCallbackFunction>> toDoLater;
 /**
  * Adds an IPFS job and returns a promise that is fulfilled with the fetched
  * content when the job completes, or set with an IPFS::exceptionTimeout if it
- * fails. Registers a temporary "_"-prefixed callback keyed to the new jobIndex.
+ * fails. Registers a temporary "_"-prefixed callback for the job.
  * @param cid
  * @param sync
  * @param maxTime - max ms to wait (0 = forever)
@@ -3449,20 +3626,36 @@ future<string> Database::addIPFSJobPromise(const string& cid, const string& sync
     auto resultPtr = std::make_shared<promise<string>>();
     future<string> fut = resultPtr->get_future();
 
-    //add job to the database
-    unsigned int jobIndex = addIPFSJob(cid, sync, "", maxTime, "_");
-
-    //register callback function
+    //Register the callback BEFORE the job exists. It used to be registered under
+    //"_<jobIndex>" after the INSERT returned, so a worker could pick the job up in between,
+    //find no callback and fail it silently - and the jobIndex came from
+    //sqlite3_last_insert_rowid on a connection every thread inserts through, so it could
+    //even be another thread's row. A process-unique key needs neither.
+    static std::atomic<uint64_t> nextPromiseId{1};
+    const string callbackSymbol = "_p" + to_string(nextPromiseId++);
     {
         std::lock_guard<std::mutex> lk(ipfsCallbacksMutex()); // (audit M5)
-        ipfsCallbacks()["_" + to_string(jobIndex)] = [resultPtr](const string& cid, const string& extra,
-                                                                 const string& content, bool failed) {
-            if (failed) {
-                resultPtr->set_exception(std::make_exception_ptr(IPFS::exceptionTimeout()));
-            } else {
-                resultPtr->set_value(content);
+        ipfsCallbacks()[callbackSymbol] = [resultPtr](const string& cid, const string& extra,
+                                                      const string& content, bool failed) {
+            try {
+                if (failed) {
+                    resultPtr->set_exception(std::make_exception_ptr(IPFS::exceptionTimeout()));
+                } else {
+                    resultPtr->set_value(content);
+                }
+            } catch (const std::future_error&) {
+                //already settled - a second run of the job must not throw on a worker thread
             }
         };
+    }
+
+    //add job to the database
+    try {
+        addIPFSJob(cid, sync, "", maxTime, callbackSymbol);
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(ipfsCallbacksMutex());
+        ipfsCallbacks().erase(callbackSymbol);
+        throw;
     }
 
     return fut;
@@ -3641,6 +3834,7 @@ int Database::defaultCallback(void* NotUsed, int argc, char** argv, char** azCol
 * Repins all files we should be pinning
 */
 void Database::repinPermanent(unsigned int poolIndex) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     //repin all asset main meta data
     {
         LockedStatement repinAssets{_stmtRepinAssets};
@@ -3690,6 +3884,7 @@ void Database::unpinPermanent(unsigned int poolIndex) {
     sql += ";";
 
 
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     int rc = sqlite3_exec(_db, sql.c_str(), Database::defaultCallback, nullptr, nullptr);
     // sqlite3_exec returns SQLITE_OK (0) on success, never SQLITE_DONE (101) - the
     // old "!= SQLITE_DONE" check therefore threw on EVERY success, so unpin/unsub
@@ -3706,6 +3901,7 @@ void Database::unpinPermanent(unsigned int poolIndex) {
 * @param cid
 */
 void Database::addToPermanent(unsigned int poolIndex, const string& cid) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     if (cid.empty()) return;
     LockedStatement insertPermanent{_stmtInsertPermanent};
     insertPermanent.bindText(1, cid);
@@ -3726,6 +3922,7 @@ void Database::addToPermanent(unsigned int poolIndex, const string& cid) {
  * @param unpin
  */
 void Database::removeFromPermanent(unsigned int poolIndex, const std::string& cid, bool unpin) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     //remove from database
     {
         LockedStatement deletePermanent{_stmtDeletePermanent};
@@ -3753,6 +3950,7 @@ void Database::removeFromPermanent(unsigned int poolIndex, const std::string& ci
  *  exceptionFailedInsert
  */
 void Database::addAssetToPool(unsigned int poolIndex, unsigned int assetIndex) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     LockedStatement addAssetToPool{_stmtAddAssetToPool};
     addAssetToPool.bindInt(1, assetIndex);
     addAssetToPool.bindInt(2, poolIndex);
@@ -3771,6 +3969,7 @@ void Database::addAssetToPool(unsigned int poolIndex, unsigned int assetIndex) {
  * @param unpin
  */
 void Database::removeAssetFromPool(unsigned int poolIndex, const std::string& assetId, bool unpin) {
+    OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
     //make list of assetIndex we will remove and there cid
     vector<pair<unsigned int, string>> toDelete;
     {

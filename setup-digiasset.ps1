@@ -53,6 +53,10 @@
         tasks, and health-checks the stack. IPFS Desktop is a per-user install
         that updates itself; the logon launcher repairs or upgrades it. Only pops
         a Windows alert if something stays broken. Logged to C:\DigiAssetWindows\logs.
+        Runs the admin-only copy of this script in C:\DigiAssetWindows\maintenance\
+        and keeps everything it runs or trusts writable by administrators only (see
+        Protect-InstallDirs); a release is only used if its signed SHA256SUMS names
+        that release and it is not older than the one installed.
 
     -Mode LaunchNode  (the logon task, as your user)
         Starts the DigiByte wallet, IPFS Desktop and the node in order and keeps
@@ -144,7 +148,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.45.0'
+$SCRIPT_VERSION = '2.46.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -177,11 +181,39 @@ $DgbConf        = Join-Path $DigiByteDir  'digibyte.conf'  # conf lives in C:\Di
 $LogDir         = Join-Path $DigiAssetDir 'logs'
 $LogFile        = Join-Path $LogDir       'setup.log'
 $StateFile      = Join-Path $DigiAssetDir 'state\versions.json'
+# The handy copy next to the node (what people run by hand). Kept current, and
+# locked against writes by non-admins, but no task runs it any more - see $SysScript.
 $InstalledScript= Join-Path $DigiAssetDir 'setup-digiasset.ps1'
-# Downloads land in the install folder, not %TEMP%: run as SYSTEM, %TEMP% is
-# C:\Windows\Temp, where any account can create digiasset-setup first and swap an
-# installer between download and launch. See Protect-InstallDir / Protect-TmpDir.
-$Tmp            = Join-Path $DigiAssetDir 'tmp'
+# What SYSTEM runs or trusts lives in a folder only SYSTEM and Administrators can
+# write to (Lock-AdminDir). The node folder itself must stay writable by the node's
+# user - the node writes chain.db, its logs and config.cfg there - so anything SYSTEM
+# executes or reads as trusted (this script, downloads before they are verified and
+# installed, installers it launches) cannot live directly in it: the user could swap
+# the file, or plant a DLL beside an exe. Same volume as the node folder, so a
+# verified file is moved into place by a rename that keeps its locked ACL.
+$SysDir         = Join-Path $DigiAssetDir 'maintenance'
+$SysScript      = Join-Path $SysDir 'setup-digiasset.ps1'   # what the maintenance + logon tasks run
+$SysTmp         = Join-Path $SysDir 'tmp'
+# Downloads: the locked folder when elevated (the maintenance task, the installer).
+# The logon launcher of a standard user can't write there; the only download it
+# makes is an IPFS Desktop upgrade it runs as that same user, so its own %TEMP% is
+# the right place for it.
+$Tmp = $SysTmp
+try {
+    $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not ([Security.Principal.WindowsPrincipal]$curId).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $Tmp = Join-Path $env:TEMP 'digiasset-setup'
+    }
+} catch {}
+# Which release is installed: state\versions.json 'digiasset' and this file. The
+# manual updaters (update-node.ps1, update-binaries.ps1) read and write both too;
+# the newer of the two counts.
+$InstalledTagFile = Join-Path $DigiAssetDir '.installed-tag'
+# Every release after this one has a "# release <tag>" line in its signed
+# SHA256SUMS (tools\stage-release.ps1). A signed SHA256SUMS WITHOUT that line is
+# only accepted for a release up to this tag - otherwise an old signed SHA256SUMS
+# re-published under a new tag would roll nodes back to the old release.
+$LastUntaggedRelease = 'v0.3.3-win.155'
 
 $TaskDigiByte   = 'DigiStampDigiByte'   # legacy headless task (removed on upgrade)
 $TaskIpfs       = 'DigiStampIPFS'       # legacy headless task (removed on upgrade)
@@ -254,6 +286,7 @@ function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
+function Test-IsSystem { try { return [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem } catch { return $false } }
 
 function Invoke-GitHubApi($url) {
     return Invoke-RestMethod -Uri $url -TimeoutSec 30 -Headers @{
@@ -309,6 +342,7 @@ function Protect-SecretFile($path) {
 function Protect-InstallDir($dir) {
     if (-not $dir -or -not (Test-Path $dir)) { return }
     if (-not (Test-Admin)) { return }
+    if (Test-ReparsePoint (Get-Item -LiteralPath $dir -Force)) { Log "  ($dir is a link - its permissions are left alone)" 'WARN'; return }
     try {
         # Everyone, Authenticated Users, Users, Interactive
         $open = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4')
@@ -340,22 +374,216 @@ function Protect-InstallDir($dir) {
     } catch { Log "  (could not restrict permissions on ${dir}: $($_.Exception.Message))" 'WARN' }
 }
 
-# Reset the download folder to what it inherits from the (locked) install folder,
-# owned by Administrators, so nothing planted in it earlier keeps its own ACL.
-function Protect-TmpDir {
-    Ensure-Dir $Tmp
-    if (-not (Test-Admin)) { return }
-    try {
-        icacls $Tmp /reset /T /Q 2>&1 | Out-Null
-        icacls $Tmp /setowner '*S-1-5-32-544' /T /Q 2>&1 | Out-Null
-    } catch {}
+# --- Admin-only files and folders --------------------------------------------
+# The node's user keeps Modify on the node folder (the node writes chain.db, logs,
+# config.cfg, its caches there) and on the DigiByte data folder. Everything the
+# SYSTEM maintenance task executes or trusts is kept where only SYSTEM and
+# Administrators can write:
+#   <node>\maintenance\           this script (the tasks run it) + tmp\ (downloads,
+#                                 verified there, installers launched from there)
+#   <node>\state\, <node>\web\    setup's state (incl. the digibyted path) / web console
+#   <node>\*.exe, *.ps1, .installed-tag   explicit admin-only ACL on each file: the
+#                                 user can neither change nor delete them (Modify on
+#                                 the folder does not include "delete child")
+#   <DigiByte>\ (program files)   admin-only; the user keeps Modify on Data\ and
+#                                 wallet-backups\ only
+# SYSTEM no longer runs any exe from the node folder (where the user could plant a
+# DLL): the node is stopped over its RPC, and a pool server restarted after an
+# update is started as the node's user.
+$TrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')   # SYSTEM, Administrators, TrustedInstaller
+# Rights that let a principal change an object: write/append data (= create files /
+# folders on a directory), write attributes, delete (child), change permissions or
+# owner, and the generic write/all bits that inherit-able ACEs can carry.
+$WriteMask = [int64](0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)
+
+function Test-ReparsePoint($item) { return ($item -and [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+
+# Remove a junction or symlink AS A LINK - what it points at is not touched. Never
+# Remove-Item -Recurse on a folder another account could have put a link into:
+# Windows PowerShell 5.1 follows a directory junction there and deletes its target.
+# So recursive deletes below only ever run inside admin-only folders (after
+# Lock-AdminDir has removed any link that was in them).
+function Remove-Link($item) {
+    if (-not (Test-ReparsePoint $item)) { return }
+    if ($item.PSIsContainer) { cmd /c rmdir "$($item.FullName)" 2>&1 | Out-Null } else { cmd /c del /f /q "$($item.FullName)" 2>&1 | Out-Null }
 }
 
-# Both install folders, then the download folder inside one of them.
+# True when no principal other than SYSTEM / Administrators / TrustedInstaller can
+# change $path: it owns nothing and holds no write-type Allow ACE on it. Deny ACEs
+# are ignored (conservative). Inherit-only ACEs don't apply to the object itself.
+function Test-PathAdminOnly([string]$path, [int64]$mask = $WriteMask) {
+    try {
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($TrustedSids -notcontains $owner) { return $false }
+        foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($r.AccessControlType -ne 'Allow') { continue }
+            if ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+            if ($TrustedSids -contains $r.IdentityReference.Value) { continue }
+            if (([int64]$r.FileSystemRights) -band $mask) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+# An exe SYSTEM may run: the file and its folder admin-only (nobody else can swap the
+# exe or plant a DLL beside it), and nobody else can delete-and-replace the folder
+# through its parent.
+function Test-ExeAdminOnly([string]$exe) {
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
+    $dir = Split-Path -Parent $exe
+    if (-not (Test-PathAdminOnly $exe) -or -not (Test-PathAdminOnly $dir)) { return $false }
+    $parent = Split-Path -Parent $dir
+    if ($parent -and -not (Test-PathAdminOnly $parent ([int64](0x40 -bor 0x10000000 -bor 0x40000000)))) { return $false }
+    return $true
+}
+
+# Give $path exactly: SYSTEM + Administrators full control, Users read/execute, no
+# inheritance, owned by Administrators. Any other explicit Allow ACE (an old grant
+# to the node's user, say) is removed.
+function Set-AdminOnlyAcl([string]$path, [switch]$Dir) {
+    $inh = if ($Dir) { '(OI)(CI)' } else { '' }
+    icacls $path /inheritance:r /grant:r "*S-1-5-18:${inh}(F)" "*S-1-5-32-544:${inh}(F)" "*S-1-5-32-545:${inh}(RX)" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    try {
+        foreach ($r in (Get-Acl -LiteralPath $path).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+            $sid = $r.IdentityReference.Value
+            if ($r.AccessControlType -eq 'Allow' -and @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545') -notcontains $sid) {
+                icacls $path /remove:g "*$sid" 2>&1 | Out-Null
+            }
+        }
+    } catch {}
+    icacls $path /setowner '*S-1-5-32-544' 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Lock-AdminFile([string]$file) {
+    if (-not (Test-Admin)) { return }
+    $it = Get-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    if (-not $it -or $it.PSIsContainer -or (Test-ReparsePoint $it)) { return }
+    if ((Test-PathAdminOnly $file) -and (Get-Acl -LiteralPath $file).AreAccessRulesProtected) { return }
+    if (-not (Set-AdminOnlyAcl $file)) { Log "  (could not lock $file to administrators)" 'WARN' }
+}
+
+# Make $dir an admin-only folder (created if missing). A folder that is not admin-only
+# yet may have been prepared by someone else: a junction in its place is removed (as
+# a link), and once it is locked, links inside it are removed and everything in it
+# takes the locked folder's permissions and owner. $true when it is admin-only.
+function Lock-AdminDir([string]$dir) {
+    if (-not (Test-Admin)) { return $false }
+    try {
+        $it = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        if ($it -and (Test-ReparsePoint $it)) { Remove-Link $it; $it = $null }
+        elseif ($it -and -not $it.PSIsContainer) { Remove-Item -LiteralPath $dir -Force; $it = $null }
+        elseif ($it -and (Test-PathAdminOnly $dir) -and (Get-Acl -LiteralPath $dir).AreAccessRulesProtected) { return $true }
+        if (-not $it) {
+            # Whatever was there must be gone: icacls on a link would change the ACL of
+            # whatever it points at.
+            if (Test-Path -LiteralPath $dir) { Log "  (could not remove the link at $dir - not locking through it)" 'WARN'; return $false }
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            if (Test-ReparsePoint (Get-Item -LiteralPath $dir -Force)) { Log "  ($dir became a link while it was being created - not locking it)" 'WARN'; return $false }
+        }
+        if (-not (Set-AdminOnlyAcl $dir -Dir)) { Log "  (could not lock $dir - icacls failed)" 'WARN'; return $false }
+        $it = Get-Item -LiteralPath $dir -Force
+        if ((Test-ReparsePoint $it) -or -not (Test-PathAdminOnly $dir)) { Log "  ($dir is not admin-only after locking it)" 'WARN'; return $false }
+        Reset-TreeSafe $dir
+        Log "  locked $dir to SYSTEM and Administrators (others read-only)" 'OK'
+        return $true
+    } catch { Log "  (could not lock ${dir}: $($_.Exception.Message))" 'WARN'; return $false }
+}
+# Walks the tree itself (never following a link) rather than icacls /T.
+function Reset-TreeSafe([string]$dir) {
+    foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+        if (Test-ReparsePoint $c) { Remove-Link $c; continue }
+        icacls $c.FullName /reset 2>&1 | Out-Null
+        icacls $c.FullName /setowner '*S-1-5-32-544' 2>&1 | Out-Null
+        if ($c.PSIsContainer) { Reset-TreeSafe $c.FullName }
+    }
+}
+
+# Put a TRUSTED file ($src: verified, or this running script) at $dest with an
+# admin-only ACL, with no moment where another account can open the new file for
+# writing: it is staged in the locked tmp folder and renamed into place (same volume,
+# so the rename keeps the locked ACL), then given its own explicit ACL. A link
+# squatting on $dest is removed first; a folder there is an error. Not elevated: a
+# plain copy.
+function Install-LockedFile([string]$src, [string]$dest) {
+    if (-not (Test-Admin) -or -not (Test-Path -LiteralPath $SysTmp)) { Copy-Item -LiteralPath $src -Destination $dest -Force; return }
+    $d = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+    if ($d -and (Test-ReparsePoint $d)) { Remove-Link $d }
+    elseif ($d -and $d.PSIsContainer) { throw "$dest is a folder, not a file - remove it and run again" }
+    $stage = Join-Path $SysTmp ('stage-' + [guid]::NewGuid().ToString('N'))
+    Copy-Item -LiteralPath $src -Destination $stage -Force
+    try {
+        $moved = $false
+        for ($i = 1; $i -le 5 -and -not $moved; $i++) {
+            try { Move-Item -LiteralPath $stage -Destination $dest -Force -ErrorAction Stop; $moved = $true }
+            catch { if ($i -eq 5) { throw }; Start-Sleep -Seconds 2 }   # an exe may still be releasing its lock
+        }
+        Lock-AdminFile $dest
+    } finally { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+}
+
+# The locked folder for this script and the downloads. Elevated: fails closed - a
+# download folder another account could write to is exactly what this prevents.
+function Initialize-Tmp {
+    if ($Tmp -ne $SysTmp) { Ensure-Dir $Tmp; return }
+    if (-not (Lock-AdminDir $SysDir)) { throw "could not make $SysDir admin-only - not downloading anything into it." }
+    Ensure-Dir $SysTmp
+}
+
+# DigiByte's install folder: the program files are admin-only (the maintenance task
+# runs digibyted.exe from it as SYSTEM, and the DigiByte installer it launches writes
+# into it); the node's user keeps Modify on what DigiByte-Qt writes - the data folder
+# and wallet-backups (backupwallet runs inside DigiByte-Qt, as the user).
+# digibyte.conf keeps its own ACL (Protect-SecretFile). The user's grant on the data
+# folders is added BEFORE the folder above stops passing it down, so a running
+# DigiByte-Qt never loses write access to its blocks for a moment.
+function Protect-DigiByteDir {
+    if (-not (Test-Admin) -or -not (Test-Path $DigiByteDir)) { return }
+    if (Test-ReparsePoint (Get-Item -LiteralPath $DigiByteDir -Force)) { Log "  ($DigiByteDir is a link - its permissions are left alone)" 'WARN'; return }
+    try {
+        if ((Test-PathAdminOnly $DigiByteDir) -and (Get-Acl -LiteralPath $DigiByteDir).AreAccessRulesProtected) { return }
+        $owners = @(Get-NodeOwnerSids | Where-Object { $_ -and $_ -ne 'S-1-5-18' })
+        if ($owners.Count -eq 0) {
+            Log "  (left permissions on $DigiByteDir as they are: could not tell which account runs the node)" 'WARN'
+            return
+        }
+        $rw = @((Join-Path $DigiByteDir 'Data'), (Join-Path $DigiByteDir 'wallet-backups'))
+        if ($DgbData -and $DgbData.StartsWith($DigiByteDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $rw += $DgbData }
+        $grant = @(); foreach ($sid in $owners) { $grant += "*${sid}:(OI)(CI)(M)" }
+        foreach ($d in @($rw | Select-Object -Unique)) {
+            Ensure-Dir $d
+            icacls $d /grant @grant 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Log "  (could not grant the node's user access to $d - leaving $DigiByteDir as it is)" 'WARN'; return }
+        }
+        if (Set-AdminOnlyAcl $DigiByteDir -Dir) {
+            Log "  locked $DigiByteDir program files to SYSTEM and Administrators; the node's user keeps Modify on its data and wallet-backups folders" 'OK'
+        } else { Log "  (could not lock $DigiByteDir - icacls failed)" 'WARN' }
+    } catch { Log "  (could not lock ${DigiByteDir}: $($_.Exception.Message))" 'WARN' }
+}
+
+# Files in the node folder that SYSTEM or an administrator runs or trusts.
+function Protect-SystemFiles {
+    if (-not (Test-Admin) -or -not (Test-Path $DigiAssetDir)) { return }
+    [void](Lock-AdminDir (Split-Path -Parent $StateFile))
+    $web = Join-Path $DigiAssetDir 'web'
+    if (Test-Path -LiteralPath $web) { [void](Lock-AdminDir $web) }
+    $files = @($NodeExe, (Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'), $PoolExe, $InstalledScript, $InstalledTagFile) +
+             @($NodeTools | ForEach-Object { Join-Path $DigiAssetDir $_ })
+    foreach ($f in $files) { if (Test-Path -LiteralPath $f) { Lock-AdminFile $f } }
+    # The log folder stays writable by the node's user (the logon launcher logs
+    # there) - but never a junction that would aim SYSTEM's log writes elsewhere.
+    $l = Get-Item -LiteralPath $LogDir -Force -ErrorAction SilentlyContinue
+    if ($l -and (Test-ReparsePoint $l)) { Remove-Link $l; Ensure-Dir $LogDir; Log "  $LogDir was a link - replaced with a folder" 'WARN' }
+}
+
+# Both install folders, the locked maintenance folder, and the trusted files.
 function Protect-InstallDirs {
     Protect-InstallDir $DigiAssetDir
-    Protect-InstallDir $DigiByteDir
-    Protect-TmpDir
+    Initialize-Tmp
+    Protect-DigiByteDir
+    Protect-SystemFiles
 }
 
 # The people who run this node: the account recorded at install, whoever is signed in
@@ -449,12 +677,45 @@ function Repair-DigiByteLaunch {
     Set-DigiByteShortcuts
 }
 
-# Is $latest strictly newer than $current? Numeric compare when both parse as
-# versions; otherwise "different means update" (safe: after updating we store
-# the new tag, so it can't loop).
+# A DigiAsset for Windows release tag, v<semver>-win.<N> (v0.3.3-win.155), as
+# @{ Semver; Win }, or $null for anything else.
+function ConvertTo-ReleaseTag($tag) {
+    if ("$tag".Trim() -match '^v?(\d+(?:\.\d+){1,3})-win\.(\d+)$') {
+        return [pscustomobject]@{ Semver = [version]$Matches[1]; Win = [int]$Matches[2] }
+    }
+    return $null
+}
+# -1 / 0 / 1 comparing two release tags (semver first, then the win build), or $null
+# when either is not a release tag.
+function Compare-ReleaseTag($a, $b) {
+    $x = ConvertTo-ReleaseTag $a; $y = ConvertTo-ReleaseTag $b
+    if (-not $x -or -not $y) { return $null }
+    if ($x.Semver -ne $y.Semver) { return [Math]::Sign($x.Semver.CompareTo($y.Semver)) }
+    return [Math]::Sign($x.Win.CompareTo($y.Win))
+}
+# The newer of two release tags; a release tag beats anything that isn't one.
+function Get-NewerTag($a, $b) {
+    $c = Compare-ReleaseTag $a $b
+    if ($null -ne $c) { if ($c -ge 0) { return "$a".Trim() } else { return "$b".Trim() } }
+    if (ConvertTo-ReleaseTag $a) { return "$a".Trim() }
+    if (ConvertTo-ReleaseTag $b) { return "$b".Trim() }
+    if ("$a".Trim()) { return "$a".Trim() }
+    return "$b".Trim()
+}
+
+# Is $latest strictly newer than $current? DigiAsset release tags compare as
+# release tags (0.3.3-win.155 is not a [version]); other versions numerically.
+# A release tag over an unknown/unparseable installed value counts as newer. Two
+# strings that are neither stay "different means update" - but never for a
+# DigiAsset release, whose tag must parse (Get-ReleaseChecksums refuses one that
+# doesn't), so a garbage tag can't drive a rollback.
 function Test-Newer($latest, $current) {
     if ([string]::IsNullOrWhiteSpace($latest))  { return $false }
     if ([string]::IsNullOrWhiteSpace($current)) { return $true }
+    $rc = Compare-ReleaseTag $latest $current
+    if ($null -ne $rc) { return ($rc -gt 0) }
+    if (ConvertTo-ReleaseTag $latest) { return $true }
+    if (ConvertTo-ReleaseTag $current) { return $false }
     $l = $latest.TrimStart('v'); $c = $current.TrimStart('v')
     try { return ([version]$l -gt [version]$c) } catch { return ($l -ne $c) }
 }
@@ -908,11 +1169,35 @@ function Register-GuardedLogonTask($name, $exe, $workdir, $procName, $arguments 
     Register-ScheduledTask -TaskName $name -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
 }
 
+# The copy of this script the tasks run: the admin-only one in maintenance\ once it
+# exists, else (an install that could not stage it) the handy copy.
+function Get-TaskScript { if (Test-Path -LiteralPath $SysScript) { return $SysScript } else { return $InstalledScript } }
+
+# Tasks registered before 2.46 run the copy in the node folder, which the node's
+# user can change - and the maintenance task runs it as SYSTEM. Point them at the
+# admin-only copy (only the -File path changes; triggers and principal stay).
+function Repair-TaskScriptPaths {
+    if (-not (Test-Path -LiteralPath $SysScript) -or -not (Test-PathAdminOnly $SysScript)) { return }
+    foreach ($name in @($TaskMaint, $TaskNode)) {
+        $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $t) { continue }
+        $acts = @($t.Actions); $hit = $false
+        foreach ($a in $acts) {
+            if ("$($a.Arguments)" -match '-File\s+"([^"]*setup-digiasset\.ps1)"' -and $Matches[1] -ne $SysScript) {
+                $a.Arguments = $a.Arguments.Replace($Matches[1], $SysScript); $hit = $true
+            }
+        }
+        if (-not $hit) { continue }
+        try { Set-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Action $acts -ErrorAction Stop | Out-Null; Log "  task '$name' now runs $SysScript (admin-only copy)." 'OK' }
+        catch { Log "  (could not point task '$name' at ${SysScript}: $($_.Exception.Message))" 'WARN' }
+    }
+}
+
 # The node's logon task runs THIS script in -Mode LaunchNode, which waits for
 # IPFS + DigiByte to be ready and then (re)starts the node - so the node never
 # races its dependencies at login.
 function Register-NodeLaunchTask($user = '') {
-    $arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstalledScript`" -Mode LaunchNode -DigiByteDir `"$DigiByteDir`" -DigiAssetDir `"$DigiAssetDir`""
+    $arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Get-TaskScript)`" -Mode LaunchNode -DigiByteDir `"$DigiByteDir`" -DigiAssetDir `"$DigiAssetDir`""
     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $t = New-ScheduledTaskTrigger -AtLogOn
     $u = if ($user) { $user } else { [Security.Principal.WindowsIdentity]::GetCurrent().Name }
@@ -924,7 +1209,7 @@ function Register-NodeLaunchTask($user = '') {
 # Maintenance task: runs THIS script in -Mode Service at boot, and again every
 # 6 hours so issues are caught even without a reboot.
 function Register-MaintenanceTask {
-    $arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstalledScript`" -Mode Service -DigiByteDir `"$DigiByteDir`" -DigiAssetDir `"$DigiAssetDir`" -PoolServer `"$PoolServer`""
+    $arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Get-TaskScript)`" -Mode Service -DigiByteDir `"$DigiByteDir`" -DigiAssetDir `"$DigiAssetDir`" -PoolServer `"$PoolServer`""
     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $tStart = New-ScheduledTaskTrigger -AtStartup
     try { $tStart.Delay = 'PT2M' } catch {}   # let the daemons come up first (best-effort)
@@ -1174,6 +1459,8 @@ function Ensure-VCRuntime {
         throw 'could not download the Visual C++ x64 runtime (vc_redist.x64.exe).'
     }
     # Microsoft signs it; anything else is not what we asked for.
+    # $Tmp is the admin-only download folder, so the file can't be swapped between
+    # this check and the launch below (or have a DLL planted beside it).
     $sigv = Get-AuthenticodeSignature -FilePath $vc
     if ($sigv.Status -ne 'Valid' -or $sigv.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
         Remove-Item $vc -Force -ErrorAction SilentlyContinue
@@ -1594,14 +1881,30 @@ function Wait-ForDigiByteRpc([int]$timeoutSec = 300) {
 # ---------------------------------------------------------------------------
 # Where is digibyted.exe? Remembered at install time, else discovered under the
 # install dir, else the standard NSIS location.
+# The marker sits in the admin-only state\ folder, and anything run as SYSTEM is
+# also checked with Test-ExeAdminOnly (Start-DigiByte).
 function Get-Digibyted {
     if (Test-Path $DgbExeMarker) {
         $p = (Get-Content $DgbExeMarker -Raw).Trim()
-        if ($p -and (Test-Path $p)) { return $p }
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
     }
-    $found = Get-ChildItem $DigiByteDir -Recurse -Filter 'digibyted.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.FullName }
+    $found = Find-DigiByteExe 'digibyted.exe'
+    if ($found) { return $found }
     return $DgbExeDefault
+}
+# A DigiByte exe under $DigiByteDir, looking only where the installer puts its
+# program files - never in the data or wallet-backups folders, which the node's user
+# can write to (and which hold some 25 million blocks' worth of files to walk).
+function Find-DigiByteExe([string]$leaf) {
+    foreach ($c in @((Join-Path $DigiByteDir $leaf), (Join-Path $DigiByteDir "daemon\$leaf"), (Join-Path $DigiByteDir "bin\$leaf"))) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+    }
+    $skip = @((Join-Path $DigiByteDir 'Data'), (Join-Path $DigiByteDir 'wallet-backups'), $DgbData) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' }
+    $hit = Get-ChildItem -LiteralPath $DigiByteDir -Recurse -Depth 2 -Filter $leaf -ErrorAction SilentlyContinue |
+           Where-Object { $f = $_.FullName; -not ($skip | Where-Object { $f.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }) } |
+           Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return $null
 }
 
 function Resolve-DigiByteAsset($tag) {
@@ -1720,11 +2023,12 @@ function Install-DigiByteBinaries($asset) {
         if ($excluded) { Remove-DefenderExclusion $dlDir }
     }
     Start-Sleep -Seconds 3
-    $found = Get-ChildItem $DigiByteDir -Recurse -Filter 'digibyted.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $found = Find-DigiByteExe 'digibyted.exe'
     if (-not $found) { throw "DigiByte installed but digibyted.exe was not found under $DigiByteDir." }
     Ensure-Dir (Split-Path -Parent $DgbExeMarker)
-    Set-Content -Path $DgbExeMarker -Value $found.FullName -Encoding UTF8
-    Log "  + DigiByte $($asset.ver) -> $($found.FullName)" 'OK'
+    Set-Content -Path $DgbExeMarker -Value $found -Encoding UTF8
+    Protect-DigiByteDir   # a fresh $DigiByteDir: program files admin-only from the start
+    Log "  + DigiByte $($asset.ver) -> $found" 'OK'
     Set-DigiByteShortcuts
 }
 
@@ -1834,6 +2138,12 @@ function Backup-DigiByteWallets([string]$why) {
 function Start-DigiByte {
     $dgb = Get-Digibyted
     if (-not (Test-Path $dgb)) { return $false }
+    # Run as SYSTEM only an exe that nobody but administrators can change, nor plant
+    # a DLL beside. Otherwise DigiByte comes back when the node's user logs in.
+    if ((Test-IsSystem) -and -not (Test-ExeAdminOnly $dgb)) {
+        Log "  not starting $dgb as SYSTEM: it, or its folder, can be changed by accounts other than administrators. It starts when the node's user logs in." 'WARN'
+        return $false
+    }
     Add-ProgramAllowRule 'DigiByte (digibyted)' $dgb
     if (-not (Test-ProcRunning 'digibyted')) {
         Start-Process $dgb -ArgumentList (Get-DgbQtArgs) -WindowStyle Hidden
@@ -1851,13 +2161,14 @@ function Get-DigiByteQt {
             if (Test-Path $c) { return $c }
         }
     }
-    $found = Get-ChildItem $DigiByteDir -Recurse -Filter 'digibyte-qt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.FullName }
+    $found = Find-DigiByteExe 'digibyte-qt.exe'
+    if ($found) { return $found }
     return (Join-Path $DigiByteDir 'digibyte-qt.exe')
 }
 function Start-DigiByteWallet {
     $qt = Get-DigiByteQt
     if (-not (Test-Path $qt)) { return $false }
+    if ((Test-IsSystem) -and -not (Test-ExeAdminOnly $qt)) { Log "  not starting $qt as SYSTEM: it, or its folder, can be changed by accounts other than administrators." 'WARN'; return $false }
     Add-ProgramAllowRule 'DigiByte wallet (digibyte-qt)' $qt
     if (-not (Test-ProcRunning 'digibyte-qt')) {
         # If the Service-mode updater left the headless daemon running, stop it
@@ -1924,11 +2235,19 @@ function Test-IpfsDesktopInstaller($asset, $inst) {
         if ($m.Success) { $want = $m.Groups[1].Value }
     } catch {}
     if (-not $want) {
-        # No latest.yml checksum: accept only a validly code-signed installer.
+        # No latest.yml checksum: accept only an installer validly code-signed BY the
+        # IPFS Desktop publisher - any valid signature at all would let any code-signing
+        # certificate holder through. Its Windows builds are signed (Azure code signing,
+        # since 0.42) with the subject CN="Protocol Labs, Inc" (that exact name broke
+        # auto-update in 0.46.x, see discuss.ipfs.tech "IPFS Desktop v0.46.2 is out").
+        # Not verified against a downloaded installer here - if the publisher name
+        # changes, this refuses (safe) and the install falls back to the latest.yml
+        # checksum on a later try.
         $sigv = Get-AuthenticodeSignature -FilePath $inst
-        if ($sigv.Status -eq 'Valid') { Log "  IPFS Desktop installer signature valid ($($sigv.SignerCertificate.Subject))." 'OK'; return }
+        $subj = "$($sigv.SignerCertificate.Subject)"
+        if ($sigv.Status -eq 'Valid' -and $subj -match '(^|,\s*)(CN|O)="?Protocol Labs,? Inc') { Log "  IPFS Desktop installer signature valid ($subj)." 'OK'; return }
         Remove-Item $inst -Force -ErrorAction SilentlyContinue
-        throw 'no published IPFS Desktop checksum could be fetched and the installer is not code-signed - aborting. Try again later.'
+        throw "no published IPFS Desktop checksum could be fetched and the installer is not code-signed by Protocol Labs (signature: $($sigv.Status), $subj) - aborting. Try again later."
     }
     $sha = [Security.Cryptography.SHA512]::Create()
     $fs = [IO.File]::OpenRead($inst)
@@ -1948,6 +2267,7 @@ function Install-IpfsDesktop {
         Log "  IPFS Desktop $have is older than $want - upgrading..."
     }
     $asset = Get-IpfsDesktopAsset
+    Initialize-Tmp   # admin-only when elevated; the user's own %TEMP% otherwise
     $inst = Join-Path $Tmp $asset.name
     if (-not (Get-File $asset.url $inst)) {
         if ($have) { Log "  could not download IPFS Desktop $want - keeping $have for now." 'WARN'; return $have }
@@ -1997,8 +2317,33 @@ function Test-IpfsDesktopInstalled {
     return [bool](Get-IpfsDesktopExe)
 }
 
+# Asked once per run: the self-update, the tools, the node update and the pool all
+# want it, and GitHub allows 60 unauthenticated API calls an hour.
+$script:LatestTag = ''
 function Get-DigiAssetLatestTag {
-    try { return (Invoke-GitHubApi "https://api.github.com/repos/$Repo/releases/latest").tag_name } catch { return '' }
+    if ($script:LatestTag) { return $script:LatestTag }
+    try { $script:LatestTag = "$((Invoke-GitHubApi "https://api.github.com/repos/$Repo/releases/latest").tag_name)".Trim() } catch { return '' }
+    return $script:LatestTag
+}
+
+# The release installed here: the newer of state\versions.json 'digiasset' and
+# .installed-tag (the manual updaters wrote only the latter before 2.46).
+function Get-InstalledDigiAssetTag {
+    $file = ''
+    try { if (Test-Path -LiteralPath $InstalledTagFile) { $file = "$(Get-Content -LiteralPath $InstalledTagFile -Raw)".Trim() } } catch {}
+    return (Get-NewerTag (Read-State).digiasset $file)
+}
+# Record an installed release in both markers. .installed-tag is admin-only: anyone
+# who could write it could claim a far-future release and stop every update.
+function Set-InstalledDigiAssetTag([string]$tag) {
+    if (-not $tag) { return }
+    $s = Read-State; $s.digiasset = $tag; Write-State $s
+    try {
+        $t = Join-Path $Tmp 'installed-tag'
+        [IO.File]::WriteAllText($t, "$tag`r`n", (New-Object Text.ASCIIEncoding))
+        Install-LockedFile $t $InstalledTagFile
+        Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+    } catch { Log "  (could not write ${InstalledTagFile}: $($_.Exception.Message))" 'WARN' }
 }
 # Cheap sanity check that a downloaded file is a real Windows PE (starts with
 # 'MZ') and a plausible size - not an HTML error page, an S3 404 body, or a
@@ -2023,6 +2368,13 @@ function Test-PeImage($path) {
 # Files come from releases/download/<tag>/ for ONE tag, not releases/latest/,
 # so the sums and the files can't come from two different releases.
 #
+# Rollback protection. Since 2.46 the signed SHA256SUMS names its own release on a
+# "# release <tag>" line (sha256sum and older parsers skip # lines), and a release is
+# only used when that line equals the tag it was fetched from - so a signed
+# SHA256SUMS can't be re-published under another tag. One without the line is a
+# release from before it existed, accepted only up to $LastUntaggedRelease. And no
+# release older than the one installed is used at all.
+#
 # Returns @{ Tag; Base; Hashes } or $null; on $null, $script:ReleaseTrustError
 # says why. Cached for the run, so several updaters share one download.
 $script:ReleaseSums = $null
@@ -2036,30 +2388,60 @@ function Test-ReleaseSignature([string]$sumsPath, [string]$sigPath) {
         return [bool]$rsa.VerifyData([IO.File]::ReadAllBytes($sumsPath), 'SHA256', $sig)
     } catch { return $false }
 }
+# Check SHA256SUMS bytes + signature text for release $tag. Verified and parsed from
+# the SAME bytes, so nothing can change between the two. Returns @{ Error; Hashes;
+# TagLine }: Error is '' when it may be used.
+function Test-SignedSums([byte[]]$sumsBytes, [string]$sigText, [string]$tag) {
+    $r = @{ Error = ''; Hashes = @{}; TagLine = '' }
+    $ok = $false
+    try {
+        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+        $rsa.PersistKeyInCsp = $false
+        $rsa.FromXmlString($ReleasePublicKey)
+        $ok = [bool]$rsa.VerifyData($sumsBytes, 'SHA256', [Convert]::FromBase64String($sigText.Trim()))
+    } catch {}
+    if (-not $ok) { $r.Error = 'its signature does NOT match the release key - it may have been tampered with'; return $r }
+    foreach ($line in ([Text.Encoding]::UTF8.GetString($sumsBytes) -split "`r?`n")) {
+        if (-not $r.TagLine -and $line -match '^#\s*release\s+(\S+)\s*$') { $r.TagLine = $Matches[1]; continue }
+        # "<64 hex>  <filename>" - the sha256sum format, with one or two spaces.
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$') { $r.Hashes[$Matches[2]] = $Matches[1].ToLower() }
+    }
+    if ($r.TagLine) {
+        if ($r.TagLine -ne $tag) { $r.Error = "its signed SHA256SUMS belongs to release $($r.TagLine), not $tag"; return $r }
+    } else {
+        $c = Compare-ReleaseTag $tag $LastUntaggedRelease
+        if ($null -eq $c -or $c -gt 0) { $r.Error = "its signed SHA256SUMS has no '# release' line, which every release after $LastUntaggedRelease has"; return $r }
+    }
+    if ($r.Hashes.Count -eq 0) { $r.Error = 'its SHA256SUMS is empty' }
+    return $r
+}
+
 function Get-ReleaseChecksums([string]$tag = '') {
     if (-not $tag) { $tag = Get-DigiAssetLatestTag }
     if (-not $tag) { $script:ReleaseTrustError = 'could not read the latest release tag from GitHub'; return $null }
     if ($script:ReleaseSums -and $script:ReleaseSums.Tag -eq $tag) { return $script:ReleaseSums }
+    if (-not (ConvertTo-ReleaseTag $tag)) { $script:ReleaseTrustError = "'$tag' is not a release tag of this project (v<version>-win.<N>)"; return $null }
+    $installed = Get-InstalledDigiAssetTag
+    if ((Compare-ReleaseTag $tag $installed) -eq -1) {
+        $script:ReleaseTrustError = "release $tag is older than the installed $installed - not going back to it"
+        Log "  release $tag is OLDER than the installed $installed - nothing from it will be installed" 'WARN'
+        return $null
+    }
     $base = "https://github.com/$Repo/releases/download/$tag"
+    Initialize-Tmp
     $tmp = Join-Path $Tmp 'SHA256SUMS'
     $sig = "$tmp.sig"
     Remove-Item $tmp, $sig -Force -ErrorAction SilentlyContinue
     if (-not (Get-File "$base/SHA256SUMS" $tmp)) { $script:ReleaseTrustError = "release $tag has no SHA256SUMS"; return $null }
     if (-not (Get-File "$base/SHA256SUMS.sig" $sig)) { $script:ReleaseTrustError = "release $tag is not signed (no SHA256SUMS.sig)"; return $null }
-    if (-not (Test-ReleaseSignature $tmp $sig)) {
-        $script:ReleaseTrustError = "release $tag has a signature that does NOT match the release key - it may have been tampered with"
-        Log "  SIGNATURE CHECK FAILED for release $tag - nothing from it will be installed" 'ERROR'
+    $parsed = Test-SignedSums ([IO.File]::ReadAllBytes($tmp)) ([IO.File]::ReadAllText($sig)) $tag
+    if ($parsed.Error) {
+        $script:ReleaseTrustError = "release ${tag}: $($parsed.Error)"
+        Log "  RELEASE CHECK FAILED for $tag ($($parsed.Error)) - nothing from it will be installed" 'ERROR'
         return $null
     }
-    $map = @{}
-    foreach ($line in (Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue)) {
-        # "<64 hex>  <filename>" - the sha256sum format, with one or two spaces.
-        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$') {
-            $map[$Matches[2]] = $Matches[1].ToLower()
-        }
-    }
-    if ($map.Count -eq 0) { $script:ReleaseTrustError = "release $tag has an empty SHA256SUMS"; return $null }
-    Log "  release $tag signature verified" 'OK'
+    $map = $parsed.Hashes
+    Log "  release $tag signature verified$(if ($parsed.TagLine) { ' (signed for this tag)' } else { ' (older release format, without a release line)' })" 'OK'
     $script:ReleaseSums = @{ Tag = $tag; Base = $base; Hashes = $map }
     return $script:ReleaseSums
 }
@@ -2094,17 +2476,32 @@ function Get-VerifiedReleaseFile($sums, [string]$name, [string]$dest) {
     return $true
 }
 
-# Stop the node the way ctrl-c does: `cli shutdown` finishes the current block and
+# Ask the node to shut down over its own JSON-RPC (what `DigiAssetWindows-cli
+# shutdown` sends): POST to 127.0.0.1:<rpcassetport, default 14024> with config.cfg's
+# rpcuser/rpcpassword. Done here rather than by running the cli because the cli sits
+# in the node folder, which the node's user can write to - SYSTEM must not run it.
+# Returns what the node said (or why it could not be asked).
+function Invoke-NodeShutdownRpc {
+    $c = Read-Conf $NodeConfig
+    if (-not $c['rpcuser']) { return 'no rpcuser in config.cfg' }
+    $port = 14024; if ($c['rpcassetport']) { try { $port = [int]$c['rpcassetport'] } catch {} }
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($c['rpcuser']):$($c['rpcpassword'])"))
+    try {
+        $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/" -Method Post -ContentType 'application/json' `
+                -Headers @{ Authorization = "Basic $b64" } -TimeoutSec 60 `
+                -Body '{"jsonrpc":"1.0","id":"stop","method":"shutdown","params":[]}'
+        if ($r.error) { return "error: $($r.error.message)" }
+        return "$($r.result)"
+    } catch { return $_.Exception.Message }
+}
+
+# Stop the node the way ctrl-c does: the shutdown RPC finishes the current block and
 # flushes chain.db. The node runs SQLite with journal_mode=MEMORY, so the old
 # hard kill here could leave chain.db torn on every auto-update. Needs
 # rpcallowshutdown (Update-NodeToolRpc adds it); falls back to a kill, loudly.
 function Stop-NodeGracefully([int]$waitSec = 120) {
     if (-not (Test-ProcRunning 'DigiAssetWindows')) { return }
-    $cli = Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'
-    $said = ''
-    if (Test-Path $cli) {
-        try { Push-Location $DigiAssetDir; $said = (& $cli shutdown 2>&1 | Out-String).Trim() } catch { $said = $_.Exception.Message } finally { try { Pop-Location } catch {} }
-    }
+    $said = Invoke-NodeShutdownRpc
     for ($i = 0; $i -lt $waitSec -and (Test-ProcRunning 'DigiAssetWindows'); $i++) { Start-Sleep -Seconds 1 }
     if (Test-ProcRunning 'DigiAssetWindows') {
         Log "  node did not stop cleanly within ${waitSec}s (cli said: $(if ($said) { $said } else { 'nothing' })) - forcing it." 'WARN'
@@ -2131,20 +2528,36 @@ function Update-NodeToolRpc {
 
 # Companion tools, staged FLAT into $DigiAssetDir from the signed release (they
 # ship as release assets beside the exes). Refreshed on every maintenance run so
-# existing nodes get fixes without a reinstall. A download must verify against the
-# signed SHA256SUMS, parse, and differ before it replaces the copy.
+# existing nodes get fixes without a reinstall. A copy that already matches the
+# signed hash is not downloaded again; a download must verify against the signed
+# SHA256SUMS, parse, and not carry a lower $ScriptVersion than the installed copy.
 $NodeTools = @('monitor-node.ps1','stop-node.ps1','update-node.ps1','update-binaries.ps1','memwatch.ps1')
+function Get-ScriptVersionIn([string]$path, [string]$var) {
+    try {
+        $m = [regex]::Match([IO.File]::ReadAllText($path), '(?m)^\s*\$' + $var + '\s*=\s*''(\d+(?:\.\d+){1,3})''')
+        if ($m.Success) { return [version]$m.Groups[1].Value }
+    } catch {}
+    return $null
+}
+function Get-Sha256Hex($file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower() }
 function Update-NodeTools {
+    $sums = Get-ReleaseChecksums
+    if (-not $sums) { Log "  (node tools not refreshed: $script:ReleaseTrustError)" 'WARN'; return }
     foreach ($tool in $NodeTools) {
         try {
             $dest = Join-Path $DigiAssetDir $tool
+            if (-not $sums.Hashes.ContainsKey($tool)) { continue }
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and ((Get-Sha256Hex $dest) -eq $sums.Hashes[$tool])) { Lock-AdminFile $dest; continue }
             $tmp = Join-Path $Tmp $tool
-            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) $tool $tmp)) { continue }
+            if (-not (Get-VerifiedReleaseFile $sums $tool $tmp)) { continue }
             $perr = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$perr)
             if ($perr -and $perr.Count -gt 0) { Log "  ($tool download did not parse - keeping the current copy)" 'WARN'; continue }
-            if ((Test-Path $dest) -and ((Get-Sha512Hex $tmp) -eq (Get-Sha512Hex $dest))) { continue }
-            Copy-Item $tmp $dest -Force
+            $newV = Get-ScriptVersionIn $tmp 'ScriptVersion'; $curV = $null
+            if (Test-Path -LiteralPath $dest) { $curV = Get-ScriptVersionIn $dest 'ScriptVersion' }
+            if ($newV -and $curV -and $newV -lt $curV) { Log "  ($tool $newV in release $($sums.Tag) is older than the installed $curV - kept)" 'WARN'; continue }
+            Install-LockedFile $tmp $dest
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             Log "  + $tool updated" 'OK'
         } catch { Log "  ($tool refresh skipped: $($_.Exception.Message))" 'WARN' }
     }
@@ -2153,13 +2566,16 @@ function Update-NodeTools {
 function Install-DigiAsset([string]$tag = '') {
     $sums = Get-ReleaseChecksums $tag
     if (-not $sums) { throw "not installing DigiAsset: $script:ReleaseTrustError. The existing binaries are untouched." }
+    Initialize-Tmp
     foreach ($f in 'DigiAssetWindows.exe','DigiAssetWindows-cli.exe') {
         $out = Join-Path $DigiAssetDir $f
-        $tmp = "$out.new"
+        # Downloaded into the admin-only tmp folder and validated there BEFORE the
+        # live exe is touched, so a truncated/failed download can never leave a
+        # corrupt binary in place (B-INST2) - and nobody can swap the file between
+        # the check and the install. It then moves into place with its locked ACL.
+        $tmp = Join-Path $Tmp $f
         $wasRunning = ($f -eq 'DigiAssetWindows.exe') -and (Test-ProcRunning 'DigiAssetWindows')
-        # Download to a SIDE file first and validate it BEFORE touching the live
-        # exe, so a truncated/failed download can never leave a corrupt binary in
-        # place (the old exe keeps running). Only then stop + atomically swap. (B-INST2)
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         if (-not (Get-File "$($sums.Base)/$f" $tmp)) {
             Remove-Item $tmp -Force -ErrorAction SilentlyContinue
             throw "could not download $f"
@@ -2176,8 +2592,12 @@ function Install-DigiAsset([string]$tag = '') {
         }
         if ($wasRunning) { Stop-NodeGracefully; Start-Sleep 2 }
         if (Test-Path $out) { Copy-Item $out "$out.bak" -Force -ErrorAction SilentlyContinue }  # roll-back copy
-        try { Move-Item $tmp $out -Force }
-        catch { Start-Sleep 2; Move-Item $tmp $out -Force }   # exe may still be releasing its lock
+        Install-LockedFile $tmp $out
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ((Get-Sha256Hex $out) -ne $sums.Hashes[$f]) {   # belt and braces: what is in place is what was signed
+            if (Test-Path "$out.bak") { Copy-Item "$out.bak" $out -Force -ErrorAction SilentlyContinue }
+            throw "$f in place does not match its signed checksum after the install - rolled back."
+        }
         Log "  + $f" 'OK'
     }
     Install-WebAssets $sums
@@ -2188,17 +2608,27 @@ function Install-DigiAsset([string]$tag = '') {
 # release without web.zip simply leaves the previous web/ (or none) in place.
 function Install-WebAssets($sums = $null) {
     if (-not $sums) { $sums = Get-ReleaseChecksums }
+    Initialize-Tmp
     $zip = Join-Path $Tmp 'digiasset-web.zip'
     if (-not (Get-VerifiedReleaseFile $sums 'web.zip' $zip)) {
         Log '  (web console not updated: web.zip missing from the signed release or failed its check)' 'WARN'; return
     }
+    # Unpacked in the admin-only tmp folder, then copied into web\ - itself made
+    # admin-only first (Lock-AdminDir: no link in its place or inside it), so its old
+    # contents can be cleared safely and the copy can't be aimed anywhere else.
+    $stage = Join-Path $Tmp 'web-stage'
     try {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        Expand-Archive -Path $zip -DestinationPath $stage -Force   # zip has a top-level web\ folder
+        $src = Join-Path $stage 'web'
+        if (-not (Test-Path -LiteralPath (Join-Path $src 'index.html'))) { throw 'web.zip has no web\index.html' }
         $dest = Join-Path $DigiAssetDir 'web'
-        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
-        Expand-Archive -Path $zip -DestinationPath $DigiAssetDir -Force   # zip has a top-level web\ folder
+        if (-not (Lock-AdminDir $dest)) { throw "could not make $dest admin-only" }
+        Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item -Path (Join-Path $src '*') -Destination $dest -Recurse -Force
         Log '  + web console (dashboard + RPC reference)' 'OK'
-    } catch { Log "  web console extract failed: $($_.Exception.Message)" 'WARN' }
-    finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+    } catch { Log "  web console update failed: $($_.Exception.Message)" 'WARN' }
+    finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 # Keep the pool server binary in sync on a POOL box. Only touches things if
 # DigiAssetPoolServer.exe is already deployed (i.e. this is a pool host). The
@@ -2210,10 +2640,20 @@ function Update-PoolServer([string]$tag = '') {
     Log '  updating DigiAssetPoolServer.exe...' 'STEP'
     # Verified to a side file BEFORE the running pool is stopped, so a bad or
     # unsigned download never takes the pool down.
-    $new = "$PoolExe.new"
+    Initialize-Tmp
+    $new = Join-Path $Tmp 'DigiAssetPoolServer.exe'   # admin-only: verified where nobody else can swap it
     if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums $tag) 'DigiAssetPoolServer.exe' $new) -or -not (Test-PeImage $new)) {
         Remove-Item $new -Force -ErrorAction SilentlyContinue
         Log "  pool server not updated: download failed its signed check ($script:ReleaseTrustError)." 'WARN'
+        return
+    }
+    # The pool server runs from the node folder, which non-admin accounts can write
+    # to (a planted DLL would load into it), so SYSTEM does not start it. A RUNNING
+    # pool is therefore not swapped here - it would stay down until someone started
+    # it again; update it with update-binaries.ps1 -IncludePool, which restarts it.
+    if ((Test-IsSystem) -and (Test-ProcRunning 'DigiAssetPoolServer')) {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        Log '  pool server is running - not replaced by the maintenance task (it would not be restarted). Run update-binaries.ps1 -IncludePool as administrator.' 'WARN'
         return
     }
     $wasRunning = Test-ProcRunning 'DigiAssetPoolServer'
@@ -2221,11 +2661,12 @@ function Update-PoolServer([string]$tag = '') {
         Get-Process DigiAssetPoolServer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         for ($w = 0; $w -lt 20 -and (Test-ProcRunning 'DigiAssetPoolServer'); $w++) { Start-Sleep -Milliseconds 500 }
     }
-    Add-ProgramAllowRule 'DigiAsset pool server' $PoolExe
     Copy-Item $PoolExe "$PoolExe.bak" -Force -ErrorAction SilentlyContinue
-    Move-Item $new $PoolExe -Force
+    Install-LockedFile $new $PoolExe
+    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    Add-ProgramAllowRule 'DigiAsset pool server' $PoolExe
     Log '  + DigiAssetPoolServer.exe updated.' 'OK'
-    if ($wasRunning) { Start-Process -FilePath $PoolExe -WorkingDirectory $DigiAssetDir; Log '  pool server restarted.' 'OK' }
+    if ($wasRunning) { Start-Process -FilePath $PoolExe -WorkingDirectory $DigiAssetDir; Log '  pool server restarted.' 'OK' }   # never as SYSTEM (above)
 }
 
 function Start-Node {
@@ -2592,22 +3033,51 @@ function Write-NodeConfig($rpc) {
 # signed release (setup-digiasset.ps1 is a release asset), not from master: this
 # file runs as SYSTEM, so it gets the same signature check as the exes. A script
 # fix therefore reaches nodes with the next release, not with a push to master.
+#
+# The tasks run the admin-only copy ($SysScript, see Lock-AdminDir); the handy copy
+# in the node folder is kept identical. Neither is replaced by a release whose script
+# carries a LOWER $SCRIPT_VERSION than this one (and Get-ReleaseChecksums already
+# refuses a release older than the installed one). A copy that already matches the
+# signed hash is not downloaded again. On the first 2.46 run this is what creates
+# the admin-only copy - only ever from the signed release, never from the copy in the
+# node folder that is running now - and then points the tasks at it.
 function Update-SelfScript {
+    $changed = $false
     try {
+        $sums = Get-ReleaseChecksums
+        if (-not $sums) { Log "  (self-update skipped: $script:ReleaseTrustError)" 'WARN'; return $false }
+        $want = $sums.Hashes['setup-digiasset.ps1']
+        if (-not $want) { Log "  (self-update skipped: setup-digiasset.ps1 is not in release $($sums.Tag))" 'WARN'; return $false }
         $tmp = Join-Path $Tmp 'setup-latest.ps1'
-        if (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $tmp) {
+        $src = $null
+        if ((Test-Path -LiteralPath $SysScript -PathType Leaf) -and ((Get-Sha256Hex $SysScript) -eq $want)) {
+            $src = $SysScript   # current already: nothing to download
+        } elseif (Get-VerifiedReleaseFile $sums 'setup-digiasset.ps1' $tmp) {
             # Only adopt the new copy if it actually PARSES - never overwrite a
             # working maintenance script with a truncated or corrupt download.
             $perr = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$perr)
             if ($perr -and $perr.Count -gt 0) { Log '  (self-update skipped: downloaded script did not parse)' 'WARN'; return $false }
-            $new = Get-Sha512Hex $tmp
-            $cur = ''
-            if (Test-Path $InstalledScript) { $cur = Get-Sha512Hex $InstalledScript }
-            if ($new -ne $cur) { Copy-Item $tmp $InstalledScript -Force; Log '  maintenance script self-updated.' 'OK'; return $true }
+            $newV = Get-ScriptVersionIn $tmp 'SCRIPT_VERSION'
+            if (-not $newV -or $newV -lt [version]$SCRIPT_VERSION) {
+                Log "  (self-update skipped: release $($sums.Tag) carries setup $newV, older than this $SCRIPT_VERSION)" 'WARN'
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                return $false
+            }
+            Install-LockedFile $tmp $SysScript
+            $changed = $true
+            $src = $SysScript
         }
+        if ($src) {
+            if (-not (Test-Path -LiteralPath $InstalledScript) -or (Get-Sha256Hex $InstalledScript) -ne $want) {
+                Install-LockedFile $src $InstalledScript; $changed = $true
+            }
+            Repair-TaskScriptPaths
+        }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($changed) { Log "  maintenance script self-updated (release $($sums.Tag))." 'OK' }
     } catch { Log "  (self-update skipped: $($_.Exception.Message))" 'WARN' }
-    return $false
+    return $changed
 }
 
 # --- Fast-sync snapshots ----------------------------------------------------
@@ -2689,7 +3159,13 @@ function Expand-WithProgress($archive, $destDir, $label) {
     try {
         Ensure-Dir $destDir
         foreach ($item in @(Get-ChildItem -LiteralPath $stage -Force)) {
-            Move-Item -LiteralPath $item.FullName -Destination (Join-Path $destDir $item.Name) -Force
+            $target = Join-Path $destDir $item.Name
+            Move-Item -LiteralPath $item.FullName -Destination $target -Force
+            # A move keeps the permissions inherited at the staging folder - beside
+            # the data folder, where the node's user has no write access since 2.46.
+            # Take the destination's, or DigiByte-Qt (run as that user) can't write
+            # its own blocks.
+            if (Test-Admin) { icacls $target /reset /T /Q 2>&1 | Out-Null }
         }
         Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
         return $true
@@ -2836,6 +3312,13 @@ function Find-ExistingDigiByte {
     }
     if ($qt -and -not $daemon) { $c = Join-Path (Split-Path $qt) 'daemon\digibyted.exe'; if (Test-Path $c) { $daemon = $c } }
     $ver = if ($daemon) { Get-FileVersionString $daemon } elseif ($qt) { Get-FileVersionString $qt } else { '' }
+    # The maintenance task restarts an adopted digibyted.exe as SYSTEM, so adopt only
+    # an install that nobody but administrators can change (a Program Files install
+    # is; a copy unpacked into a user's Downloads or C:\ folder is not).
+    $unsafe = ''
+    foreach ($e in @($daemon, $qt) | Where-Object { $_ }) {
+        if (-not (Test-ExeAdminOnly $e)) { $unsafe = "$e (or its folder) can be changed by accounts other than administrators"; break }
+    }
 
     $dirs = @()
     foreach ($h in @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' })) {
@@ -2853,7 +3336,7 @@ function Find-ExistingDigiByte {
         $wallets = (Test-Path (Join-Path $d 'wallets')) -or (Test-Path (Join-Path $d 'wallet.dat'))
         $data += [pscustomobject]@{ Path = $d; Pruned = $pruned; Wallets = $wallets; Conf = $conf }
     }
-    return [pscustomobject]@{ Daemon = $daemon; Qt = $qt; Version = $ver; DataDirs = $data }
+    return [pscustomobject]@{ Daemon = $daemon; Qt = $qt; Version = $ver; DataDirs = $data; Unsafe = $unsafe }
 }
 
 # The data folder this node uses: the one adopted at install (state), else $DigiByteDir\Data.
@@ -2942,7 +3425,10 @@ function Use-ExistingDigiByte {
     $ex = Find-ExistingDigiByte
     $state = Read-State
     if ($ex.Daemon -and -not $state.digibyte -and -not (Test-Path $DgbExeDefault)) {
-        if ($ex.Version -and -not (Test-Newer $DigiByteVersion $ex.Version)) {
+        if ($ex.Unsafe) {
+            Log "  found DigiByte Core $($ex.Version) at $(Split-Path $ex.Daemon), but NOT using it: $($ex.Unsafe), and the maintenance task runs DigiByte as SYSTEM. $DigiByteVersion goes to $DigiByteDir instead; the other copy is not touched." 'WARN'
+            Wait-ForDigiByteClosed 'Setup installs its own copy, and two copies must not run at once.'
+        } elseif ($ex.Version -and -not (Test-Newer $DigiByteVersion $ex.Version)) {
             Log "  found DigiByte Core $($ex.Version) at $(Split-Path $ex.Daemon) - using it instead of installing a second copy." 'OK'
             Ensure-Dir (Split-Path $DgbExeMarker)
             Set-Content -Path $DgbExeMarker -Value $ex.Daemon -Encoding ASCII
@@ -3022,8 +3508,10 @@ function Invoke-Check {
     if (Test-Path $dgbd) { Say-Line OK "digibyted: $dgbd ($(Get-FileVersionString $dgbd))" } else { Say-Line INFO "not installed by this script ($dgbd)" }
     $ex = Find-ExistingDigiByte
     if ($ex.Daemon -and ($ex.Daemon -ne $dgbd)) {
-        Say-Line NOTE "another DigiByte install: $(Split-Path $ex.Daemon) ($($ex.Version)) - setup uses it if it is $DigiByteVersion or newer"
+        if ($ex.Unsafe) { Say-Line NOTE "another DigiByte install: $(Split-Path $ex.Daemon) ($($ex.Version)) - setup will NOT use it: $($ex.Unsafe)" }
+        else { Say-Line NOTE "another DigiByte install: $(Split-Path $ex.Daemon) ($($ex.Version)) - setup uses it if it is $DigiByteVersion or newer" }
     }
+    if ((Test-Path $dgbd) -and -not (Test-ExeAdminOnly $dgbd)) { Say-Line PROBLEM "$dgbd (or its folder) can be changed by accounts other than administrators - the maintenance task will not start it as SYSTEM. Run -Mode Repair (as admin)." }
     foreach ($p in $ex.DataDirs) {
         $what = if ($p.Pruned) { 'PRUNED chain - not usable by a DigiAsset node' } else { 'full chain - setup would use it in place' }
         $w = if ($p.Wallets) { ', has a wallet' } else { '' }
@@ -3102,6 +3590,24 @@ function Invoke-Check {
         if ($raw -match '\$ReleasePublicKey') { Say-Line OK 'auto-updates only install signed releases' }
         else { Say-Line NOTE 'the installed maintenance script predates signed updates - it updates itself on its next run' }
     }
+    if (Test-Path $DigiAssetDir) {
+        if ((Test-Path $SysScript) -and (Test-PathAdminOnly $SysDir) -and (Test-PathAdminOnly $SysScript)) { Say-Line OK "maintenance script copy is admin-only ($SysScript)" }
+        else { Say-Line NOTE "no admin-only maintenance script copy yet ($SysScript) - the next maintenance run (or -Mode Repair) creates it" }
+        foreach ($n in @($TaskMaint, $TaskNode)) {
+            $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($t -and "$(@($t.Actions)[0].Arguments)" -match '-File\s+"([^"]+)"') {
+                if ($Matches[1] -eq $SysScript) { Say-Line OK "task $n runs the admin-only copy" }
+                else { Say-Line NOTE "task $n runs $($Matches[1]) - moved to the admin-only copy on the next maintenance run" }
+            }
+        }
+        foreach ($f in @($NodeExe, (Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'), $InstalledScript)) {
+            if ((Test-Path $f) -and -not (Test-PathAdminOnly $f)) { Say-Line NOTE "$f can be changed by non-admin accounts - locked on the next maintenance run" }
+        }
+        foreach ($d in @((Split-Path -Parent $StateFile), $SysTmp)) {
+            if ((Test-Path $d) -and -not (Test-PathAdminOnly $d)) { Say-Line PROBLEM "$d can be changed by non-admin accounts - run -Mode Repair (as admin)" }
+        }
+    }
+    if ((Test-Path $DigiByteDir) -and -not (Test-PathAdminOnly $DigiByteDir)) { Say-Line NOTE "$DigiByteDir (DigiByte program files) is writable by non-admin accounts - locked on the next maintenance run" }
 
     # --- Ports ---
     Write-Host "`nPorts listening on this PC" -ForegroundColor White
@@ -3143,9 +3649,9 @@ function Invoke-Install {
     # if the function is somehow called without admin.
     if (-not (Test-Admin)) { throw 'Administrator rights are required to install.' }
 
-    Ensure-Dir $DigiAssetDir; Ensure-Dir $DigiByteDir; Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Ensure-Dir $DigiAssetDir; Ensure-Dir $DigiByteDir; Ensure-Dir $LogDir
     Log "===== DigiAsset for Windows - installer (script v$SCRIPT_VERSION) =====" 'OK'
-    Protect-InstallDirs
+    Protect-InstallDirs   # also creates the admin-only download folder
 
     $localIp = Get-LocalIPv4
 
@@ -3397,29 +3903,31 @@ function Invoke-Install {
 
     # 5. Maintenance task ----------------------------------------------------
     Step 5 'Installing the auto-update + self-heal maintenance task...'
-    # Stage THIS script at $InstalledScript - the node launch task and the
-    # maintenance task both run it. Copy the running file; if that isn't possible
-    # (e.g. it was launched from memory), download it. Then confirm + log.
+    # Stage THIS script at $SysScript (admin-only) - the node launch task and the
+    # maintenance task both run it - and the handy copy at $InstalledScript. Copy
+    # the running file (the administrator chose to run it: it is the trust anchor);
+    # if that isn't possible (e.g. it was launched from memory), download it. Then
+    # confirm + log.
     $staged = $false
-    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
-        try {
-            if ((Resolve-Path -LiteralPath $PSCommandPath).Path -ne $InstalledScript) {
-                Copy-Item -LiteralPath $PSCommandPath -Destination $InstalledScript -Force
-            }
-            $staged = (Test-Path $InstalledScript)
-        } catch {}
-    }
-    if (-not $staged) {
+    $from = $null
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) { $from = (Resolve-Path -LiteralPath $PSCommandPath).Path }
+    if (-not $from) {
         try {
             # The signed release copy if there is one; master only as the first-install fallback.
-            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $InstalledScript)) {
-                Get-File $RawScriptUrl $InstalledScript 3 | Out-Null
-            }
+            $dl = Join-Path $Tmp 'setup-staged.ps1'
+            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $dl)) { Get-File $RawScriptUrl $dl 3 | Out-Null }
+            if (Test-Path $dl) { $from = $dl }
         } catch {}
-        $staged = (Test-Path $InstalledScript)
     }
-    if ($staged) { Log "  installer staged at $InstalledScript" 'OK' }
-    else { Log "  WARNING: could not stage $InstalledScript (node will start directly instead)." 'WARN' }
+    if ($from) {
+        try {
+            if ($from -ne $SysScript) { Install-LockedFile $from $SysScript }
+            if ($from -ne $InstalledScript) { Install-LockedFile $from $InstalledScript }
+            $staged = (Test-Path $SysScript)
+        } catch { Log "  (could not stage the script: $($_.Exception.Message))" 'WARN' }
+    }
+    if ($staged) { Log "  installer staged at $SysScript (and $InstalledScript)" 'OK'; Repair-TaskScriptPaths }
+    else { Log "  WARNING: could not stage $SysScript (node will start directly instead)." 'WARN' }
 
     # Drop the companion tools next to the node so they are always handy. They
     # live in node/ in the repo but are staged FLAT into C:\DigiAssetWindows.
@@ -3436,11 +3944,15 @@ function Invoke-Install {
             Log '  node set to start at every logon (direct launch).' 'WARN'
         }
     }
-    # Record what we installed so Service mode knows the baseline.
+    # Record what we installed so Service mode knows the baseline. The DigiAsset
+    # release is the one Install-DigiAsset actually installed, in both markers
+    # (Set-InstalledDigiAssetTag); the state written below carries it too.
+    $instTag = if ($script:ReleaseSums) { $script:ReleaseSums.Tag } else { Get-DigiAssetLatestTag }
+    if ($instTag) { Set-InstalledDigiAssetTag $instTag }
     $state = Read-State
     $state.digibyte  = $(if ($script:InstalledDigiByte) { $script:InstalledDigiByte } else { $DigiByteVersion })
     $state.kubo      = "$ipfsVer"   # IPFS Desktop version (field name kept for compatibility)
-    $state.digiasset = (Get-DigiAssetLatestTag)
+    $state.digiasset = $instTag
     $state.script    = $SCRIPT_VERSION
     # An always-on node must not sleep: asleep, it is as down as after a reboot with
     # no auto-login. Plugged-in (AC) sleep + hibernate only; battery is left alone.
@@ -3805,15 +4317,15 @@ function Invoke-LaunchNode {
 #  REPAIR MODE  (a node installed before a fix: apply it now, change nothing else)
 # ---------------------------------------------------------------------------
 function Invoke-Repair {
-    Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Ensure-Dir $LogDir
     Log "----- repair (script v$SCRIPT_VERSION) -----" 'STEP'
-    Protect-InstallDirs
+    Protect-InstallDirs   # incl. the admin-only maintenance folder and download folder
     if (-not (Test-Path $DgbConf)) { throw "$DgbConf not found - nothing to repair on this PC. Run the installer instead." }
     Repair-DigiByteLaunch
     Protect-SecretFile $NodeConfig
     Set-AppPins
     $fp = Set-NetworkFootprint
-    if (Test-Path $InstalledScript) { Update-SelfScript | Out-Null }   # the maintenance task runs the fixed script from now on
+    Update-SelfScript | Out-Null   # the tasks run the fixed, admin-only script from now on
     if ($fp.ipfs -or $fp.dgb) { Restart-NodeServices $fp.ipfs $fp.dgb 'lighter network settings' }
     else { Confirm-NodeStack | Out-Null }
     Log 'Repair done.' 'OK'
@@ -3831,7 +4343,7 @@ function Invoke-Repair {
 #  SET PORTS MODE  (change the IPFS swarm / DigiByte P2P port everywhere)
 # ---------------------------------------------------------------------------
 function Invoke-SetPorts {
-    Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Ensure-Dir $LogDir; Initialize-Tmp
     Log "----- set ports (script v$SCRIPT_VERSION) -----" 'STEP'
     if (-not (Test-Path $NodeConfig) -or -not (Test-Path $DgbConf)) { throw 'No DigiAsset for Windows install found on this PC - run the installer first.' }
     $cur = Get-NodePorts
@@ -3864,10 +4376,14 @@ function Invoke-SetPorts {
 #  SERVICE MODE  (update + health + aggressive self-heal, non-interactive)
 # ---------------------------------------------------------------------------
 function Invoke-Service {
-    Ensure-Dir $Tmp; Ensure-Dir $LogDir
+    Ensure-Dir $LogDir
     Log "----- maintenance run (script v$SCRIPT_VERSION) -----"
     if (-not (Test-Admin)) { Log 'not elevated - some update/heal actions may fail (this normally runs as SYSTEM).' 'WARN' }
+    # Locks what SYSTEM runs or trusts (first 2.46 run: migrates an older install -
+    # see Protect-InstallDirs), then clears the admin-only download folder of
+    # anything a previous run left behind.
     Protect-InstallDirs
+    if ($Tmp -eq $SysTmp) { Get-ChildItem -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
     $state = Read-State
     $problems = @()
 
@@ -3925,16 +4441,24 @@ function Invoke-Service {
     # DigiAsset node exe (+ pool server exe on a pool box - same release).
     try {
         $latest = Get-DigiAssetLatestTag
-        if ($latest -and (Test-Newer $latest $state.digiasset)) {
-            Log "DigiAsset update: $($state.digiasset) -> $latest" 'STEP'
+        # Installed = the newer of versions.json and .installed-tag, so a manual
+        # update-node.ps1 / update-binaries.ps1 run is not undone or repeated here.
+        $installed = Get-InstalledDigiAssetTag
+        if ($latest -and -not (ConvertTo-ReleaseTag $latest)) { Log "DigiAsset: latest release tag '$latest' is not a release tag - not updating." 'WARN' }
+        elseif ($latest -and (Test-Newer $latest $installed)) {
+            Log "DigiAsset update: $installed -> $latest" 'STEP'
             # Without the pause the supervisor relaunched the OLD exe seconds after
             # Stop-NodeGracefully, and the swap then failed on the locked file.
             Set-SupervisorPause "maintenance: updating DigiAsset to $latest"
             try {
                 Install-DigiAsset $latest
                 Update-PoolServer $latest   # no-op unless DigiAssetPoolServer.exe is deployed
-                $state.digiasset = $latest; Write-State $state
+                Set-InstalledDigiAssetTag $latest
+                $state = Read-State
             } finally { Clear-SupervisorPause }
+        } elseif ($installed -and $state.digiasset -ne $installed) {
+            Set-InstalledDigiAssetTag $installed   # bring the two markers back in step
+            $state = Read-State
         }
     } catch { $problems += "DigiAsset update failed: $($_.Exception.Message)"; Log $problems[-1] 'ERROR' }
 

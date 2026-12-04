@@ -125,6 +125,11 @@ namespace {
     ///the network it is up to 2MB over whatever link the operator has
     const unsigned int PSP_METADATA_WAIT_MS = 300000;
 
+    ///largest reply accepted from a pool server.  Its biggest answers are the permanent list
+    ///pages and bad.json, a few MB at most; anything near this is a broken or hostile server,
+    ///and every byte of it would be held in memory
+    const size_t PSP_SERVER_MAX_BYTES = 64 * 1024 * 1024;
+
     // Serializes read-modify-write updates to config.cfg. Config::write() rewrites
     // the whole file, so two pool instances (or the startup path + a fetcher
     // thread) persisting concurrently could clobber each other's change. Shared by
@@ -537,7 +542,7 @@ void mctrivia::proveIdentity(const std::string& response, const std::string& pee
         std::string reply = CurlHandler::post(_baseUrl + "/identity",
                                               {{"peerId", peerId}, {"address", address}, {"secret", secret},
                                                {"oldsecret", oldSecret}, {"nonce", nonce}, {"signature", signature}},
-                                              PSP_SERVER_TIMEOUT_MS);
+                                              PSP_SERVER_TIMEOUT_MS, PSP_SERVER_MAX_BYTES);
         if (reply.find("\"proven\":true") == std::string::npos) {
             long status = CurlHandler::lastHttpStatus();
             log->addMessage("Pool identity check not accepted (HTTP " + std::to_string(status) + ": " +
@@ -600,7 +605,7 @@ void mctrivia::answerStorageChallenge(const std::string& response, const std::st
         std::string reply = withRetry([&]() {
             return CurlHandler::post(_baseUrl + "/proof",
                                      {{"peerId", peerId}, {"secret", _secretCode}, {"id", id}, {"sha256", answer}},
-                                     PSP_SERVER_TIMEOUT_MS);
+                                     PSP_SERVER_TIMEOUT_MS, PSP_SERVER_MAX_BYTES);
         }, _keepRunning);
         long status = CurlHandler::lastHttpStatus(); //of the try that returned (same thread)
         bool passed = reply.find("\"passed\":true") != std::string::npos;
@@ -656,7 +661,7 @@ bool mctrivia::fetchAndPinPermanentPage(unsigned int page) {
     long status = 0;
     try {
         body = withRetry([&]() {
-            std::string reply = CurlHandler::get(url, 30000);
+            std::string reply = CurlHandler::get(url, 30000, PSP_SERVER_MAX_BYTES);
             status = CurlHandler::lastHttpStatus();
             return reply;
         }, _fetcherRunning);
@@ -921,7 +926,7 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
                                               {"peerId", peerId},
                                               {"visible", (_visible ? "v" : "h")},
                                               {"secret", _secretCode}},
-                                              PSP_SERVER_TIMEOUT_MS);   //upstream 20f498d: never wait forever on a pool server
+                                              PSP_SERVER_TIMEOUT_MS, PSP_SERVER_MAX_BYTES);   //upstream 20f498d: never wait forever on a pool server
         status = CurlHandler::lastHttpStatus();   //thread-local: read on the thread that sent it
         return reply;
     };
@@ -1015,7 +1020,7 @@ void mctrivia::updateBadList() {
         const string url = _baseUrl + "/bad.json";
         //Bounded (upstream 20f498d): this runs on the chain analyzer's thread via isAssetBad,
         //so an unresponsive pool server used to stall the whole node on the next issuance.
-        string readBuffer = CurlHandler::get(url, PSP_SERVER_TIMEOUT_MS);
+        string readBuffer = CurlHandler::get(url, PSP_SERVER_TIMEOUT_MS, PSP_SERVER_MAX_BYTES);
 
         //convert to json object
         Json::Value root;

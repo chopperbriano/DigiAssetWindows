@@ -60,6 +60,7 @@ private:
     std::thread _thread;
     std::atomic<uint64_t> _probesAttempted{0};
     std::atomic<uint64_t> _probesSucceeded{0};
+    uint64_t _rounds = 0;   // verify rounds so far (loop thread only); paces housekeeping
 
     // Worker-thread body: the periodic verify cycle. Runs until stop().
     void loop();

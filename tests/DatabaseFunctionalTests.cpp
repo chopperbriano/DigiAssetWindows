@@ -1,7 +1,10 @@
 #include "gtest/gtest.h"
 #include "Database.h"
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 
 // Functional tests: UTXO lifecycle, block chains, asset operations
 
@@ -147,4 +150,42 @@ TEST_F(DatabaseFuncTest, RegressionInsertReturnCode) {
     // The addWatchAddress bug was checking != SQLITE_OK which always threw
     std::string hash = "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd";
     EXPECT_NO_THROW(db->insertBlock(2, hash, 100, 1, 0.5));
+}
+
+// --- Permanent Storage Pool keys ---
+
+TEST_F(DatabaseFuncTest, PoolMembershipIsUnique) {
+    db->addAssetToPool(1, 42);
+    db->addAssetToPool(1, 42); //INSERT OR IGNORE now has a key to ignore on
+    db->addAssetToPool(2, 42);
+    EXPECT_EQ(db->listPoolsAssetIsIn(42).size(), 2u);
+
+    db->addToPermanent(1, "QmTestCid");
+    db->addToPermanent(1, "QmTestCid");
+    EXPECT_EQ(db->getPSPFileList(1).size(), 1u);
+}
+
+// --- Write gate between the analyzer's transaction and other threads ---
+
+TEST_F(DatabaseFuncTest, OtherThreadWriteWaitsForTransactionAndSurvivesRollback) {
+    db->startTransaction();
+    std::atomic<bool> done{false};
+    std::thread writer([this, &done]() {
+        db->addToPermanent(1, "QmOutsideWrite");
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_FALSE(done) << "a write from another thread must not join the open transaction";
+
+    db->abortTransaction(); //the analyzer's block failed and was rolled back
+    writer.join();
+    EXPECT_TRUE(done);
+    EXPECT_EQ(db->getPSPFileList(1).size(), 1u) << "the other thread's write must not be rolled back with it";
+}
+
+TEST_F(DatabaseFuncTest, TransactionOwnerWritesPassThroughGate) {
+    db->startTransaction();
+    db->addToPermanent(1, "QmOwnWrite"); //same thread as the transaction: must not deadlock
+    db->endTransaction();
+    EXPECT_EQ(db->getPSPFileList(1).size(), 1u);
 }

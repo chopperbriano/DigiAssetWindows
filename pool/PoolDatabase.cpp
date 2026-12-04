@@ -50,6 +50,23 @@ namespace {
         return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
     }
+
+    // One log line per kind of warning per 5 minutes, with a count of the ones
+    // swallowed since. A node stuck on a wrong secret retries every 20 minutes
+    // and a script can retry every second; neither should flood pool.log.
+    struct WarnThrottle {
+        int64_t last = 0;
+        unsigned int suppressed = 0;
+        void line(const std::string& msg) {   // caller holds the PoolDatabase mutex
+            int64_t now = nowUnix();
+            if (now - last < 300) { suppressed++; return; }
+            std::string tail = suppressed ? " (" + std::to_string(suppressed) + " more like this in the last 5 min not logged)" : "";
+            last = now;
+            suppressed = 0;
+            PoolLog::line(msg + tail);
+        }
+    };
+    WarnThrottle warnNewRowTaken, warnSecretMismatch;
 }
 
 // Open (or create) the sqlite file at dbPath, switch it to WAL mode for
@@ -146,6 +163,43 @@ void PoolDatabase::buildSchema() {
     // win.155 identity proof: when this row's secret proved it holds the
     // libp2p key of the id it registered (0 = never). See PeerIdent.h.
     tryAddColumn("ALTER TABLE nodes ADD COLUMN provenAt INTEGER NOT NULL DEFAULT 0;");
+    // win.156: lastVerifyAttempt is when the verifier last probed the row, pass
+    // or fail, so the probe queue rotates through failing rows instead of
+    // retrying the same ones forever. ident is the row's bare libp2p id
+    // (PeerIdent::extractPeerId of peerId), indexed, so finding an identity's
+    // rows is a lookup instead of a LIKE '%/p2p/<id>' scan of the table.
+    tryAddColumn("ALTER TABLE nodes ADD COLUMN lastVerifyAttempt INTEGER NOT NULL DEFAULT 0;");
+    tryAddColumn("ALTER TABLE nodes ADD COLUMN ident TEXT NOT NULL DEFAULT '';");
+    {
+        // Backfill ident for rows from before the column (and any a crash left
+        // blank). Idempotent: only rows still blank are touched.
+        std::vector<std::string> blank;
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(_db, "SELECT peerId FROM nodes WHERE ident = '';", -1, &q, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const unsigned char* p = sqlite3_column_text(q, 0);
+                if (p && *p) blank.emplace_back((const char*) p);
+            }
+            sqlite3_finalize(q);
+        }
+        if (!blank.empty()) {
+            exec("BEGIN;");
+            sqlite3_stmt* u = nullptr;
+            if (sqlite3_prepare_v2(_db, "UPDATE nodes SET ident = ? WHERE peerId = ?;", -1, &u, nullptr) == SQLITE_OK) {
+                for (const auto& p: blank) {
+                    std::string id = PeerIdent::extractPeerId(p);
+                    sqlite3_reset(u);
+                    sqlite3_bind_text(u, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text(u, 2, p.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_step(u);
+                }
+                sqlite3_finalize(u);
+            }
+            exec("COMMIT;");
+        }
+    }
+    exec("CREATE INDEX IF NOT EXISTS idx_nodes_ident ON nodes(ident);");
+    exec("CREATE INDEX IF NOT EXISTS idx_nodes_lastseen ON nodes(lastSeen);");
 
     // permanent_assets rows are imported from the first-run snapshot of
     // mctrivia's /permanent/<page>.json or added later by the operator.
@@ -188,6 +242,11 @@ void PoolDatabase::buildSchema() {
     );
     exec(
         "CREATE INDEX IF NOT EXISTS idx_challenge_open ON storage_challenges(peerId, answeredAt);"
+    );
+    // expireChallenges (every verifier round) looks for open ones past their
+    // deadline, and pruneStale for old closed ones; both by answeredAt, issuedAt.
+    exec(
+        "CREATE INDEX IF NOT EXISTS idx_challenge_age ON storage_challenges(answeredAt, issuedAt);"
     );
 
     // One row per page. When the operator imports a complete page (done=1)
@@ -260,47 +319,32 @@ PoolDatabase::Upsert PoolDatabase::upsertNode(const std::string& peerId,
 
     if (!exists) {
         if (!allowNew) return Upsert::Limited;
-        // Who owns this libp2p id already? Every row for it ends in /p2p/<id>
-        // (or is the bare id), and a base58 id holds no LIKE wildcards.
-        std::vector<PeerIdent::Row> sameId;
+        // Who owns this libp2p id already?
         std::string id = PeerIdent::extractPeerId(peerId);
-        {
-            sqlite3_stmt* q = nullptr;
-            const char* sel = "SELECT peerId, secret, firstSeen, lastSeen, provenAt FROM nodes WHERE peerId = ? OR peerId LIKE ?;";
-            if (sqlite3_prepare_v2(_db, sel, -1, &q, nullptr) == SQLITE_OK) {
-                std::string like = "%/p2p/" + id;
-                sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(q, 2, like.c_str(), -1, SQLITE_TRANSIENT);
-                while (sqlite3_step(q) == SQLITE_ROW) {
-                    PeerIdent::Row r;
-                    const unsigned char* p = sqlite3_column_text(q, 0);
-                    const unsigned char* s = sqlite3_column_text(q, 1);
-                    if (p) r.peerId = (const char*) p;
-                    if (s) r.secret = (const char*) s;
-                    r.firstSeen = sqlite3_column_int64(q, 2);
-                    r.lastSeen = sqlite3_column_int64(q, 3);
-                    r.provenAt = sqlite3_column_int64(q, 4);
-                    if (PeerIdent::extractPeerId(r.peerId) == id) sameId.push_back(r);
-                }
-                sqlite3_finalize(q);
-            }
-        }
+        std::vector<PeerIdent::Row> sameId = rowsOfIdent(id, now - PeerIdent::OWNER_WINDOW_SECONDS);
         auto owners = PeerIdent::ownerSecrets(sameId, now - PeerIdent::OWNER_WINDOW_SECONDS);
         auto own = owners.find(id);
         if (own != owners.end()) {
             const std::string& owner = own->second;
             if (!owner.empty() && !PeerIdent::constTimeEquals(owner, secret)) {
-                PoolLog::line("WARNING: rejected new registration " + peerId +
-                              " - that IPFS node is already registered with a different secret"
-                              " (the real node can take it back by proving its IPFS key)");
+                warnNewRowTaken.line("WARNING: rejected new registration " + peerId +
+                                     " - that IPFS node is already registered with a different secret"
+                                     " (the real node can take it back by proving its IPFS key)");
                 return Upsert::Rejected;
             }
         }
+        // The same node at a new address (a router restart): if this secret
+        // has proven the id on a recent row, the new row is proven too, so the
+        // node is neither asked to prove again nor dropped from payouts.
+        int64_t provenAt = 0;
+        if (!secret.empty())
+            for (const auto& r: sameId)
+                if (r.provenAt > provenAt && PeerIdent::constTimeEquals(r.secret, secret)) provenAt = r.provenAt;
         // First registration: bind peerId -> secret + payoutAddress.
         sqlite3_stmt* stmt = nullptr;
         const char* ins =
-            "INSERT INTO nodes (peerId, payoutAddress, secret, firstSeen, lastSeen, lastAddr) "
-            "VALUES (?, ?, ?, ?, ?, NULLIF(?, ''));";
+            "INSERT INTO nodes (peerId, payoutAddress, secret, firstSeen, lastSeen, lastAddr, provenAt, ident) "
+            "VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?);";
         if (sqlite3_prepare_v2(_db, ins, -1, &stmt, nullptr) != SQLITE_OK) return Upsert::Rejected;
         sqlite3_bind_text(stmt, 1, peerId.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, payoutAddress.c_str(), -1, SQLITE_TRANSIENT);
@@ -308,49 +352,80 @@ PoolDatabase::Upsert PoolDatabase::upsertNode(const std::string& peerId,
         sqlite3_bind_int64(stmt, 4, now);
         sqlite3_bind_int64(stmt, 5, now);
         sqlite3_bind_text(stmt, 6, observedIp.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 7, provenAt);
+        sqlite3_bind_text(stmt, 8, id.c_str(), -1, SQLITE_TRANSIENT);
         bool ok = sqlite3_step(stmt) == SQLITE_DONE;
         sqlite3_finalize(stmt);
         return ok ? Upsert::Inserted : Upsert::Rejected;
     }
 
-    // Existing node. A payoutAddress change is only honored if the secret matches
-    // (or the row predates secrets - stored empty - in which case we adopt the
-    // first one we see). A mismatched secret is rejected ENTIRELY so an attacker
-    // can't touch a victim's row at all. (audit M1)
+    // Existing node. A payoutAddress change is only honored if the secret matches.
+    // A mismatched secret is rejected ENTIRELY so an attacker can't touch a
+    // victim's row at all. (audit M1)
     bool secretOk = storedSecret.empty() || (!secret.empty() && PeerIdent::constTimeEquals(secret, storedSecret));
     if (!secretOk) {
-        fprintf(stderr, "[POOL] rejected registration for peerId=%s (secret mismatch) - possible payout-address takeover attempt\n", peerId.c_str());
-        fflush(stderr);
-        PoolLog::line("WARNING: rejected registration for peerId=" + peerId +
-                      " (secret mismatch) - possible payout-address takeover attempt");
+        warnSecretMismatch.line("WARNING: rejected registration for peerId=" + peerId +
+                                " (secret mismatch) - possible payout-address takeover attempt");
         return Upsert::Rejected;
     }
+    // A row from before secrets (stored empty) used to adopt the first secret
+    // anyone sent, along with that sender's payout address: whoever got there
+    // first owned the row. With identity proof on, the row only proves the node
+    // is alive; binding a secret or moving its payout takes a /identity proof.
+    bool legacyLocked = storedSecret.empty() && _identityEnabled;
     sqlite3_stmt* stmt = nullptr;
-    const char* upd =
-        "UPDATE nodes SET payoutAddress = ?, "
-        " secret = CASE WHEN secret = '' THEN ? ELSE secret END, "
-        " lastSeen = ?, lastAddr = COALESCE(NULLIF(?, ''), lastAddr) "
-        "WHERE peerId = ?;";
+    const char* upd = legacyLocked
+        ? "UPDATE nodes SET lastSeen = ?, lastAddr = COALESCE(NULLIF(?, ''), lastAddr) WHERE peerId = ?;"
+        : "UPDATE nodes SET payoutAddress = ?, "
+          " secret = CASE WHEN secret = '' THEN ? ELSE secret END, "
+          " lastSeen = ?, lastAddr = COALESCE(NULLIF(?, ''), lastAddr) "
+          "WHERE peerId = ?;";
     if (sqlite3_prepare_v2(_db, upd, -1, &stmt, nullptr) != SQLITE_OK) return Upsert::Rejected;
-    sqlite3_bind_text(stmt, 1, payoutAddress.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, secret.c_str(), -1, SQLITE_TRANSIENT);   // adopt if previously empty
-    sqlite3_bind_int64(stmt, 3, now);
-    sqlite3_bind_text(stmt, 4, observedIp.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, peerId.c_str(), -1, SQLITE_TRANSIENT);
+    int b = 1;
+    if (!legacyLocked) {
+        sqlite3_bind_text(stmt, b++, payoutAddress.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, b++, secret.c_str(), -1, SQLITE_TRANSIENT);   // adopt if previously empty
+    }
+    sqlite3_bind_int64(stmt, b++, now);
+    sqlite3_bind_text(stmt, b++, observedIp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, b++, peerId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return Upsert::Updated;
+}
+
+std::vector<PeerIdent::Row> PoolDatabase::rowsOfIdent(const std::string& id, int64_t seenSince) {
+    std::vector<PeerIdent::Row> out;
+    sqlite3_stmt* q = nullptr;
+    const char* sql = "SELECT peerId, secret, firstSeen, lastSeen, provenAt FROM nodes WHERE ident = ? AND lastSeen >= ?;";
+    if (sqlite3_prepare_v2(_db, sql, -1, &q, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q, 2, seenSince);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        PeerIdent::Row r;
+        const unsigned char* p = sqlite3_column_text(q, 0);
+        const unsigned char* s = sqlite3_column_text(q, 1);
+        if (p) r.peerId = (const char*) p;
+        if (s) r.secret = (const char*) s;
+        r.firstSeen = sqlite3_column_int64(q, 2);
+        r.lastSeen = sqlite3_column_int64(q, 3);
+        r.provenAt = sqlite3_column_int64(q, 4);
+        out.push_back(r);
+    }
+    sqlite3_finalize(q);
+    return out;
 }
 
 void PoolDatabase::recordVerifySuccess(const std::string& peerId) {
     std::lock_guard<std::mutex> lk(_mutex);
     int64_t now = nowUnix();
     const char* sql =
-        "UPDATE nodes SET lastVerifyOk = ?, verifyFails = 0 WHERE peerId = ?;";
+        "UPDATE nodes SET lastVerifyOk = ?, lastVerifyAttempt = ?, verifyFails = 0 WHERE peerId = ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
     sqlite3_bind_int64(stmt, 1, now);
-    sqlite3_bind_text(stmt, 2, peerId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now);
+    sqlite3_bind_text(stmt, 3, peerId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 }
@@ -358,10 +433,11 @@ void PoolDatabase::recordVerifySuccess(const std::string& peerId) {
 void PoolDatabase::recordVerifyFailure(const std::string& peerId) {
     std::lock_guard<std::mutex> lk(_mutex);
     const char* sql =
-        "UPDATE nodes SET verifyFails = verifyFails + 1 WHERE peerId = ?;";
+        "UPDATE nodes SET verifyFails = verifyFails + 1, lastVerifyAttempt = ? WHERE peerId = ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
-    sqlite3_bind_text(stmt, 1, peerId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 1, nowUnix());
+    sqlite3_bind_text(stmt, 2, peerId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 }
@@ -392,18 +468,24 @@ void PoolDatabase::updateNodeScores(const std::string& peerId, double coverageOb
 
 std::vector<std::string> PoolDatabase::getPeerIdsForVerification(unsigned int limit) {
     std::lock_guard<std::mutex> lk(_mutex);
-    // Least-recently-verified first. Also favors nodes we've never verified
-    // (lastVerifyOk = 0 puts them at the top of the order). Still seen in
-    // the last week, so we don't waste time probing ghosts.
-    int64_t cutoff = nowUnix() - 7 * 24 * 60 * 60;
+    // Least-recently-PROBED first, never-probed rows (lastVerifyAttempt = 0)
+    // at the top. Ordering by lastVerifyOk starved the queue: a failure leaves
+    // lastVerifyOk alone, so the same never-reachable rows came back every
+    // round and healthy nodes aged out of the 24h payout window behind them.
+    // A row that has failed several rounds in a row is only retried every few
+    // hours. Still seen in the last week, so we don't waste time probing ghosts.
+    int64_t now = nowUnix();
+    int64_t cutoff = now - 7 * 24 * 60 * 60;
     std::vector<std::string> out;
     const char* sql =
-        "SELECT peerId FROM nodes WHERE lastSeen >= ? "
-        "ORDER BY lastVerifyOk ASC LIMIT ?;";
+        "SELECT peerId FROM nodes WHERE lastSeen >= ? AND (verifyFails < ? OR lastVerifyAttempt < ?) "
+        "ORDER BY lastVerifyAttempt ASC LIMIT ?;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(_db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, cutoff);
-        sqlite3_bind_int(stmt, 2, (int) limit);
+        sqlite3_bind_int(stmt, 2, VERIFY_FAILS_BACKOFF);
+        sqlite3_bind_int64(stmt, 3, now - VERIFY_BACKOFF_SECONDS);
+        sqlite3_bind_int(stmt, 4, (int) limit);
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             const unsigned char* p = sqlite3_column_text(stmt, 0);
             if (p) out.emplace_back(reinterpret_cast<const char*>(p));
@@ -485,12 +567,14 @@ std::vector<StoragePlan::Node> PoolDatabase::getPlanNodes() {
     // One node per identity. The chosen row is the one checking in now; its
     // scores are the best of the owner's eligible rows, and its firstSeen the
     // earliest, so a new IP after a router restart keeps the node's standing.
+    // Rows grouped by (id, secret) once, so this is not rows x rows.
+    std::map<std::pair<std::string, std::string>, std::vector<size_t>> groups;
+    for (size_t j = 0; j < rows.size(); j++)
+        groups[{PeerIdent::extractPeerId(rows[j].peerId), rows[j].secret}].push_back(j);
     for (size_t i: PeerIdent::payableRows(rows, now, _proof)) {
         StoragePlan::Node n = all[i];
-        std::string id = PeerIdent::extractPeerId(rows[i].peerId);
-        for (size_t j = 0; j < rows.size(); j++) {
-            if (j == i || PeerIdent::extractPeerId(rows[j].peerId) != id) continue;
-            if (!PeerIdent::constTimeEquals(rows[j].secret, rows[i].secret)) continue;
+        for (size_t j: groups[{PeerIdent::extractPeerId(rows[i].peerId), rows[i].secret}]) {
+            if (j == i) continue;
             if (rows[j].eligible) {
                 n.reliability = std::max(n.reliability, all[j].reliability);
                 n.coverage = std::max(n.coverage, all[j].coverage);
@@ -525,6 +609,26 @@ std::vector<StoragePlan::Cid> PoolDatabase::getPlanCids() {
         sqlite3_finalize(stmt);
     }
     return out;
+}
+
+std::vector<StoragePlan::Node> PoolDatabase::getPlanNodesCached() {
+    std::lock_guard<std::mutex> lk(_planCacheMutex);
+    int64_t now = nowUnix();
+    if (_planNodesAt == 0 || now - _planNodesAt >= PLAN_CACHE_SECONDS || now < _planNodesAt) {
+        _planNodesCache = getPlanNodes();
+        _planNodesAt = now;
+    }
+    return _planNodesCache;
+}
+
+std::vector<StoragePlan::Cid> PoolDatabase::getPlanCidsCached() {
+    std::lock_guard<std::mutex> lk(_planCacheMutex);
+    int64_t now = nowUnix();
+    if (_planCidsAt == 0 || now - _planCidsAt >= PLAN_CACHE_SECONDS || now < _planCidsAt) {
+        _planCidsCache = getPlanCids();
+        _planCidsAt = now;
+    }
+    return _planCidsCache;
 }
 
 std::vector<std::string> PoolDatabase::getCidsMissingSize(unsigned int limit) {
@@ -744,6 +848,35 @@ unsigned int PoolDatabase::expireChallenges() {
         sqlite3_finalize(stmt);
     }
     return closed;
+}
+
+std::pair<unsigned int, unsigned int> PoolDatabase::pruneStale() {
+    std::lock_guard<std::mutex> lk(_mutex);
+    int64_t now = nowUnix();
+    std::pair<unsigned int, unsigned int> removed{0, 0};
+    // A challenge's only use after it closes is the node's proof score, which
+    // already holds the verdict. expireChallenges closes every open one within
+    // the deadline, so "issued 30 days ago" covers any it somehow missed.
+    sqlite3_stmt* stmt = nullptr;
+    const char* challenges =
+        "DELETE FROM storage_challenges WHERE (answeredAt IS NOT NULL AND answeredAt < ?) OR issuedAt < ?;";
+    if (sqlite3_prepare_v2(_db, challenges, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, now - 30LL * 86400);
+        sqlite3_bind_int64(stmt, 2, now - 30LL * 86400);
+        if (sqlite3_step(stmt) == SQLITE_DONE) removed.first = (unsigned int) sqlite3_changes(_db);
+        sqlite3_finalize(stmt);
+    }
+    // Node rows gone for NODE_PRUNE_DAYS: long past the 7-day payout gate and the
+    // 30-day identity window, so they decide nothing. Nothing accrues per node
+    // (each payout splits that period's budget among the nodes eligible then),
+    // so no money is attached to the row.
+    const char* nodes = "DELETE FROM nodes WHERE lastSeen < ?;";
+    if (sqlite3_prepare_v2(_db, nodes, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, now - NODE_PRUNE_DAYS * 86400);
+        if (sqlite3_step(stmt) == SQLITE_DONE) removed.second = (unsigned int) sqlite3_changes(_db);
+        sqlite3_finalize(stmt);
+    }
+    return removed;
 }
 
 void PoolDatabase::recordPayout(const std::string& payoutAddress, int64_t amountDgbSat,
@@ -1349,25 +1482,26 @@ std::string PoolDatabase::getConfig(const std::string& key, const std::string& d
 bool PoolDatabase::identityProven(const std::string& id, const std::string& secret) {
     if (secret.empty() || !PeerIdent::isValidPeerId(id)) return false;
     std::lock_guard<std::mutex> lk(_mutex);
-    std::vector<PeerIdent::Row> rows;
-    sqlite3_stmt* q = nullptr;
-    const char* sql = "SELECT peerId, secret, provenAt FROM nodes WHERE (peerId = ? OR peerId LIKE ?) AND provenAt > 0;";
-    if (sqlite3_prepare_v2(_db, sql, -1, &q, nullptr) == SQLITE_OK) {
-        std::string like = "%/p2p/" + id;
-        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, like.c_str(), -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(q) == SQLITE_ROW) {
-            PeerIdent::Row r;
-            const unsigned char* p = sqlite3_column_text(q, 0);
-            const unsigned char* sc = sqlite3_column_text(q, 1);
-            if (p) r.peerId = (const char*) p;
-            if (sc) r.secret = (const char*) sc;
-            r.provenAt = sqlite3_column_int64(q, 2);
-            rows.push_back(r);
-        }
-        sqlite3_finalize(q);
-    }
+    // The window getPlanNodes reads rows in, so "proven" here and "proven" for
+    // payouts can't disagree: a proof on rows that aged out gets a new nonce.
+    auto rows = rowsOfIdent(id, nowUnix() - PeerIdent::OWNER_WINDOW_SECONDS);
     return PeerIdent::isProven(rows, id, secret);
+}
+
+bool PoolDatabase::identityNonceAllowed(const std::string& id, const std::string& secret) {
+    if (secret.empty() || !PeerIdent::isValidPeerId(id)) return false;
+    std::lock_guard<std::mutex> lk(_mutex);
+    int64_t since = nowUnix() - PeerIdent::OWNER_WINDOW_SECONDS;
+    auto rows = rowsOfIdent(id, since);
+    auto owners = PeerIdent::ownerSecrets(rows, since);
+    auto own = owners.find(id);
+    if (own == owners.end() || own->second.empty()) return true;
+    if (PeerIdent::constTimeEquals(own->second, secret)) return true;
+    // Owned by another secret: still allowed unless that owner has PROVEN the
+    // id. An unproven owner may be a squatter, and the proof is how the real
+    // node takes its id back. Checked before "this secret has a row here", so
+    // a squatter's own leftover rows don't earn it nonces once the id is proven.
+    return !PeerIdent::isProven(rows, id, own->second);
 }
 
 void PoolDatabase::claimIdentity(const std::string& peerId, const std::string& payoutAddress,
@@ -1381,8 +1515,8 @@ void PoolDatabase::claimIdentity(const std::string& peerId, const std::string& p
     {
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
-            "INSERT INTO nodes (peerId, payoutAddress, secret, firstSeen, lastSeen, lastAddr, provenAt) "
-            "VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?) "
+            "INSERT INTO nodes (peerId, payoutAddress, secret, firstSeen, lastSeen, lastAddr, provenAt, ident) "
+            "VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?) "
             "ON CONFLICT(peerId) DO UPDATE SET payoutAddress = excluded.payoutAddress, secret = excluded.secret, "
             " lastSeen = excluded.lastSeen, lastAddr = COALESCE(excluded.lastAddr, lastAddr), provenAt = excluded.provenAt;";
         if (sqlite3_prepare_v2(_db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
@@ -1393,6 +1527,7 @@ void PoolDatabase::claimIdentity(const std::string& peerId, const std::string& p
             sqlite3_bind_int64(stmt, 5, now);
             sqlite3_bind_text(stmt, 6, observedIp.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 7, now);
+            sqlite3_bind_text(stmt, 8, id.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_step(stmt);
             sqlite3_finalize(stmt);
         }
@@ -1403,10 +1538,8 @@ void PoolDatabase::claimIdentity(const std::string& peerId, const std::string& p
     {
         std::vector<std::string> mine;
         sqlite3_stmt* q = nullptr;
-        if (sqlite3_prepare_v2(_db, "SELECT peerId, secret FROM nodes WHERE peerId = ? OR peerId LIKE ?;", -1, &q, nullptr) == SQLITE_OK) {
-            std::string like = "%/p2p/" + id;
+        if (sqlite3_prepare_v2(_db, "SELECT peerId, secret FROM nodes WHERE ident = ?;", -1, &q, nullptr) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(q, 2, like.c_str(), -1, SQLITE_TRANSIENT);
             while (sqlite3_step(q) == SQLITE_ROW) {
                 const unsigned char* p = sqlite3_column_text(q, 0);
                 const unsigned char* sc = sqlite3_column_text(q, 1);
@@ -1433,15 +1566,29 @@ void PoolDatabase::claimIdentity(const std::string& peerId, const std::string& p
     exec("COMMIT;");
 }
 
-void PoolDatabase::setRequireIdentity(bool require) {
-    std::string since = getConfig("identitySince", "");
-    if (since.empty()) {
-        since = std::to_string(nowUnix());
-        setConfig("identitySince", since);
+void PoolDatabase::setIdentityMode(bool enabled, bool require) {
+    require = enabled && require;
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        _identityEnabled = enabled;
     }
+    if (!require) {
+        // Not required now: forget the start date, so the day it IS required
+        // the nodes registered until then get their full grace period.
+        setConfig("identitySince", "");
+        std::lock_guard<std::mutex> lk(_mutex);
+        _proof.since = 0;
+        return;
+    }
+    std::string since = getConfig("identitySince", "");
     int64_t v = 0;
     try { v = std::stoll(since); } catch (...) {}
-    _proof.since = require ? v : 0;
+    if (v <= 0) {
+        v = nowUnix();
+        setConfig("identitySince", std::to_string(v));
+    }
+    std::lock_guard<std::mutex> lk(_mutex);
+    _proof.since = v;
 }
 
 unsigned int PoolDatabase::countProvenIdentities() {

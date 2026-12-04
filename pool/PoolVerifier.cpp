@@ -12,6 +12,7 @@
 #include "CurlHandler.h"
 #include "KuboClient.h"
 #include "PeerIdent.h"
+#include "PoolLog.h"
 #include <chrono>
 #include <iostream>
 #include <sstream>
@@ -86,6 +87,7 @@ void PoolVerifier::loop() {
         // Pull a small batch of peers to verify. Limit 10 means each
         // iteration touches at most 10 peers; with a 60s sleep that's
         // 600 probes/hour against kubo, well within its comfort zone.
+        // Least-recently-probed first, so every row gets its turn.
         auto peers = _db.getPeerIdsForVerification(10);
 
         // Detect the local IPFS node's own peerId so we can auto-verify
@@ -180,6 +182,14 @@ void PoolVerifier::loop() {
                 if (KuboClient::fileSize(_ipfsApiBase, cid, size)) _db.setCidSize(cid, size);
             }
             _db.expireChallenges();
+            // Once an hour, drop long-closed challenges and long-gone node rows.
+            if (++_rounds % 60 == 1) {
+                auto pruned = _db.pruneStale();
+                if (pruned.first || pruned.second)
+                    PoolLog::line("INFO: housekeeping removed " + std::to_string(pruned.first) +
+                                  " storage challenge(s) older than 30 days and " + std::to_string(pruned.second) +
+                                  " node row(s) not seen for " + std::to_string(PoolDatabase::NODE_PRUNE_DAYS) + " days");
+            }
         } catch (...) {}
 
         // Sleep ~60s between iterations, checking the stop flag every second
@@ -277,9 +287,13 @@ bool PoolVerifier::dialPeer(const std::string& peerIdOrMultiaddr) {
     // Normalize to a multiaddr. If the input already contains '/', assume
     // it's a multiaddr like /ip4/1.2.3.4/tcp/4001/p2p/<id>. If it's a bare
     // peerId, wrap it in /p2p/<id> so kubo's swarm/connect does a DHT lookup.
+    // A multiaddr naming a LAN, loopback or link-local host is dialed by id
+    // alone (DHT lookup) instead: registration refuses new ones from outside
+    // the pool box, but rows from before that check would otherwise have the
+    // pool's kubo connect into the operator's own network.
     std::string target = peerIdOrMultiaddr;
-    if (target.find('/') == std::string::npos) {
-        target = "/p2p/" + target;
+    if (target.find('/') == std::string::npos || PeerIdent::advertisesPrivateAddress(target)) {
+        target = "/p2p/" + extractPeerId(target);
     }
 
     const std::string url = _ipfsApiBase + "swarm/connect?arg=" + urlEscape(target);

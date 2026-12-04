@@ -21,6 +21,7 @@
 #include "Version.h"
 #include "utils.h"
 #include <algorithm>
+#include <cctype>
 // Include specific boost::asio sub-headers rather than <boost/asio.hpp>.
 // src/boost/asio.hpp is a no-op stub on this fork's include path — including
 // the top-level header gets the stub, which silently breaks all socket ops.
@@ -680,6 +681,29 @@ namespace RPC {
      */
     unsigned int Server::getPort() {
         return _port;
+    }
+
+    /**
+     * True if method is shaped like an RPC method name: 1-64 letters, digits or underscores.
+     * The async* methods build a file name under cache/ from it, so anything else (a "..",
+     * a slash, a drive letter) must be refused before it gets near a path.
+     */
+    bool Server::isValidMethodName(const string& method) {
+        if (method.empty() || (method.size() > 64)) return false;
+        for (char c: method) {
+            if (!isalnum(static_cast<unsigned char>(c)) && (c != '_')) return false;
+        }
+        return true;
+    }
+
+    /**
+     * True if method names a method this node can run: one of its own handlers, or one
+     * the rpcallow settings let through to DigiByte Core. Also requires isValidMethodName.
+     */
+    bool Server::isKnownMethod(const string& method) {
+        if (!isValidMethodName(method)) return false;
+        if (methods.find(method) != methods.end()) return true;
+        return isRPCAllowed(method);
     }
 
     /**

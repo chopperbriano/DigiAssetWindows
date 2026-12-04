@@ -113,7 +113,7 @@ from the working directory. Keys:
 | `poolchallenges` | `1` | Storage challenges on keepalive (`POST /proof`). `0` turns them off; every node is then judged as legacy. |
 | `poolpayoutperiodhours` | `24` | Minimum hours between payouts. `[E]` refuses a second payout until this elapses, so a double-press can't double-pay. Set `0` to disable the guard (not recommended). |
 | `poolwalletpassphrase` | *(unset)* | Passphrase for an **encrypted** pool wallet. When set, `[E]` unlocks the wallet with `walletpassphrase` just for the payout batch and re-locks it immediately after, so encrypted-wallet payouts work unattended. Leave blank for an unencrypted wallet. Keep `pool.cfg` readable only by the operator. |
-| `rpcuser` | *(unset)* | DigiByte Core RPC username — required for wallet `sendtoaddress`, `getbalance`, and the stats page. Copy from your DigiByte Core config. |
+| `rpcuser` | *(unset)* | DigiByte Core RPC username — required for wallet `sendtoaddress`, `listunspent`, and the stats page. Copy from your DigiByte Core config. |
 | `rpcpassword` | *(unset)* | DigiByte Core RPC password. |
 | `rpcport` | `14022` | DigiByte Core RPC port. |
 | `pooldonationaddress` | *(unset)* | DGB address published on the pool web page for donations/fees. May live in **any** wallet (e.g. a separate treasury/cold wallet). Its balance + received total are read from a public explorer (see `pooladdrapiprefix`), so it does **not** need to be in the pool node's wallet. |
@@ -157,7 +157,7 @@ only coarse lat/lon + city/country.
   the public explorer API, so this address does not need to be on the pool node.
   This is where donations *and* product fees (ProofLink/SignalFire/tickets) land.
 - **Pool wallet** = the DigiByte Core wallet on the pool server that `[E]`
-  actually spends from. `available` is its `getbalance`, and balance-derived
+  actually spends from. `available` is its spendable balance (the `listunspent` sum, not `getbalance`), and balance-derived
   payouts (`poolpayoutpercent`) draw from it.
 
 Because these are separate wallets, **you must periodically sweep DGB from the
@@ -275,8 +275,8 @@ Three things to know before running it:
 
 ## Advertising your pool ("Join my pool" snippet)
 
-There is **no in-app pool discovery** — a node only finds your pool if you tell
-people the URL. Copy-paste this to Discord/Twitter/your site:
+Pools discover each other (seed, gossip, on-chain), but that directory is display-only:
+a node only joins your pool if its operator is told the URL. Copy-paste this to Discord/Twitter/your site:
 
 > **Join the DigiStamp Permanent Storage Pool and earn DGB for hosting DigiAssets.**
 > 1. Install DigiAsset for Windows: https://github.com/chopperbriano/DigiAssetWindows

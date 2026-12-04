@@ -48,6 +48,10 @@ namespace RPC {
          */
         extern const Response asyncstart(const Json::Value& params) {
             if ((params.size() < 1) || (!params[0].isString())) throw DigiByteException(RPC_INVALID_PARAMS, "Invalid params");
+            //the method name becomes part of a file name under cache/ - only a real method may
+            if (!AppMain::GetInstance()->getRpcServer()->isKnownMethod(params[0].asString())) {
+                throw DigiByteException(RPC_INVALID_PARAMS, "Invalid params: unknown method");
+            }
 
             //make sure que is being processed
             if (!_processingThreadStarted.exchange(true)) {

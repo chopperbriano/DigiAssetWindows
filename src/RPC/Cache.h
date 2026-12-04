@@ -22,6 +22,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <cstring>
 
 namespace RPC {
@@ -61,7 +63,15 @@ namespace RPC {
     // node calls when chain state changes.
     class Cache {
     private:
-        std::unordered_map<std::array<uint8_t, 32>, CacheEntry, DirectSizeTHash, ArrayEqual> _cacheMap;
+        using Key = std::array<uint8_t, 32>;
+        using CacheMap = std::unordered_map<Key, CacheEntry, DirectSizeTHash, ArrayEqual>;
+        CacheMap _cacheMap;
+        //reverse index: address -> keys of the entries that addressChanged(address) must drop.
+        //Without it every changed address scanned the whole cache under the lock, once per
+        //address per transaction.  Kept in step with _cacheMap by linkEntry/eraseEntry.
+        std::unordered_map<std::string, std::unordered_set<Key, DirectSizeTHash, ArrayEqual>> _addressIndex;
+        //true while the analyzer is bulk syncing: nothing is stored (see setBulkSync)
+        bool _bulkSync = false;
         size_t _currentCacheSize = 0;
         const size_t _maxCacheSize = 100 * 1024 * 1024; // Example: 100MB max cache size
         std::mutex _cacheMutex;
@@ -77,6 +87,12 @@ namespace RPC {
         // Removes the oldest entries based on timestamp
         void removeOldestEntries();
 
+        // Address index upkeep and the one way entries leave the map. Caller holds _cacheMutex.
+        void linkEntry(const Key& key, const Response& response);
+        void unlinkEntry(const Key& key, const Response& response);
+        CacheMap::iterator eraseEntry(CacheMap::iterator it);
+        void addressChangedLocked(const std::string& address);
+
     public:
         Cache() = default;
 
@@ -91,6 +107,15 @@ namespace RPC {
         // Invalidate any cached responses whose validity depends on the given
         // address having changed; removes affected entries and reclaims size.
         void addressChanged(const std::string& address);
+
+        // Same for every address a block touched, under one lock acquisition.
+        void addressesChanged(const std::vector<std::string>& addresses);
+
+        // While bulk syncing the analyzer skips the per-block and per-address invalidation
+        // (it is >110 blocks behind and processing hundreds of blocks a second), so nothing
+        // cached then would ever be evicted. On entering bulk sync the cache is emptied and
+        // stops storing; on leaving it, caching resumes. Cheap to call every block.
+        void setBulkSync(bool bulkSync);
 
         // Invalidate cached responses that expire when a new block is added.
         void newBlockAdded();

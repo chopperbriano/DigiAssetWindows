@@ -20,6 +20,77 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.156 — second review: pool identity, update safety, node stability (setup 2.46.0)
+
+A second review of the pool, the node and the installer after win.155. Pool operators:
+deploy this pool server **before** re-running `setup-caddy.ps1` for `/identity`.
+
+**Pool**
+
+- A proven node stays proven when its IP changes: the new row carries the proof. Before,
+  the proof aged out with the old row after 30 days and the node could never prove again.
+- The 30-day grace for nodes that have not updated yet survives an IP change too.
+- Proof nonces can't be flushed: at most 20 per IP, oldest evicted, none handed out for an
+  id another secret has already proven, and a nonce is only used up once kubo has given a
+  verdict (a pool-side error leaves it valid).
+- `/identity` obeys the same per-IP and total row limits as registration. Registrations
+  naming a private or loopback address are refused unless they come from the pool box itself;
+  the verifier no longer dials such addresses.
+- The storage verifier rotates through every node. It used to pick the same unreachable rows
+  every round, so ten of them could stop everyone else from being checked (and paid).
+- A row from before secrets existed can't be claimed by whoever sends a keepalive first.
+- The grace clock starts only when proof is actually required, and restarts if it is turned
+  off and on again.
+- Faster: peer-id lookups use an index instead of a `LIKE` scan, the payout plan is computed
+  once per minute and no longer compares every row with every other, and old storage
+  challenges (30 days) and long-gone node rows (180 days) are pruned.
+- Wrong-secret warnings are throttled, HTTP replies carry the right reason phrase, and
+  POOL-SETUP.md matches the code again.
+- **The maintenance task no longer swaps a running pool server** (it would have to restart
+  it as SYSTEM from a folder the user can write). Update the pool box with
+  `update-binaries.ps1 -IncludePool`.
+
+**Node**
+
+- An RPC call that needs asset metadata no longer hangs forever when the file isn't on IPFS
+  or IPFS is down; it fails after its own time limit. Sixteen such calls used to lock up the
+  RPC, including `shutdown`.
+- Fixed a memory leak on every uncached metadata fetch, and a race that could crash the node
+  when a sync job paused while another was being queued.
+- Asset metadata downloads are capped at 4 MB, and every HTTP request now has a real total
+  time limit, so a huge or trickling file can't eat memory or a download slot.
+- Writes from other threads no longer land inside the chain analyzer's transaction, where a
+  rollback could undo them.
+- DigiDollar events were sent twice, and also during the initial sync; now once, at the tip.
+- RPC answers are not cached while the node is catching up (they went stale for hours).
+- Cache invalidation per block is one pass over the block's addresses instead of a scan of
+  the whole cache per address.
+- After the initial sync the database cache drops from 256 MB + 1 GB mapped to 64 MB + 256 MB.
+- `getassetholders` refuses DigiByte itself (index 1) and pages with `limit`/`offset`
+  (default 10000). `/api/digidollar.json` builds only its own data and is cached for 15 s.
+- PSP tables are de-duplicated and indexed. `asyncstart` accepts only known method names.
+
+**Setup and updates** (setup 2.46.0, update-binaries 2.7.0, update-node 1.3.0, stop-node 1.4.0)
+
+- Nothing SYSTEM runs can be changed by a non-admin account. The maintenance script runs
+  from a new admin-only `maintenance\` folder, downloads are verified and installed from
+  there, the exes and `state\` are admin-only, and SYSTEM stops the node over its RPC
+  instead of running the cli. The node, DigiByte-Qt and IPFS Desktop keep writing their data
+  as before. Existing installs move over on their next maintenance run.
+- No rollbacks: `SHA256SUMS` now names its release (`# release <tag>`, covered by the
+  signature), nodes check it matches, and never install an older release or a lower script
+  version.
+- An existing DigiByte Core is only adopted when its folder can't be written by non-admins.
+- `stop-node.ps1` pauses the supervisor first, so it no longer restarts DigiByte while it is
+  being stopped (and then force-kills it).
+- The manual updaters verify in an admin-only folder, share the installed-version marker with
+  the maintenance task (no more double updates), keep `-Force` when they elevate, and refresh
+  the web console on the up-to-date path.
+- Fewer GitHub API calls per maintenance run; unchanged scripts are not downloaded again.
+- The IPFS Desktop fallback check requires Protocol Labs' signature.
+- `stage-release.ps1` writes the release line, checks all three copies of the public key, and
+  scans the scripts with Defender before signing.
+
 ## 0.3.3-win.155 — proven node identity, signed updates, existing installs (setup 2.45.0)
 
 The four items left open by the win.154 review.

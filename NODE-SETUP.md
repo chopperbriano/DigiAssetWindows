@@ -154,8 +154,16 @@ DigiByte Core and the DigiAsset binaries and refreshes the helper scripts.
 powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\update-binaries.ps1
 ```
 
-It downloads the latest release, checks its SHA256, stops the node cleanly, swaps
-the binaries and the web console in, and restarts it.
+It downloads the latest release, checks its signature and SHA256, stops the node
+cleanly, swaps the binaries and the web console in, and restarts it. It never installs
+a release older than the one already installed.
+
+**What only administrators can change** (since setup 2.46): the node's user can write
+its database, logs and `config.cfg` in `C:\DigiAssetWindows`, and DigiByte's data in
+`C:\DigiByte\Data`, but not what the SYSTEM maintenance task runs or trusts - the exes
+and scripts, `C:\DigiAssetWindows\maintenance\` (the copy of the setup script the tasks
+run, and its download folder), `state\`, `web\`, and DigiByte's program files. The first
+maintenance run after the update applies this by itself.
 
 **Repair or update everything** (DigiByte Core, IPFS Desktop, config defaults,
 start-up tasks): re-run the one-line install. It keeps your config, payout address

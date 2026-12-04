@@ -18,6 +18,7 @@
 #include <curl/curl.h>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 namespace CurlHandler {
@@ -29,14 +30,16 @@ namespace CurlHandler {
     void abortAllTransfers(bool abort);
 
     // Performs a blocking HTTP GET and returns the full response body.
-    // timeout is in milliseconds (0 = no timeout). Throws exceptionTimeout on
-    // timeout, std::runtime_error on other transport errors.
-    std::string get(const std::string& url, unsigned int timeout = 0);
+    // timeout is in milliseconds (0 = no timeout). maxBytes caps the body (0 = no
+    // cap): a response that grows past it is abandoned and exceptionTooLarge thrown,
+    // so a misbehaving server can't make us buffer an unbounded amount of memory.
+    // Throws exceptionTimeout on timeout, std::runtime_error on other transport errors.
+    std::string get(const std::string& url, unsigned int timeout = 0, size_t maxBytes = 0);
     // Performs a blocking application/x-www-form-urlencoded HTTP POST built from
     // the key/value pairs in data, returning the full response body.
-    // timeout is in milliseconds (0 = no timeout). Throws exceptionTimeout on
-    // timeout, std::runtime_error on other transport errors.
-    std::string post(const std::string& url, const std::map<std::string, std::string>& data = {}, unsigned int timeout = 0);
+    // timeout is in milliseconds (0 = no timeout), maxBytes as for get(). Throws
+    // exceptionTimeout on timeout, std::runtime_error on other transport errors.
+    std::string post(const std::string& url, const std::map<std::string, std::string>& data = {}, unsigned int timeout = 0, size_t maxBytes = 0);
     // Raw JSON POST. Returns the HTTP status code via statusCode, body via responseBody.
     // Throws on transport/network errors only; non-2xx is NOT an exception.
     long postJson(const std::string& url, const std::string& body, std::string& responseBody, unsigned int timeout = 0);
@@ -70,6 +73,15 @@ namespace CurlHandler {
         const char* what() const noexcept override {
             return "request timed out";
         }
+    };
+
+    // Thrown by get()/post() when the response body is larger than the maxBytes the
+    // caller allowed. A runtime_error, so a catch(std::exception&) that treats any
+    // failure as "request failed" still handles it.
+    class exceptionTooLarge : public std::runtime_error {
+    public:
+        explicit exceptionTooLarge(size_t maxBytes)
+            : std::runtime_error("response larger than " + std::to_string(maxBytes) + " bytes") {}
     };
 
 }; // namespace CurlHandler

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Thread-safe sqlite wrapper holding all durable pool-server state: the
@@ -57,16 +58,30 @@ public:
     bool nodeExists(const std::string& peerId);
 
     // Dial-back verification state. The PoolVerifier thread calls these
-    // after each probe attempt.
+    // after each probe attempt. Both stamp lastVerifyAttempt.
     //   recordVerifySuccess: bumps lastVerifyOk, resets verifyFails to 0
     //   recordVerifyFailure: increments verifyFails (lastVerifyOk unchanged)
     void recordVerifySuccess(const std::string& peerId);
     void recordVerifyFailure(const std::string& peerId);
 
-    // Returns up to `limit` peerIds the verifier should probe next,
-    // ordered by lastVerifyOk ascending (least-recently-verified first).
+    // Returns up to `limit` peerIds the verifier should probe next, ordered by
+    // lastVerifyAttempt ascending (least-recently-PROBED first), so a row that
+    // keeps failing goes to the back of the queue instead of being picked again
+    // every round. A row with VERIFY_FAILS_BACKOFF or more consecutive failures
+    // is probed at most every VERIFY_BACKOFF_SECONDS.
     // Used by PoolVerifier to pick work each iteration.
     std::vector<std::string> getPeerIdsForVerification(unsigned int limit);
+    static const int VERIFY_FAILS_BACKOFF = 3;
+    static const int64_t VERIFY_BACKOFF_SECONDS = 3 * 60 * 60;
+
+    // Housekeeping: drop storage challenges closed (or issued) more than 30
+    // days ago and node rows not seen for NODE_PRUNE_DAYS. Payouts are a split
+    // of each period's budget among the nodes eligible at that moment (seen in
+    // 7 days), so a node row holds no balance and a 180-day-gone one can't be
+    // owed anything; the payouts ledger is keyed by address and never pruned.
+    // Returns {challenges removed, nodes removed}.
+    std::pair<unsigned int, unsigned int> pruneStale();
+    static const int64_t NODE_PRUNE_DAYS = 180;
 
     // Counts for the dashboard Verified: row.
     unsigned int countVerifiedSince(int64_t unixSeconds);
@@ -178,6 +193,13 @@ public:
     // standing (see PeerIdent::payableRows).
     std::vector<StoragePlan::Node> getPlanNodes();
     std::vector<StoragePlan::Cid> getPlanCids();
+    // The same two, at most PLAN_CACHE_SECONDS old. For the keepalive path,
+    // which needs the plan for every challenge it issues and must not rebuild
+    // it (a full scan of nodes and permanent_assets) per request. Payouts use
+    // the uncached versions.
+    std::vector<StoragePlan::Node> getPlanNodesCached();
+    std::vector<StoragePlan::Cid> getPlanCidsCached();
+    static const int64_t PLAN_CACHE_SECONDS = 60;
     std::vector<std::string> getCidsMissingSize(unsigned int limit);
     void setCidSize(const std::string& cid, int64_t sizeBytes);
 
@@ -261,8 +283,16 @@ public:
     std::string getConfig(const std::string& key, const std::string& defaultValue = "");
 
     // ---- Identity proof (POST /identity) ----
-    // Has this libp2p id been proven by a node presenting this secret?
+    // Has this libp2p id been proven by a node presenting this secret, on a row
+    // seen inside PeerIdent::OWNER_WINDOW_SECONDS? The same rows payouts look
+    // at, so a node whose proof aged out with its rows is asked to prove again.
     bool identityProven(const std::string& id, const std::string& secret);
+    // May a node presenting `secret` be handed a nonce for this id? Yes if the
+    // secret holds a row of the id, or nobody has PROVEN the id (an unowned id,
+    // a legacy owner, or an unproven squatter the real node must be able to
+    // take the id back from). No when another secret has proven it: nonces for
+    // it can only be wasted, and asking for them is how the map was flushed.
+    bool identityNonceAllowed(const std::string& id, const std::string& secret);
     // A node proved (by signing the pool's nonce with its IPFS key) that it IS
     // this libp2p id. Its exact row is created or taken over with `secret` and
     // `payoutAddress`, and every other row of the id held by `secret` or by
@@ -271,10 +301,15 @@ public:
     void claimIdentity(const std::string& peerId, const std::string& payoutAddress,
                        const std::string& secret, const std::string& oldSecret,
                        const std::string& observedIp);
-    // Payouts require a proven identity, except for nodes registered before the
-    // pool first required it, which get PeerIdent::ProofRule::GRACE_SECONDS to
-    // update. The first call records that start date in pool_config.
-    void setRequireIdentity(bool require);
+    // enabled: the pool hands out nonces and accepts proofs (poolidentity=1).
+    // While it is, a legacy row with no secret no longer adopts the first secret
+    // it sees or takes a payout-address change; only a proof binds it.
+    // require: payouts require a proven identity (poolrequireidentity=1), except
+    // for nodes registered before the pool first required it, which get
+    // PeerIdent::ProofRule::GRACE_SECONDS to update. That start date is stored in
+    // pool_config (identitySince) only while proof is required, and cleared when
+    // it is not, so turning the requirement back on starts a fresh grace period.
+    void setIdentityMode(bool enabled, bool require);
     int64_t identitySince() const { return _proof.since; }
     unsigned int countProvenIdentities();
 
@@ -282,8 +317,19 @@ private:
     sqlite3* _db = nullptr;
     std::mutex _mutex;
     PeerIdent::ProofRule _proof;
+    bool _identityEnabled = false;
     void exec(const char* sql);
     void buildSchema();
+    // Rows of one libp2p id (by the indexed ident column). Caller holds _mutex.
+    std::vector<PeerIdent::Row> rowsOfIdent(const std::string& id, int64_t seenSince);
+
+    // getPlanNodesCached/getPlanCidsCached state, under its own lock so a
+    // rebuild never runs while holding _mutex twice.
+    std::mutex _planCacheMutex;
+    std::vector<StoragePlan::Node> _planNodesCache;
+    std::vector<StoragePlan::Cid> _planCidsCache;
+    int64_t _planNodesAt = 0;
+    int64_t _planCidsAt = 0;
 };
 
 #endif // DIGIASSET_POOL_DATABASE_H

@@ -36,6 +36,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -347,15 +348,35 @@ int main(int /*argc*/, char** /*argv*/) {
 
         // Identity proof (POST /identity, PeerIdent.h). On unless poolidentity=0.
         // With poolrequireidentity=1 (default) only nodes that proved they hold
-        // their IPFS key are paid; nodes registered before this pool first asked
-        // for proof keep being paid for 30 days while they update.
+        // their IPFS key are paid; nodes registered before the requirement was
+        // turned on keep being paid for 30 days while they update. The clock
+        // starts the first time the pool runs with both on, and restarts if the
+        // requirement is turned off and on again.
         {
             bool identity = readConfigInt(cfg, "poolidentity", 1) != 0;
             bool require = identity && readConfigInt(cfg, "poolrequireidentity", 1) != 0;
             server->setIdentityApi(identity ? ipfsApi : "");
-            db->setRequireIdentity(require);
-            std::cout << "  identity proof: " << (identity ? "ON" : "off (poolidentity=0)")
-                      << (require ? ", required for payouts (nodes registered before it was turned on have 30 days)" : "")
+            db->setIdentityMode(identity, require);
+            std::string requirement;
+            if (require) {
+                auto day = [](int64_t t) {
+                    time_t tt = (time_t) t;
+                    struct tm g {};
+                    gmtime_s(&g, &tt);
+                    char buf[16];
+                    strftime(buf, sizeof(buf), "%Y-%m-%d", &g);
+                    return std::string(buf);
+                };
+                int64_t since = db->identitySince();
+                int64_t graceEnd = since + PeerIdent::ProofRule::GRACE_SECONDS;
+                int64_t now = (int64_t) time(nullptr);
+                requirement = ", required for payouts since " + day(since) +
+                              (now < graceEnd ? " (nodes registered before then are paid unproven until " + day(graceEnd) + ")"
+                                              : " (grace period over: unproven nodes are not paid)");
+            } else if (identity) {
+                requirement = ", not required for payouts (poolrequireidentity=0)";
+            }
+            std::cout << "  identity proof: " << (identity ? "ON" : "off (poolidentity=0)") << requirement
                       << "  proven so far: " << db->countProvenIdentities() << "\n";
         }
 

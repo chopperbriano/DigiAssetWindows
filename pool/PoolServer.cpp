@@ -404,14 +404,26 @@ namespace {
     std::string buildResponse(int status,
                               const std::string& contentType,
                               const std::string& body) {
-        const char* reason = "OK";
+        const char* reason;
         switch (status) {
             case 200: reason = "OK"; break;
+            case 201: reason = "Created"; break;
+            case 202: reason = "Accepted"; break;
+            case 204: reason = "No Content"; break;
             case 400: reason = "Bad Request"; break;
+            case 401: reason = "Unauthorized"; break;
+            case 403: reason = "Forbidden"; break;
             case 404: reason = "Not Found"; break;
             case 405: reason = "Method Not Allowed"; break;
+            case 409: reason = "Conflict"; break;
+            case 413: reason = "Payload Too Large"; break;
+            case 429: reason = "Too Many Requests"; break;
             case 500: reason = "Internal Server Error"; break;
-            default:  reason = "OK"; break;
+            case 502: reason = "Bad Gateway"; break;
+            case 503: reason = "Service Unavailable"; break;
+            default:
+                reason = status < 300 ? "OK" : status < 400 ? "Redirect" : status < 500 ? "Client Error" : "Server Error";
+                break;
         }
         std::ostringstream out;
         out << "HTTP/1.1 " << status << " " << reason << "\r\n"
@@ -596,12 +608,13 @@ void PoolServer::handleConnection(boost::asio::ip::tcp::socket socket, uint64_t 
             if (clPos != std::string::npos) {
                 clPos += strlen("content-length:");
                 while (clPos < lc.size() && std::isspace((unsigned char) lc[clPos])) clPos++;
+                // The header block is cut before its final "\r\n", so the last header
+                // ends at the end of the string rather than at a "\r\n".
                 size_t clEnd = lc.find("\r\n", clPos);
-                if (clEnd != std::string::npos) {
-                    try {
-                        contentLength = (size_t) std::stoul(lc.substr(clPos, clEnd - clPos));
-                    } catch (...) {}
-                }
+                if (clEnd == std::string::npos) clEnd = lc.size();
+                try {
+                    contentLength = (size_t) std::stoul(lc.substr(clPos, clEnd - clPos));
+                } catch (...) {}
             }
         }
 
@@ -637,12 +650,18 @@ void PoolServer::handleConnection(boost::asio::ip::tcp::socket socket, uint64_t 
             if (!pec) socketPeer = rep.address().to_string();
         }
         std::string clientIp = resolveClientIp(headers, socketPeer);
+        // From the pool box itself, not relayed by Caddy (which always adds
+        // X-Forwarded-For): the pool box's own node on its loopback psp URL.
+        bool localRequest = (socketPeer.rfind("127.", 0) == 0 || socketPeer == "::1") &&
+                            getHeaderValue(headers, "X-Forwarded-For").empty() &&
+                            getHeaderValue(headers, "X-Real-IP").empty() &&
+                            getHeaderValue(headers, "Forwarded").empty();
 
         // Dispatch.
         int status = 200;
         std::string contentType = "application/json; charset=utf-8";
         std::string responseBody;
-        handleRequest(method, path, body, clientIp, status, contentType, responseBody);
+        handleRequest(method, path, body, clientIp, localRequest, status, contentType, responseBody);
 
         std::string raw = buildResponse(status, contentType, responseBody);
         boost::asio::write(socket, boost::asio::buffer(raw));
@@ -662,6 +681,7 @@ void PoolServer::handleRequest(const std::string& method,
                                const std::string& path,
                                const std::string& body,
                                const std::string& clientIp,
+                               bool localRequest,
                                int& outStatus,
                                std::string& outContentType,
                                std::string& outBody) {
@@ -676,19 +696,19 @@ void PoolServer::handleRequest(const std::string& method,
 
     // --- POST /keepalive ---------------------------------------------------
     if (method == "POST" && path == "/keepalive") {
-        handleKeepalive(body, clientIp, outBody);
+        handleKeepalive(body, clientIp, localRequest, outBody);
         return;
     }
 
     // --- POST /list/<floor>.json -------------------------------------------
     if (method == "POST" && path.rfind("/list/", 0) == 0) {
-        handleList(path, body, clientIp, outStatus, outBody);
+        handleList(path, body, clientIp, localRequest, outStatus, outBody);
         return;
     }
 
     // --- POST /identity (a node proving it holds its IPFS key) ------------
     if (method == "POST" && path == "/identity") {
-        handleIdentity(body, clientIp, outStatus, outBody);
+        handleIdentity(body, clientIp, localRequest, outStatus, outBody);
         return;
     }
 
@@ -1778,7 +1798,7 @@ void PoolServer::handlePermanentRemove(const std::string& body, int& outStatus, 
 // same reply, as a "challenge" field beside the sentinel. Older clients look
 // only for the sentinel text, so they are unaffected; a client that knows the
 // field answers it on POST /proof. See StoragePlan.h.
-void PoolServer::handleKeepalive(const std::string& body, const std::string& clientIp, std::string& outBody) {
+void PoolServer::handleKeepalive(const std::string& body, const std::string& clientIp, bool localRequest, std::string& outBody) {
     // The C++ client posts form-encoded: address=...&peerId=...&visible=v&secret=...
     auto form = parseFormBody(body);
     auto addrIt = form.find("address");
@@ -1789,15 +1809,19 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
         try {
             auto secIt = form.find("secret");
             std::string secret = (secIt != form.end()) ? secIt->second : "";
-            if (registerNode(peerIt->second, addrIt->second, secret, clientIp) &&
+            if (registerNode(peerIt->second, addrIt->second, secret, clientIp, localRequest) &&
                 _db.nodeSecretMatches(peerIt->second, secret))
                 challenge = challengeFor(peerIt->second);
             // Not proven yet (or refused because someone else claimed this id
-            // first): offer a nonce, so the real node can prove itself.
+            // first): offer a nonce, so the real node can prove itself. Not
+            // for an id another secret has already proven (see
+            // identityNonceAllowed), nor for an address it may not register.
             std::string id = PeerIdent::extractPeerId(peerIt->second);
-            if (!_identityApi.empty() && !secret.empty() && PeerIdent::isValidRegistration(peerIt->second) &&
-                !_db.identityProven(id, secret))
-                identityNonce = identityNonceFor(id, secret);
+            if (!_identityApi.empty() && !secret.empty() && secret.size() <= 128 &&
+                PeerIdent::isValidRegistration(peerIt->second) &&
+                !refusedAddress(peerIt->second, localRequest) &&
+                !_db.identityProven(id, secret) && _db.identityNonceAllowed(id, secret))
+                identityNonce = identityNonceFor(id, secret, clientIp);
         } catch (...) {}
     }
     // Match mctrivia's server response exactly — existing clients parse it
@@ -1808,8 +1832,61 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
     outBody += "}";
 }
 
+bool PoolServer::refusedAddress(const std::string& peerId, bool localRequest) {
+    // The pool box's own node may advertise a loopback/LAN address (when its
+    // public-IP lookup fails it falls back to whatever kubo lists); the
+    // verifier never dials that one, it recognises its own kubo's id.
+    return !localRequest && PeerIdent::advertisesPrivateAddress(peerId);
+}
+
+bool PoolServer::admitNewRow(const std::string& clientIp) {
+    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch()).count();
+    std::string key = PeerIdent::rateLimitKey(clientIp);
+    std::lock_guard<std::mutex> lk(_regMutex);
+    if (_newRowsByIp.size() >= MAX_TRACKED_IPS && !_newRowsByIp.count(key)) {
+        // Memory bound. Forget addresses whose last new row is over a day old
+        // (their limit has lapsed anyway); if that frees too little, the ones
+        // idle longest. Clearing the whole map used to reset every limit,
+        // which a script could trigger on purpose.
+        std::vector<std::pair<int64_t, std::string>> idle;
+        for (auto it = _newRowsByIp.begin(); it != _newRowsByIp.end();) {
+            int64_t last = it->second.empty() ? 0 : it->second.back();
+            if (last < now - 86400) { it = _newRowsByIp.erase(it); continue; }
+            idle.emplace_back(last, it->first);
+            ++it;
+        }
+        if (_newRowsByIp.size() >= MAX_TRACKED_IPS) {
+            size_t drop = _newRowsByIp.size() - MAX_TRACKED_IPS * 9 / 10;
+            std::nth_element(idle.begin(), idle.begin() + drop, idle.end());
+            for (size_t i = 0; i < drop; i++) _newRowsByIp.erase(idle[i].second);
+        }
+    }
+    auto& times = _newRowsByIp[key];
+    times.erase(std::remove_if(times.begin(), times.end(), [now](int64_t t) { return t < now - 86400; }), times.end());
+    if (times.size() >= NEW_ROWS_PER_IP_PER_DAY || _db.countNodesSeenSince(now - 7 * 86400) >= MAX_NODE_ROWS) {
+        // Throttled under _regMutex, with a count of what was skipped so a flood
+        // still shows up in the log.
+        static int64_t lastWarn = 0;
+        static unsigned int suppressed = 0;
+        if (now - lastWarn > 300) {
+            std::string tail = suppressed ? " (" + std::to_string(suppressed) + " more like this in the last 5 min not logged)" : "";
+            lastWarn = now;
+            suppressed = 0;
+            PoolLog::line("WARNING: new node registration refused from " + clientIp +
+                          " (more than " + std::to_string(NEW_ROWS_PER_IP_PER_DAY) +
+                          " new registrations a day from one address, or the node table is full)" + tail);
+        } else {
+            suppressed++;
+        }
+        return false;
+    }
+    times.push_back(now);
+    return true;
+}
+
 bool PoolServer::registerNode(const std::string& peerId, const std::string& payout,
-                              const std::string& secret, const std::string& clientIp) {
+                              const std::string& secret, const std::string& clientIp, bool localRequest) {
     if (!PeerIdent::isValidRegistration(peerId) || !PeerIdent::isPlausiblePayoutAddress(payout) ||
         secret.size() > 128)
         return false;
@@ -1818,29 +1895,19 @@ bool PoolServer::registerNode(const std::string& peerId, const std::string& payo
     // they can be made. Keepalives from known rows never touch the limit.
     bool allowNew = true;
     if (!_db.nodeExists(peerId)) {
-        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch()).count();
-        std::lock_guard<std::mutex> lk(_regMutex);
-        if (_newRowsByIp.size() > 10000) _newRowsByIp.clear();   // memory bound; limits reset
-        auto& times = _newRowsByIp[clientIp];
-        times.erase(std::remove_if(times.begin(), times.end(), [now](int64_t t) { return t < now - 86400; }), times.end());
-        if (times.size() >= NEW_ROWS_PER_IP_PER_DAY || _db.countNodesSeenSince(now - 7 * 86400) >= MAX_NODE_ROWS) {
-            allowNew = false;
-        } else {
-            times.push_back(now);
+        if (refusedAddress(peerId, localRequest)) {
+            static std::atomic<int64_t> lastWarn{0};
+            int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch()).count();
+            int64_t prev = lastWarn.load();
+            if (now - prev > 300 && lastWarn.compare_exchange_strong(prev, now))
+                PoolLog::line("WARNING: refused registration " + peerId + " from " + clientIp +
+                              " - it names a private/loopback address the pool can't (and won't) dial");
+            return false;
         }
+        allowNew = admitNewRow(clientIp);
     }
     auto r = _db.upsertNode(peerId, payout, secret, clientIp, allowNew);
-    if (r == PoolDatabase::Upsert::Limited) {
-        static std::atomic<int64_t> lastWarn{0};
-        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch()).count();
-        int64_t prev = lastWarn.load();
-        if (now - prev > 300 && lastWarn.compare_exchange_strong(prev, now))
-            PoolLog::line("WARNING: new node registration refused from " + clientIp +
-                          " (more than " + std::to_string(NEW_ROWS_PER_IP_PER_DAY) +
-                          " new registrations a day from one address, or the node table is full)");
-    }
     return r == PoolDatabase::Upsert::Inserted || r == PoolDatabase::Upsert::Updated;
 }
 
@@ -1852,22 +1919,45 @@ namespace {
     }
 }
 
-std::string PoolServer::identityNonceFor(const std::string& id, const std::string& secret) {
+void PoolServer::eraseNonce(std::map<std::string, IdentityNonce>::iterator it) {
+    _nonceOrder.erase({it->second.issuedAt, it->first});
+    auto c = _noncesPerIp.find(it->second.ipKey);
+    if (c != _noncesPerIp.end() && --c->second == 0) _noncesPerIp.erase(c);
+    _identityNonces.erase(it);
+}
+
+std::string PoolServer::identityNonceFor(const std::string& id, const std::string& secret, const std::string& clientIp) {
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
     std::string key = id + "|" + sha256Hex(secret);
+    std::string ipKey = PeerIdent::rateLimitKey(clientIp);
     std::lock_guard<std::mutex> lk(_identityMutex);
+    // Expired nonces go first, oldest at the front of _nonceOrder.
+    while (!_nonceOrder.empty() && now - _nonceOrder.begin()->first > NONCE_LIFE_SECONDS) {
+        auto it = _identityNonces.find(_nonceOrder.begin()->second);
+        if (it == _identityNonces.end()) _nonceOrder.erase(_nonceOrder.begin());
+        else eraseNonce(it);
+    }
     auto it = _identityNonces.find(key);
-    if (it != _identityNonces.end() && now - it->second.issuedAt < 600) return it->second.nonce;   // reuse while fresh
-    if (_identityNonces.size() > 20000) {
-        for (auto e = _identityNonces.begin(); e != _identityNonces.end();)
-            e = (now - e->second.issuedAt > 900) ? _identityNonces.erase(e) : std::next(e);
-        if (_identityNonces.size() > 20000) _identityNonces.clear();
+    if (it != _identityNonces.end()) {
+        if (now - it->second.issuedAt < 600) return it->second.nonce;   // reuse while fresh
+        eraseNonce(it);
+    }
+    // One address may hold only so many at once; past that it waits for its
+    // own to expire rather than pushing out anyone else's.
+    auto c = _noncesPerIp.find(ipKey);
+    if (c != _noncesPerIp.end() && c->second >= NONCES_PER_IP) return "";
+    while (_identityNonces.size() >= MAX_IDENTITY_NONCES && !_nonceOrder.empty()) {
+        auto old = _identityNonces.find(_nonceOrder.begin()->second);
+        if (old == _identityNonces.end()) _nonceOrder.erase(_nonceOrder.begin());
+        else eraseNonce(old);
     }
     std::random_device rd;
     char buf[33];
     snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", rd(), rd(), rd(), rd());
-    _identityNonces[key] = {buf, now};
+    _identityNonces[key] = {buf, now, ipKey};
+    _nonceOrder.insert({now, key});
+    _noncesPerIp[ipKey]++;
     return buf;
 }
 
@@ -1877,7 +1967,8 @@ std::string PoolServer::identityNonceFor(const std::string& id, const std::strin
 // The signature is over PeerIdent::identityMessage(nonce, sha256(secret)) with
 // the node's libp2p key. Checked by the pool's own kubo (key/verify), which
 // takes the public key from the peer id itself, so nothing else is trusted.
-void PoolServer::handleIdentity(const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody) {
+void PoolServer::handleIdentity(const std::string& body, const std::string& clientIp, bool localRequest,
+                                int& outStatus, std::string& outBody) {
     auto form = parseFormBody(body);
     auto field = [&](const char* k) { auto it = form.find(k); return it == form.end() ? std::string() : it->second; };
     std::string peerId = field("peerId"), address = field("address"), secret = field("secret");
@@ -1895,26 +1986,37 @@ void PoolServer::handleIdentity(const std::string& body, const std::string& clie
         outBody = "{\"ok\":false,\"error\":\"malformed proof (a secret of 16+ characters is required)\"}";
         return;
     }
+    // A proof can create a row, so it is held to registration's rules: no
+    // LAN/loopback multiaddr from outside the box, and the new-row limits.
+    // Taking over the exact row that already exists makes nothing new.
+    bool exists = _db.nodeExists(peerId);
+    if (!exists && refusedAddress(peerId, localRequest)) {
+        outStatus = 400;
+        outBody = "{\"ok\":false,\"error\":\"that address is on a private network - register the node's public address\"}";
+        return;
+    }
     std::string id = PeerIdent::extractPeerId(peerId);
     std::string secretHash = sha256Hex(secret);
+    // The nonce was issued to the secret that registered (the OLD one when the
+    // node is moving to a new secret), so look under both. It is only used up
+    // once kubo gives a verdict on the signature: a pool-side failure (its own
+    // IPFS down) leaves it for the node to try again.
+    std::string nonceKey;
     {
-        // The nonce was issued to the secret that registered (the OLD one when
-        // the node is moving to a new secret), so look under both.
         int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                           std::chrono::system_clock::now().time_since_epoch()).count();
         std::lock_guard<std::mutex> lk(_identityMutex);
-        bool found = false;
         for (const std::string& s: {secret, oldSecret}) {
             if (s.empty()) continue;
-            auto it = _identityNonces.find(id + "|" + sha256Hex(s));
-            if (it != _identityNonces.end() && now - it->second.issuedAt <= 900 &&
+            std::string k = id + "|" + sha256Hex(s);
+            auto it = _identityNonces.find(k);
+            if (it != _identityNonces.end() && now - it->second.issuedAt <= NONCE_LIFE_SECONDS &&
                 PeerIdent::constTimeEquals(it->second.nonce, nonce)) {
-                _identityNonces.erase(it);   // one use
-                found = true;
+                nonceKey = k;
                 break;
             }
         }
-        if (!found) {
+        if (nonceKey.empty()) {
             outBody = "{\"ok\":false,\"error\":\"unknown or expired nonce - it comes with the keepalive reply\"}";
             return;
         }
@@ -1929,11 +2031,35 @@ void PoolServer::handleIdentity(const std::string& body, const std::string& clie
         PoolLog::line(std::string("WARNING: identity check for ") + id + " failed: pool IPFS unreachable (" + e.what() + ")");
         return;
     }
+    if (reply.find("\"SignatureValid\":") == std::string::npos) {
+        // No verdict: kubo answered with an error (an old kubo without
+        // key/verify, or a key it couldn't parse). Not the node's fault.
+        outStatus = 503;
+        outBody = "{\"ok\":false,\"error\":\"the pool's IPFS could not check the signature\"}";
+        PoolLog::line("WARNING: identity check for " + id + " got no verdict from the pool's IPFS: " + reply.substr(0, 200));
+        return;
+    }
+    // A verdict: the nonce is spent either way. Whoever removes it first is the
+    // one request that may act on it.
+    {
+        std::lock_guard<std::mutex> lk(_identityMutex);
+        auto it = _identityNonces.find(nonceKey);
+        if (it == _identityNonces.end() || !PeerIdent::constTimeEquals(it->second.nonce, nonce)) {
+            outBody = "{\"ok\":false,\"error\":\"unknown or expired nonce - it comes with the keepalive reply\"}";
+            return;
+        }
+        eraseNonce(it);
+    }
     bool valid = reply.find("\"SignatureValid\":true") != std::string::npos &&
                  reply.find("\"Id\":\"" + id + "\"") != std::string::npos;
     if (!valid) {
         outBody = "{\"ok\":false,\"error\":\"signature does not match this IPFS id\"}";
         PoolLog::line("WARNING: identity proof for " + id + " from " + clientIp + " failed - signature does not match");
+        return;
+    }
+    if (!exists && !_db.nodeExists(peerId) && !admitNewRow(clientIp)) {
+        outStatus = 429;
+        outBody = "{\"ok\":false,\"error\":\"too many new registrations from this address today, or the pool is full\"}";
         return;
     }
     _db.claimIdentity(peerId, address, secret, oldSecret, clientIp);
@@ -1949,8 +2075,8 @@ std::string PoolServer::challengeFor(const std::string& peerId) {
     if (_challengeIpfsApi.empty()) return "";
     PoolDatabase::Challenge c;
     if (!_db.getOpenChallenge(peerId, c)) {
-        auto cids = _db.getPlanCids();
-        auto paid = StoragePlan::paidSet(_db.getPlanNodes(), _plan);
+        auto cids = _db.getPlanCidsCached();
+        auto paid = StoragePlan::paidSet(_db.getPlanNodesCached(), _plan);
         std::vector<const StoragePlan::Cid*> assigned, any;
         for (const auto& x: cids) {
             if (x.sizeBytes <= 0 || !KuboClient::safeCid(x.cid)) continue;
@@ -2026,14 +2152,15 @@ void PoolServer::handleProof(const std::string& body, int& outStatus, std::strin
 // from the JSON body and upsert the node (with clientIp). Replies with an
 // empty changes block plus payoutsEnabled/phase flags so new-format clients
 // can show the pool's payout status while legacy clients still see a 200 OK.
-void PoolServer::handleList(const std::string& path, const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody) {
+void PoolServer::handleList(const std::string& path, const std::string& body, const std::string& clientIp, bool localRequest,
+                            int& outStatus, std::string& outBody) {
     // Body is JSON: {"height":N,"version":V,"show":bool,"peerId":"...","payout":"..."}
     std::string peerId = jsonField(body, "peerId");
     std::string payout = jsonField(body, "payout");
     std::string secret = jsonField(body, "secret");
     if (!peerId.empty() && !payout.empty()) {
         try {
-            registerNode(peerId, payout, secret, clientIp);
+            registerNode(peerId, payout, secret, clientIp, localRequest);
         } catch (...) {}
     }
 

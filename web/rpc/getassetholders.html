@@ -8,14 +8,16 @@
 <body>
 <div class="document" id="getassetholders">
 <h1 class="title">getassetholders</h1>
-<p><tt class="docutils literal">getassetholders assetIndex|assetId</tt></p>
-<p>Returns an object listing every address currently holding the given DigiAsset together with the quantity each address holds.</p>
+<p><tt class="docutils literal">getassetholders assetIndex|assetId ( limit offset )</tt></p>
+<p>Returns an object listing every address currently holding the given DigiAsset together with the quantity each address holds, in address order. At most 10000 holders are returned unless a limit is given; page through larger assets with offset. DigiByte itself (assetIndex 1) is not supported.</p>
 <div class="section" id="arguments">
 <h1>Arguments</h1>
 <table border="1" class="docutils">
 <thead valign="bottom"><tr><th class="head">#</th><th class="head">Name</th><th class="head">Type</th><th class="head">Required</th><th class="head">Description</th></tr></thead>
 <tbody valign="top">
 <tr><td>1</td><td>assetIndex / assetId</td><td>numeric or string</td><td>required</td><td>A numeric assetIndex or a string assetId identifying the asset.</td></tr>
+<tr><td>2</td><td>limit</td><td>numeric</td><td>optional</td><td>The most holders to return (default 10000). 0 returns them all.</td></tr>
+<tr><td>3</td><td>offset</td><td>numeric</td><td>optional</td><td>The number of holders to skip first (default 0).</td></tr>
 </tbody>
 </table>
 </div>
@@ -32,10 +34,11 @@
 <div class="section" id="examples">
 <h1>Examples</h1>
 <pre class="literal-block">
-DigiAssetWindows-cli.exe getassetholders 1
+DigiAssetWindows-cli.exe getassetholders 2
+DigiAssetWindows-cli.exe getassetholders 2 100 200
 </pre>
 <pre class="literal-block">
-curl --user myusername --data-binary '{"jsonrpc": "1.0", "id": "curltest", "method": "getassetholders", "params": [1]}' -H 'content-type: text/plain;' http://127.0.0.1:14024/
+curl --user myusername --data-binary '{"jsonrpc": "1.0", "id": "curltest", "method": "getassetholders", "params": [2, 100, 0]}' -H 'content-type: text/plain;' http://127.0.0.1:14024/
 </pre>
 </div>
 </div>

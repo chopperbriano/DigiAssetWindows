@@ -985,6 +985,9 @@ Value DigiAsset::toJSON(bool simplified, bool ignoreIPFS) const {
             }
         } catch (const IPFS::exception& e) {
             result["ipfs"] = "Metadata could not be found";
+        } catch (const std::exception& e) {
+            //an HTTP-level failure from the IPFS daemon - the asset's other data still stands
+            result["ipfs"] = "Metadata could not be found";
         }
     }
 

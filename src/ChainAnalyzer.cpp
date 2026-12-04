@@ -789,6 +789,9 @@ void ChainAnalyzer::phaseSync() {
         //determine sync mode
         _state = 0 - blockData.confirmations;
         bool bulkSync = (_state < -110);
+        //bulk sync skips the cache invalidation below, so the rpc cache must not hold anything
+        //meanwhile - an answer cached now would be served long after the chain moved on
+        AppMain::GetInstance()->getRpcCache()->setBulkSync(bulkSync);
         bool needsAssetProcessing = (shouldStoreNonAssetUTXO() || (_height >= 8432316));
         if (!_showAllBlockSyncTime && (_height % 100 == 0)) fastMode = bulkSync;
 
@@ -816,10 +819,23 @@ void ChainAnalyzer::phaseSync() {
 
         //process each tx in block
         if (needsAssetProcessing) {
+            _changedAddresses.clear(); //anything left by a block that threw part way
             db->startTransaction();
             for (string& tx: blockData.tx)
                 processTX(tx, blockData.height);
             db->endTransaction();
+
+            //invalidate rpc caches for every address the block changed, in one pass and only
+            //once the block is committed (processTX collects them; empty during bulk sync)
+            if (!_changedAddresses.empty()) {
+                auto clearStart = chrono::steady_clock::now();
+                std::sort(_changedAddresses.begin(), _changedAddresses.end());
+                _changedAddresses.erase(std::unique(_changedAddresses.begin(), _changedAddresses.end()), _changedAddresses.end());
+                AppMain::GetInstance()->getRpcCache()->addressesChanged(_changedAddresses);
+                _changedAddresses.clear();
+                _clearAddressCacheRunTime += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - clearStart).count();
+                _clearAddressCacheRunCount++;
+            }
         }
 
         if (!fastMode) {
@@ -863,7 +879,8 @@ void ChainAnalyzer::phaseSync() {
             ss.str(""); ss.clear();
         }
 
-        //clear invalid RPC cached (skip during bulk sync — nobody is querying)
+        //clear invalid RPC cached (skip during bulk sync - the cache holds nothing then, see
+        //setBulkSync above)
         if (!bulkSync) {
             AppMain::GetInstance()->getRpcCache()->newBlockAdded();
         }
@@ -890,6 +907,9 @@ void ChainAnalyzer::phaseSync() {
                 Log::GetInstance()->addMessage(
                     "Sync complete - durable write mode restored (verifydatabasewrite=1)", Log::INFO);
             }
+            // Same moment, whatever the durability setting: give back the bulk-sync page
+            // cache and mmap. No-op after the first time.
+            if (!db->performanceIndexesPending()) db->useSteadyStateMemory();
             _state = SYNCED;
             totalProcessed = 0;
             chrono::milliseconds dura(500);
@@ -1113,8 +1133,9 @@ void ChainAnalyzer::restart() {
  * Processes a single transaction by id at the given height: parses it (as a
  * DigiByteTransaction, which decodes any DigiAsset payload and, when configured,
  * drops non-asset UTXOs), writes it to the database, and — outside of bulk sync
- * — invalidates the RPC cache for every input/output address it touched. Also
- * accumulates the profiling timers for parse, save, and cache-clear.
+ * — adds every input/output address it touched to _changedAddresses, which
+ * phaseSync invalidates in the RPC cache once the block commits. Also
+ * accumulates the profiling timers for parse and save.
  */
 void ChainAnalyzer::processTX(const string& txid, unsigned int height) {
     //get raw transaction
@@ -1131,9 +1152,8 @@ void ChainAnalyzer::processTX(const string& txid, unsigned int height) {
     _saveTransactionRunTime += std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
     _saveTransactionRunCount++;
 
-    //invalidate rpc caches for changed addresses (skip during bulk sync)
+    //note the changed addresses for the rpc cache, and send events (skip during bulk sync)
     if (_state >= -110) {
-        startTime = std::chrono::steady_clock::now();
         vector<string> addresses;
         size_t inputCount = tx.getInputCount();
         for (size_t i = 0; i < inputCount; i++) {
@@ -1146,13 +1166,8 @@ void ChainAnalyzer::processTX(const string& txid, unsigned int height) {
         std::sort(addresses.begin(), addresses.end());
         auto last = std::unique(addresses.begin(), addresses.end());
         addresses.erase(last, addresses.end());
-        RPC::Cache* cache = AppMain::GetInstance()->getRpcCache();
-        for (auto address: addresses) {
-            cache->addressChanged(address);
-        }
-        duration = std::chrono::steady_clock::now() - startTime;
-        _clearAddressCacheRunTime += std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
-        _clearAddressCacheRunCount++;
+        //the cache is invalidated once per block, after the commit (see phaseSync)
+        _changedAddresses.insert(_changedAddresses.end(), addresses.begin(), addresses.end());
 
         //let event stream subscribers know about asset activity.  Only asset bearing
         //transactions get events so there is no firehose during initial sync
@@ -1199,6 +1214,8 @@ void ChainAnalyzer::processTX(const string& txid, unsigned int height) {
         //same guard. Keeping DigiDollar with them means one consistent policy - and it matters
         //most during the ~154k-block activation backfill, which would otherwise fire an event per
         //DigiDollar transaction at every subscriber while the node is deep in bulk sync.
+        //(A second, unguarded copy of this event used to follow the guard, so every DigiDollar
+        //transaction near the tip was broadcast twice. Its ddAddresses field lives here now.)
         if (tx.isDigiDollarTransaction()) {
             EventBroadcaster* events = EventBroadcaster::GetInstance();
 
@@ -1216,64 +1233,26 @@ void ChainAnalyzer::processTX(const string& txid, unsigned int height) {
                 addressJson += "\"" + address + "\"";
             }
 
+            //DD... form of each address that received DigiDollar, as DigiByte wallets show it.
+            //"addresses" keeps the dgb1p form so existing subscribers see no change
+            string ddAddressJson;
+            for (const auto& ddOutput: tx.getDigiDollarOutputs()) {
+                string dd;
+                for (size_t i = 0; i < outputCount; i++) {
+                    if (tx.getOutput(i).vout != ddOutput.first) continue;
+                    dd = DigiDollar::toDigiDollarAddress(tx.getOutput(i).address);
+                    break;
+                }
+                if (dd.empty() || (ddAddressJson.find("\"" + dd + "\"") != string::npos)) continue;
+                if (!ddAddressJson.empty()) ddAddressJson += ",";
+                ddAddressJson += "\"" + dd + "\"";
+            }
+
             //cents is the protocol's own unit, so it is reported without conversion
             events->broadcast("{\"event\":\"" + type + "\",\"cents\":" + to_string(amount) +
-                              ",\"addresses\":[" + addressJson + "],\"txid\":\"" + txid +
+                              ",\"addresses\":[" + addressJson + "],\"ddAddresses\":[" + ddAddressJson + "],\"txid\":\"" + txid +
                               "\",\"height\":" + to_string(height) + "}");
         }
-    }
-
-    //DigiDollar activity gets its own events for the same reason asset activity does - it is rare
-    //enough not to flood subscribers during sync
-    if (tx.isDigiDollarTransaction()) {
-        EventBroadcaster* events = EventBroadcaster::GetInstance();
-
-        uint64_t amount = 0;
-        for (const auto& ddOutput: tx.getDigiDollarOutputs()) amount += ddOutput.second;
-
-        string type = tx.isDigiDollarMint()
-                              ? "digiDollarMint"
-                              : (tx.isDigiDollarRedeem() ? "digiDollarRedeem" : "digiDollarTransfer");
-
-        //Upstream declares `addresses` at function scope, so its DigiDollar event block just
-        //reuses it. This fork builds that list only inside the `_state >= -110` branch above,
-        //to skip the sort/dedup entirely during bulk sync - so it is out of scope here and has
-        //to be rebuilt. Kept local rather than hoisting the declaration, which would give the
-        //cost back on every block of a from-genesis sync.
-        vector<string> ddAddresses;
-        size_t ddInputCount = tx.getInputCount();
-        for (size_t i = 0; i < ddInputCount; i++) ddAddresses.emplace_back(tx.getInput(i).address);
-        size_t ddOutputCount = tx.getOutputCount();
-        for (size_t i = 0; i < ddOutputCount; i++) ddAddresses.emplace_back(tx.getOutput(i).address);
-        std::sort(ddAddresses.begin(), ddAddresses.end());
-        ddAddresses.erase(std::unique(ddAddresses.begin(), ddAddresses.end()), ddAddresses.end());
-
-        string addressJson;
-        for (const string& address: ddAddresses) {
-            if (address.empty()) continue;
-            if (!addressJson.empty()) addressJson += ",";
-            addressJson += "\"" + address + "\"";
-        }
-
-        //DD... form of each address that received DigiDollar, as DigiByte wallets show it.
-        //"addresses" keeps the dgb1p form so existing subscribers see no change
-        string ddAddressJson;
-        for (const auto& ddOutput: tx.getDigiDollarOutputs()) {
-            string dd;
-            for (size_t i = 0; i < ddOutputCount; i++) {
-                if (tx.getOutput(i).vout != ddOutput.first) continue;
-                dd = DigiDollar::toDigiDollarAddress(tx.getOutput(i).address);
-                break;
-            }
-            if (dd.empty() || (ddAddressJson.find("\"" + dd + "\"") != string::npos)) continue;
-            if (!ddAddressJson.empty()) ddAddressJson += ",";
-            ddAddressJson += "\"" + dd + "\"";
-        }
-
-        //cents is the protocol's own unit, so it is reported without conversion
-        events->broadcast("{\"event\":\"" + type + "\",\"cents\":" + to_string(amount) +
-                          ",\"addresses\":[" + addressJson + "],\"ddAddresses\":[" + ddAddressJson + "],\"txid\":\"" + txid +
-                          "\",\"height\":" + to_string(height) + "}");
     }
 }
 

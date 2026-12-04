@@ -8,6 +8,7 @@
 
 #include <jsoncpp/json/value.h>
 #include <string>
+#include <vector>
 
 using namespace std;
 
@@ -187,4 +188,80 @@ TEST(RPC_Cache, newAssetIssued_doesNotEvictNonAssetEntry) {
 
     RPC::Response out;
     EXPECT_TRUE(cache.isCached("getblock", params, out));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// address index (addressesChanged) and bulk sync
+// ─────────────────────────────────────────────────────────────────────────────
+
+static RPC::Response watching(const std::string& value, const std::vector<std::string>& addresses) {
+    RPC::Response resp;
+    resp.setResult(Json::Value(value));
+    resp.setBlocksGoodFor(100);
+    for (const auto& address: addresses) resp.addInvalidateOnAddressChange(address);
+    return resp;
+}
+
+TEST(RPC_Cache, addressesChanged_evictsEveryWatcherInOnePass) {
+    RPC::Cache cache;
+    Json::Value p1 = Json::arrayValue;
+    p1.append(1);
+    Json::Value p2 = Json::arrayValue;
+    p2.append(2);
+    Json::Value p3 = Json::arrayValue;
+    p3.append(3);
+    cache.addResponse("m", p1, watching("a", {"dgb1qa"}));
+    cache.addResponse("m", p2, watching("b", {"dgb1qb", "dgb1qa"}));
+    cache.addResponse("m", p3, watching("c", {"dgb1qc"}));
+
+    cache.addressesChanged({"dgb1qa", "dgb1qnobody"});
+
+    RPC::Response out;
+    EXPECT_FALSE(cache.isCached("m", p1, out));
+    EXPECT_FALSE(cache.isCached("m", p2, out));
+    EXPECT_TRUE(cache.isCached("m", p3, out));
+}
+
+TEST(RPC_Cache, addressIndex_followsReplacedEntry) {
+    RPC::Cache cache;
+    Json::Value params = Json::arrayValue;
+    cache.addResponse("m", params, watching("old", {"dgb1qold"}));
+    cache.addResponse("m", params, watching("new", {"dgb1qnew"})); //same key, new watch list
+
+    RPC::Response out;
+    cache.addressChanged("dgb1qold");
+    EXPECT_TRUE(cache.isCached("m", params, out)) << "the old address no longer applies";
+    cache.addressChanged("dgb1qnew");
+    EXPECT_FALSE(cache.isCached("m", params, out));
+}
+
+TEST(RPC_Cache, addressIndex_survivesBlockEviction) {
+    RPC::Cache cache;
+    Json::Value params = Json::arrayValue;
+    RPC::Response shortLived = watching("x", {"dgb1qa"});
+    shortLived.setBlocksGoodFor(0);
+    cache.addResponse("m", params, shortLived);
+    cache.newBlockAdded(); //evicted by age, index entry must go with it
+
+    //re-adding under the same key and address must still be invalidated normally
+    cache.addResponse("m", params, watching("y", {"dgb1qa"}));
+    cache.addressChanged("dgb1qa");
+    RPC::Response out;
+    EXPECT_FALSE(cache.isCached("m", params, out));
+}
+
+TEST(RPC_Cache, bulkSync_emptiesAndStopsCaching) {
+    RPC::Cache cache;
+    Json::Value params = Json::arrayValue;
+    cache.addResponse("m", params, makeResponse(Json::Value(1)));
+
+    cache.setBulkSync(true);
+    RPC::Response out;
+    EXPECT_FALSE(cache.isCached("m", params, out)) << "entering bulk sync drops what was cached";
+    cache.addResponse("m", params, makeResponse(Json::Value(2)));
+    EXPECT_FALSE(cache.isCached("m", params, out)) << "nothing is stored while bulk syncing";
+
+    cache.setBulkSync(false);
+    cache.addResponse("m", params, makeResponse(Json::Value(3)));
+    EXPECT_TRUE(cache.isCached("m", params, out));
 }

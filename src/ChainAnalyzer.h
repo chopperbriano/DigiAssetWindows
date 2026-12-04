@@ -180,6 +180,10 @@ private:
     long long _clearAddressCacheRunTime = 0;
     unsigned int _clearAddressCacheRunCount = 0;
 
+    //addresses the block being processed changed (filled by processTX near the tip); the rpc
+    //cache is invalidated for all of them in one pass once the block is committed
+    std::vector<std::string> _changedAddresses;
+
     //wait for DigiByte Core to be able to serve a given height (false = shutdown requested)
     bool waitForCoreHeight(int height);
 
@@ -222,7 +226,7 @@ private:
     void captureOracleCommitment(unsigned int height, const std::string& coinbaseTxid);
 
     //process sub functions
-    void processTX(const std::string& txid, unsigned int height);//parse one tx, store it, invalidate caches
+    void processTX(const std::string& txid, unsigned int height);//parse one tx, store it, note changed addresses
 
     friend class Database; //so database can modify state
 

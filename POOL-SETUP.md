@@ -95,7 +95,10 @@ poolreplicas=3
 # Identity proof (win.155+): a node signs a one-time nonce with its IPFS key, so
 # nobody can register someone else's IPFS node for payouts. With
 # poolrequireidentity=1 only proven nodes are paid; nodes registered before the
-# pool first required it are paid for 30 more days while they update.
+# requirement was turned on are paid for 30 more days while they update. The
+# 30 days start the first time the pool runs with both set to 1; turning
+# poolrequireidentity off clears that date, so turning it back on starts a new
+# 30-day grace period.
 # Needs kubo 0.25+ on the pool box and on the nodes.
 poolidentity=1
 poolrequireidentity=1
@@ -136,8 +139,10 @@ it 10-30 s on first run for the certificate. Details:
 ## 6. Fund it and turn on payouts
 
 The key thing to understand: **`[E]` spends from the pool box's DigiByte Core
-wallet** (via `getbalance`), and the budget is `poolpayoutpercent`% of *that
-wallet's* balance. It does **not** spend from the `pooldonationaddress` label.
+wallet** (`poolrpcwallet`), and the budget is `poolpayoutpercent`% of *that
+wallet's* **spendable** balance: the sum of its confirmed, unlocked outputs
+(`listunspent`), not `getbalance`, which also counts coins the node has locked
+to protect assets. It does **not** spend from the `pooldonationaddress` label.
 
 **Recommended (one pot):** because `pooldonationaddress` was generated *by the
 pool wallet* (step 3 / `getnewaddress`), donations land straight in the wallet
@@ -157,7 +162,13 @@ Then:
 4. Press `[E]` to **execute** — it re-validates and asks Y/N before sending.
 
 A node is eligible only if it was verified (reachable) in the last 24 h, has
-< 3 consecutive verification failures, and was seen in the last 7 days.
+< 3 consecutive verification failures, and was seen in the last 7 days. With
+`poolrequireidentity=1` it must also have proven its IPFS identity (or be inside
+the 30-day grace period above). Each IPFS identity is paid **once**, however
+many addresses it has registered from (a router restart makes a new row), and
+only under the secret that owns it. Among eligible nodes, the storage plan then
+picks who is paid and how much (`poolmaxpaidnodes`, `poolreplicas`; see
+[pool/FAIRNESS.md](pool/FAIRNESS.md)).
 
 ## 7. Keep it running
 
@@ -182,8 +193,12 @@ A node is eligible only if it was verified (reachable) in the last 24 h, has
   few. Best run while stopped. See [pool/deploy/README.md](pool/deploy/README.md).
 - **Auto-start on boot** — register a logon task that runs
   `backup-digistamp.ps1` then `start-digistamp.ps1` (snippet in the deploy README).
-- **Advertise it** — there is no in-app pool discovery. Nodes only find you if
-  you share the URL. A copy-paste "join my pool" snippet is in
+- **Advertise it** — other pools find yours on their own (seed, gossip and
+  on-chain announcements, see
+  [Automatic discovery](#automatic-discovery-pools-finding-each-other-on-the-network)),
+  but that directory is display-only: nodes still join a pool only when their
+  operator points `psp2server` at it, so share the URL. A copy-paste "join my
+  pool" snippet is in
   [pool/README.md](pool/README.md#advertising-your-pool-join-my-pool-snippet).
 
 ---

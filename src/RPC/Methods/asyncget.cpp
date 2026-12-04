@@ -34,6 +34,8 @@ namespace RPC {
          */
         extern const Response asyncget(const Json::Value& params) {
             if ((params.size() < 1) || (!params[0].isString())) throw DigiByteException(RPC_INVALID_PARAMS, "Invalid params");
+            //the method name becomes part of a file name under cache/
+            if (!Server::isValidMethodName(params[0].asString())) throw DigiByteException(RPC_INVALID_PARAMS, "Invalid params: invalid method name");
 
             //compute file name
             string method = params[0].asString();

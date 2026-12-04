@@ -190,8 +190,9 @@ private:
     // The treasury/donation address lives in an external wallet, so its balance
     // and received total come from a public Esplora-style explorer API
     // (GET <addrApiPrefix><address>), not the local pool wallet's RPC. The
-    // local wallet's getbalance still gives "available to pay" (what payouts
-    // draw from) — the operator funds it by sweeping from the treasury.
+    // local wallet's spendable balance (listunspent sum) still gives "available
+    // to pay" (what payouts draw from) — the operator funds it by sweeping from
+    // the treasury.
     std::string _addrApiPrefix;
     std::mutex _statsMutex;
     // Held with try_lock by the ONE thread doing a stats refresh, so blocking
@@ -266,11 +267,14 @@ private:
     void handleConnection(boost::asio::ip::tcp::socket socket, uint64_t id);
 
     // HTTP handlers. Each returns (statusCode, contentType, body) via
-    // output parameters.
+    // output parameters. localRequest: the connection came from loopback with
+    // no proxy headers, i.e. from the pool box itself and not through Caddy
+    // (the pool box's own node posting to its loopback psp URL).
     void handleRequest(const std::string& method,
                        const std::string& path,
                        const std::string& body,
                        const std::string& clientIp,
+                       bool localRequest,
                        int& outStatus,
                        std::string& outContentType,
                        std::string& outBody);
@@ -288,31 +292,51 @@ private:
     void handlePermanentRemove(const std::string& body, int& outStatus, std::string& outBody);
     // POST /keepalive — a registered node checking in. Records the node's
     // liveness (keyed off `body` + `clientIp`) in the pool database.
-    void handleKeepalive(const std::string& body, const std::string& clientIp, std::string& outBody);
+    void handleKeepalive(const std::string& body, const std::string& clientIp, bool localRequest, std::string& outBody);
     // A storage challenge for this node as a JSON object, or "" for none.
     std::string challengeFor(const std::string& peerId);
     void handleProof(const std::string& body, int& outStatus, std::string& outBody);
     // The one way a node gets into the nodes table (keepalive and /list both
-    // call it). Refuses a malformed peerId or payout address, and limits NEW
-    // rows: NEW_ROWS_PER_IP_PER_DAY per client IP and MAX_NODE_ROWS in all, so a
-    // script can't flood the table (and the verifier's queue) with fake nodes.
-    // Existing rows always update. Returns true if the row exists afterwards.
+    // call it). Refuses a malformed peerId or payout address, a NEW row whose
+    // multiaddr names a LAN/loopback host (unless the request is local), and
+    // limits NEW rows: NEW_ROWS_PER_IP_PER_DAY per client IP (an IPv6 client
+    // counts by its /64) and MAX_NODE_ROWS in all, so a script can't flood the
+    // table (and the verifier's queue) with fake nodes. Existing rows always
+    // update. Returns true if the row exists afterwards.
     bool registerNode(const std::string& peerId, const std::string& payout,
-                      const std::string& secret, const std::string& clientIp);
+                      const std::string& secret, const std::string& clientIp, bool localRequest);
+    // May one more NEW row be made for this client? Counts it if so. Shared by
+    // registerNode and POST /identity, which can also create a row.
+    bool admitNewRow(const std::string& clientIp);
+    // A registration a request from outside the pool box may not make: its
+    // multiaddr names a host on a private, loopback or link-local network, which
+    // the verifier would then dial from inside the operator's LAN.
+    static bool refusedAddress(const std::string& peerId, bool localRequest);
     static const size_t NEW_ROWS_PER_IP_PER_DAY = 10;
     static const unsigned int MAX_NODE_ROWS = 5000;
+    static const size_t MAX_TRACKED_IPS = 10000;   // _newRowsByIp bound; the stalest go first
     std::mutex _regMutex;
-    std::map<std::string, std::vector<int64_t>> _newRowsByIp;   // clientIp -> new-row times, last 24h
+    std::map<std::string, std::vector<int64_t>> _newRowsByIp;   // limit key -> new-row times, last 24h
 
     // Identity proof state. Nonces are keyed by libp2p id + the secret's hash,
     // so a stranger asking for a nonce for someone else's id can't replace the
-    // one the real node is about to sign. One-time, 15-minute life.
+    // one the real node is about to sign. One-time, 15-minute life. Bounded in
+    // all (MAX_IDENTITY_NONCES, oldest evicted first) and per client address
+    // (NONCES_PER_IP live at once), so one client can't push the real nodes'
+    // nonces out before they are used.
     std::string _identityApi;
     std::mutex _identityMutex;
-    struct IdentityNonce { std::string nonce; int64_t issuedAt = 0; };
+    struct IdentityNonce { std::string nonce; int64_t issuedAt = 0; std::string ipKey; };
     std::map<std::string, IdentityNonce> _identityNonces;
-    std::string identityNonceFor(const std::string& id, const std::string& secret);
-    void handleIdentity(const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody);
+    std::set<std::pair<int64_t, std::string>> _nonceOrder;   // (issuedAt, key), oldest first
+    std::map<std::string, unsigned int> _noncesPerIp;         // limit key -> live nonces
+    static const size_t MAX_IDENTITY_NONCES = 20000;
+    static const unsigned int NONCES_PER_IP = 20;
+    static const int64_t NONCE_LIFE_SECONDS = 900;
+    void eraseNonce(std::map<std::string, IdentityNonce>::iterator it);   // caller holds _identityMutex
+    std::string identityNonceFor(const std::string& id, const std::string& secret, const std::string& clientIp);
+    void handleIdentity(const std::string& body, const std::string& clientIp, bool localRequest,
+                        int& outStatus, std::string& outBody);
 
     // POST /peer/announce only queues the URL; the discovery thread probes it
     // on its next cycle, so an announcement never holds a request worker for
@@ -323,7 +347,8 @@ private:
     // GET/POST /list/<floor>.json — registers a payout address and returns
     // the assets a node should pin at/above the given payout floor. Reports
     // the pool's payout-enabled state so the client shows an honest status.
-    void handleList(const std::string& path, const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody);
+    void handleList(const std::string& path, const std::string& body, const std::string& clientIp, bool localRequest,
+                    int& outStatus, std::string& outBody);
     // GET /nodes.json — public list of registered/verified nodes.
     void handleNodes(std::string& outBody);
     // GET /map.json — geolocated node points for the landing-page world map.

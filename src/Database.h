@@ -45,8 +45,10 @@
 #include <iomanip>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <sqlite3.h>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -481,8 +483,48 @@ private:
     void executeSQLStatement(const std::string& query, const std::exception& errorToThrowOnFail);
     void handleSpecialErrors(unsigned int lineNumber = 0);
 
-    //ipfs ram db values
+    //ipfs ram db values.  Read by addIPFSJob (any thread), written by the IPFS workers -
+    //every access holds _ipfsPausedMutex.  A leaf lock: nothing else is taken while holding it
     std::vector<std::pair<std::string, uint64_t>> _ipfsCurrentlyPaused;
+    std::mutex _ipfsPausedMutex;
+
+    //Write gate between the analyzer's transactions and every other thread's writes.
+    //All threads share the one _db connection, so a write another thread makes while the
+    //analyzer has BEGIN open becomes part of the analyzer's transaction - and a rollback
+    //of a failed block silently undid it (a finished IPFS job came back, a queued one
+    //vanished).  startTransaction() now waits for in-flight outside writes to finish and
+    //then holds the gate until the outermost commit/rollback; outside writes (OutsideWrite
+    //below) wait while it is held.  The transaction's own thread passes straight through,
+    //so the analyzer can still queue jobs from inside its block.
+    std::mutex _txGateMutex;
+    std::condition_variable _txGateCv;
+    bool _txOpen = false;            //an analyzer-style transaction holds the gate
+    unsigned int _txWaiting = 0;     //startTransaction is waiting: let no new outside writes in
+    std::thread::id _txOwner;        //thread that holds the gate while _txOpen
+    unsigned int _outsideWriters = 0;
+    static const int IPFS_JOB_GATE_WAIT_MS = 250; //getNextIPFSJob's wait for the gate per poll
+    void txGateEnter();              //take the gate for a BEGIN on this thread
+    void txGateLeave();              //release it after COMMIT/ROLLBACK
+    // RAII token for one write made outside the analyzer's transaction. Blocks until no
+    // transaction is open (maxWaitMs >= 0: gives up after that long - acquired() says
+    // which). No-op on the
+    // thread that owns the open transaction, and re-entrant on one thread. Take it BEFORE
+    // any other Database lock so it can never be waited on while holding one.
+    class OutsideWrite {
+    public:
+        explicit OutsideWrite(Database& db, int maxWaitMs = -1);
+        ~OutsideWrite();
+        bool acquired() const { return _acquired; }
+        OutsideWrite(const OutsideWrite&) = delete;
+        OutsideWrite& operator=(const OutsideWrite&) = delete;
+    private:
+        Database& _db;
+        bool _acquired = false;
+        bool _counted = false;
+    };
+
+    //true while the large bulk-sync page cache/mmap is in force (see useSteadyStateMemory)
+    bool _bulkSyncMemory = false;
     // Construct-on-first-use accessors (NOT static data members) for the IPFS
     // callback registry and its lock. static_block registrations in other
     // translation units (DigiByteDomain, PermanentStoragePoolList) call
@@ -533,6 +575,10 @@ public:
     // journal, non-exclusive lock) after a fast catch-up. Keeps the read-side
     // perf pragmas (cache/temp/mmap) since they don't affect durability.
     void enableWriteVerification();
+    // Drops the page cache/mmap that disableWriteVerification raised for the initial sync
+    // (256MB/1GB) back to the steady-state defaults. Call once the node has caught up - it
+    // runs for months next to DigiByte Core and IPFS on an ordinary PC. Idempotent.
+    void useSteadyStateMemory();
 
     //indexes
     bool indexExists(const std::string& indexName);
@@ -705,8 +751,10 @@ public:
 
     //utxo table asset related
     AssetUTXO getAssetUTXO(const std::string& txid, unsigned int vout, unsigned int height = 0);
-    std::vector<AssetHolder> getAssetHolders(uint64_t assetIndex);
-    std::vector<AssetHolder> getAssetHolders(std::string assetId);
+    // Holders sorted by address. limit -1 = no limit; offset skips that many holders first
+    // (an asset with many holders is paged rather than returned in one huge answer).
+    std::vector<AssetHolder> getAssetHolders(uint64_t assetIndex, int64_t limit = -1, int64_t offset = 0);
+    std::vector<AssetHolder> getAssetHolders(std::string assetId, int64_t limit = -1, int64_t offset = 0);
     uint64_t getTotalAssetCount(uint64_t assetIndex);        //returns total count of specific variant
     uint64_t getTotalAssetCount(const std::string& assetId); //returns total count of specific asset(sum of all variants)
     uint64_t getOriginalAssetCount(uint64_t assetIndex);
@@ -728,10 +776,15 @@ public:
 
     //IPFS table
     static void registerIPFSCallback(const std::string& callbackSymbol, const IPFSCallbackFunction& callback);
+    // maxSleep: ms left before the job's deadline, UINT_MAX for no deadline, 0 if the deadline
+    // has already passed (the caller must fail the job, not run it). callbackSymbol is the
+    // registry key the callback was found under - pass it back to removeIPFSJob.
     void getNextIPFSJob(unsigned int& jobIndex, std::string& cid, std::string& sync, std::string& extra,
-                        unsigned int& maxSleep, IPFSCallbackFunction& callback);
+                        unsigned int& maxSleep, IPFSCallbackFunction& callback, std::string& callbackSymbol);
     void pauseIPFSSync(unsigned int jobIndex, const std::string& sync, unsigned int pauseLengthInSeconds = 3600);
-    void removeIPFSJob(unsigned int jobIndex, const std::string& sync);
+    // Deletes the job and, if callbackSymbol is a one-shot ("_" prefixed) callback, its
+    // registry entry too.
+    void removeIPFSJob(unsigned int jobIndex, const std::string& sync, const std::string& callbackSymbol = "");
     unsigned int addIPFSJob(const std::string& cid, const std::string& sync = "pin", const std::string& extra = "",
                             unsigned int maxSleep = 0, const std::string& callbackSymbol = "");
     std::future<std::string>

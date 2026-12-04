@@ -110,10 +110,12 @@ void IPFS::stop() {
  * next queued IPFS job from the Database; if none, sleeps 100ms and returns.
  * Skips (and removes) jobs for invalid or known-lost CIDs. Otherwise it either
  * pins/unpins the CID (honoring the optional max-size limit in extra) or
- * downloads it (cat) subject to the download timeout. On a non-final download
- * timeout it re-queues the job for a later retry (leaving the callback
- * unfired); otherwise it removes the job and invokes the job's callback with
- * the content and a failed flag.
+ * downloads it (cat) subject to the download timeout and the metadata size cap.
+ * A job whose deadline has already passed fails without being tried. On a
+ * non-final download failure it re-queues the job for a later retry (leaving
+ * the callback unfired); on the final attempt (the job's own deadline is
+ * shorter than the download timeout) or a permanent failure it removes the job
+ * and invokes the job's callback with the content and a failed flag.
  */
 void IPFS::mainFunction() {
     //get next job if there is one
@@ -124,7 +126,8 @@ void IPFS::mainFunction() {
     string extra;
     unsigned int maxSleep; //ms
     IPFSCallbackFunction callback;
-    db->getNextIPFSJob(jobIndex, cid, sync, extra, maxSleep, callback);
+    string callbackSymbol;
+    db->getNextIPFSJob(jobIndex, cid, sync, extra, maxSleep, callback, callbackSymbol);
     static atomic<int64_t> lastJobSeenMs{0};
     int64_t nowMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     if (jobIndex == 0) {
@@ -144,7 +147,7 @@ void IPFS::mainFunction() {
     //check if it is a known bad cid
     if (!isValidCID(cid) || isLostCID(cid)) {
         //since this can only happen do to the repin sql statement pinning stuff that should not have been pinned just remove the job
-        db->removeIPFSJob(jobIndex, sync);
+        db->removeIPFSJob(jobIndex, sync, callbackSymbol);
         return;
     }
 
@@ -183,45 +186,60 @@ void IPFS::mainFunction() {
         }
     } else {
         //figure out what the max time we should try to download the file for is.
-        //maxSleep 0 means the caller set no deadline of its own(every callOnDownload and pin job
-        //does), so this gets the full download timeout and keeps retrying - it must not be read
-        //as "give up immediately", or a file that simply takes a while to arrive is dropped
+        //maxSleep UINT_MAX means the caller set no deadline of its own(every callOnDownload and
+        //pin job), so this gets the full download timeout and keeps retrying.  0 means the
+        //caller's deadline has already passed - its promise is waiting on an answer, so fail it
+        //now.  (0 used to be read as "no deadline": the job got the full hour and, on a
+        //timeout, was paused without its callback, leaving the rpc call waiting forever.)
         unsigned int timeout = _timeoutDownload * 1000;
         bool lastTry = false;
-        if ((maxSleep > 0) && (maxSleep < timeout)) {
+        if (maxSleep < timeout) {
             timeout = maxSleep;
             lastTry = true;
         }
 
         //download the file
-        try {
-            content = _command("cat/" + cid, {}, timeout);
-        } catch (const exceptionTimeout& e) {
-            if (!lastTry) {
-                db->pauseIPFSSync(jobIndex, sync, _timeoutRetry * 1000);
-                return; //don't remove job or make callback
-            }
+        if (lastTry && (timeout == 0)) {
             failed = true;
-        } catch (const std::exception& e) {
-            //IPFS went away mid-download (restarted, crashed, "Failed to receive data", or not
-            //listening).  Upstream lets this escape: Threaded logs it CRITICAL once per running
-            //job, and the job keeps the lock getNextIPFSJob gave it - never retried, never
-            //removed, holding up everything queued behind it in the same sync group until the
-            //node restarts.  Release it and try again shortly; a restarted IPFS is back in
-            //well under a minute.  The failure itself is already in ipfs-failures.log.
-            if (!stopRequested() && _shouldWarn(_lastOfflineWarning)) {
-                Log::GetInstance()->addMessage(std::string("IPFS dropped a download (") + e.what() +
-                                                       ") - it and any others will be retried in " +
-                                                       to_string(DROPPED_DOWNLOAD_RETRY_MS / 1000) + " seconds",
-                                               Log::WARNING);
+        } else {
+            try {
+                //capped: this is asset metadata, and the whole of it is held in memory
+                content = _command("cat/" + cid, {}, timeout, "", IPFS_METADATA_MAX_BYTES);
+            } catch (const exceptionTooLarge& e) {
+                //permanent - retrying would fetch the same oversized file again
+                failed = true;
+            } catch (const exceptionTimeout& e) {
+                if (!lastTry) {
+                    db->pauseIPFSSync(jobIndex, sync, _timeoutRetry * 1000);
+                    return; //don't remove job or make callback
+                }
+                failed = true;
+            } catch (const std::exception& e) {
+                //IPFS went away mid-download (restarted, crashed, "Failed to receive data", or not
+                //listening).  Upstream lets this escape: Threaded logs it CRITICAL once per running
+                //job, and the job keeps the lock getNextIPFSJob gave it - never retried, never
+                //removed, holding up everything queued behind it in the same sync group until the
+                //node restarts.  Release it and try again shortly; a restarted IPFS is back in
+                //well under a minute.  The failure itself is already in ipfs-failures.log.
+                //On the last try there is no "later" - the caller is waiting for an answer.
+                if (lastTry) {
+                    failed = true;
+                } else {
+                    if (!stopRequested() && _shouldWarn(_lastOfflineWarning)) {
+                        Log::GetInstance()->addMessage(std::string("IPFS dropped a download (") + e.what() +
+                                                               ") - it and any others will be retried in " +
+                                                               to_string(DROPPED_DOWNLOAD_RETRY_MS / 1000) + " seconds",
+                                                       Log::WARNING);
+                    }
+                    db->pauseIPFSSync(jobIndex, sync, DROPPED_DOWNLOAD_RETRY_MS);
+                    return; //don't remove job or make callback
+                }
             }
-            db->pauseIPFSSync(jobIndex, sync, DROPPED_DOWNLOAD_RETRY_MS);
-            return; //don't remove job or make callback
         }
     }
 
     //remove job
-    db->removeIPFSJob(jobIndex, sync);
+    db->removeIPFSJob(jobIndex, sync, callbackSymbol);
 
     //execute that functions call back
     callback(cid, extra, content, failed);
@@ -442,17 +460,22 @@ static bool firstTimeoutFor(const string& command) {
     return seen->insert(cid).second;
 }
 
-string IPFS::_command(const string& command, const map<string, string>& data, unsigned int timeout, const string& outputPath) const {
+string IPFS::_command(const string& command, const map<string, string>& data, unsigned int timeout, const string& outputPath, size_t maxBytes) const {
     string url = _nodePrefix + command;
     if (timeout == 0) timeout = _timeoutCommand * 1000; //never wait forever - see _timeoutCommand
     try {
         if (outputPath.empty()) {
-            string result = CurlHandler::post(url, data, timeout);
+            string result = CurlHandler::post(url, data, timeout, maxBytes);
             _markApiUp();
             return result;
         }
         CurlHandler::postDownload(url, outputPath, data, timeout);
         _markApiUp();
+    } catch (const CurlHandler::exceptionTooLarge& e) {
+        //the daemon answered - it is up; the file is just bigger than this caller accepts
+        _markApiUp();
+        if (!stopRequested()) recordFailure(command, timeout, e.what());
+        throw exceptionTooLarge();
     } catch (const CurlHandler::exceptionTimeout& e) {
         //shutdown aborts every transfer, which arrives here looking exactly like a timeout
         if (!stopRequested()) recordFailure(command, timeout, "no answer in time");
@@ -857,11 +880,13 @@ future<string> IPFS::callOnDownloadPromise(const string& cid, const string& sync
     if (sync.empty() && isPinned(cid)) {
         promise<string> result;
         try {
-            string content = _command("cat/" + cid);
+            string content = _command("cat/" + cid, {}, 0, "", IPFS_METADATA_MAX_BYTES);
             result.set_value(content);
-        } catch (const std::exception& e) {
-            // If an error occurs, set the exception
-            result.set_exception(std::make_exception_ptr(e));
+        } catch (...) {
+            // If an error occurs, pass it on as thrown.  make_exception_ptr(e) of a
+            // std::exception& sliced it to a plain std::exception, so callers catching
+            // IPFS::exception (DigiAsset::toJSON, getVoteOptions) never saw it
+            result.set_exception(std::current_exception());
         }
         return result.get_future();
     }
@@ -876,10 +901,23 @@ future<string> IPFS::callOnDownloadPromise(const string& cid, const string& sync
  * @param cid - cid of file you want downloaded
  * @param sync - "" to specify order execution does not matter.  all values of same sync value otherwise executed in order added
  * @param maxTime - max time in ms to wait for IPFS data before throwing an exception
+ *                  (0 = wait as long as it takes)
  * @return
+ * Throws IPFS::exceptionTimeout if no answer arrived in time
  */
 std::string IPFS::callOnDownloadSync(const string& cid, const string& sync, unsigned int maxTime) {
-    return callOnDownloadPromise(cid, sync, maxTime).get();
+    future<string> result = callOnDownloadPromise(cid, sync, maxTime);
+    if (maxTime > 0) {
+        //The worker fails an expired job and fires the callback, but only once it reaches the
+        //job: a busy queue, a paused sync group or a database hiccup can delay that well past
+        //the deadline. Never wait longer than the caller asked (plus a moment for the worker's
+        //own deadline to fire first) - an rpc thread blocked here never answers its client.
+        //The job stays queued and settles the abandoned promise harmlessly later.
+        if (result.wait_for(chrono::milliseconds(static_cast<uint64_t>(maxTime) + SYNC_DOWNLOAD_GRACE_MS)) != future_status::ready) {
+            throw exceptionTimeout();
+        }
+    }
+    return result.get();
 }
 
 /**

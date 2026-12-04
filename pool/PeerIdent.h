@@ -83,6 +83,133 @@ namespace PeerIdent {
         return diff == 0;
     }
 
+    // Is this a dotted-quad IPv4 address in a range nobody on the internet can be
+    // reached at: unspecified, private, loopback, link-local, carrier-grade NAT,
+    // multicast/reserved. Not a dotted quad at all = false (the caller decides).
+    inline bool isNonPublicIpv4(const std::string& s, bool* parsed = nullptr) {
+        int o[4] = {0, 0, 0, 0}, n = 0, digits = 0;
+        bool numeric = !s.empty();
+        for (char c: s) {
+            if (c == '.') { if (digits == 0 || ++n > 3) { numeric = false; break; } digits = 0; }
+            else if (c >= '0' && c <= '9') { o[n] = o[n] * 10 + (c - '0'); if (o[n] > 255 || ++digits > 3) { numeric = false; break; } }
+            else { numeric = false; break; }
+        }
+        numeric = numeric && n == 3 && digits > 0;
+        if (parsed) *parsed = numeric;
+        if (!numeric) return false;
+        if (o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224) return true;
+        if (o[0] == 169 && o[1] == 254) return true;
+        if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true;
+        if (o[0] == 192 && o[1] == 168) return true;
+        if (o[0] == 100 && o[1] >= 64 && o[1] <= 127) return true;   // carrier-grade NAT
+        return false;
+    }
+
+    // The same for an IPv6 literal: unspecified, loopback, v4-mapped/compatible
+    // forms, link-local (fe80::/10), unique-local (fc00::/7) and multicast.
+    inline bool isNonPublicIpv6(const std::string& s) {
+        std::string lc;
+        for (char c: s) lc += (char) ((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+        if (lc.empty()) return true;
+        if (lc.rfind("::", 0) == 0) {
+            // ::, ::1, ::ffff:a.b.c.d, ::a.b.c.d - none is a node's public address
+            // except a mapped public IPv4, which a node would advertise as /ip4/.
+            return true;
+        }
+        std::string first = lc.substr(0, lc.find(':'));
+        if (first.size() == 4 && (first[0] == 'f') &&
+            ((first[1] == 'c' || first[1] == 'd') ||                                    // fc00::/7
+             (first[1] == 'e' && first[2] >= '8' && first[2] <= 'b') ||                 // fe80::/10
+             first[1] == 'f'))                                                          // ff00::/8
+            return true;
+        return false;
+    }
+
+    // Does a registration multiaddr point anywhere that is not the public
+    // internet? Every /ip4/, /ip6/ and /dns*/ host in it is checked, relay hops
+    // included, because the verifier dials the whole multiaddr: a registration
+    // naming 192.168.1.1 or 127.0.0.1:5001 would have the pool's kubo connect
+    // into the operator's own LAN. A bare id has no address and is fine.
+    inline bool advertisesPrivateAddress(const std::string& reg) {
+        std::vector<std::string> seg;
+        size_t pos = 0;
+        while (pos <= reg.size()) {
+            size_t slash = reg.find('/', pos);
+            std::string part = reg.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+            if (!part.empty()) seg.push_back(part);
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+        for (size_t i = 0; i < seg.size(); i++) {
+            const std::string& proto = seg[i];
+            if (proto == "ip6zone") return true;   // only ever link-local
+            bool isHost = proto == "ip4" || proto == "ip6" || proto == "dns" || proto == "dns4" ||
+                          proto == "dns6" || proto == "dnsaddr";
+            if (!isHost) continue;
+            if (i + 1 >= seg.size()) return true;
+            const std::string& host = seg[i + 1];
+            if (proto == "ip4") {
+                bool parsed = false;
+                if (isNonPublicIpv4(host, &parsed) || !parsed) return true;
+            } else if (proto == "ip6") {
+                if (isNonPublicIpv6(host)) return true;
+            } else {
+                std::string lc;
+                for (char c: host) lc += (char) ((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+                if (lc == "localhost" || lc.find('.') == std::string::npos) return true;
+                if (lc.size() > 10 && lc.compare(lc.size() - 10, 10, ".localhost") == 0) return true;
+                bool parsed = false;
+                if (isNonPublicIpv4(lc, &parsed)) return true;
+            }
+            i++;
+        }
+        return false;
+    }
+
+    // The key a per-address limit counts under. An IPv4 address is itself; an
+    // IPv6 address is its /64, because one home connection is handed a whole
+    // /64 and could otherwise register from 2^64 "different" addresses.
+    inline std::string rateLimitKey(const std::string& ip) {
+        if (ip.find(':') == std::string::npos) return ip;
+        if (ip.find('.') != std::string::npos) return ip.substr(ip.rfind(':') + 1);   // ::ffff:a.b.c.d
+        std::string lc;
+        for (char c: ip) lc += (char) ((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+        lc = lc.substr(0, lc.find('%'));   // zone id
+        auto split = [](const std::string& s) {
+            std::vector<std::string> out;
+            if (s.empty()) return out;
+            size_t p = 0;
+            while (true) {
+                size_t c = s.find(':', p);
+                out.push_back(s.substr(p, c == std::string::npos ? std::string::npos : c - p));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            return out;
+        };
+        std::vector<std::string> groups;
+        size_t dc = lc.find("::");
+        if (dc == std::string::npos) {
+            groups = split(lc);
+        } else {
+            auto head = split(lc.substr(0, dc)), tail = split(lc.substr(dc + 2));
+            if (head.size() + tail.size() > 7) return ip;
+            groups = head;
+            groups.resize(8 - tail.size(), "0");
+            groups.insert(groups.end(), tail.begin(), tail.end());
+        }
+        if (groups.size() != 8) return ip;
+        std::string out;
+        for (size_t i = 0; i < 4; i++) {
+            std::string g = groups[i];
+            if (g.empty() || g.size() > 4) return ip;
+            size_t nz = g.find_first_not_of('0');
+            g = (nz == std::string::npos) ? "0" : g.substr(nz);
+            out += g + ":";
+        }
+        return out + ":/64";
+    }
+
     // A pool URL the pool may fetch on someone else's say-so (POST /peer/announce,
     // gossiped /peer/list entries). http(s) only, a real host name or public IP,
     // never loopback/LAN/link-local or a URL with credentials, so an announcement
@@ -155,14 +282,17 @@ namespace PeerIdent {
     // Which rows may be paid before they have proven their identity. Nodes
     // registered before the pool started asking for proof (`since`) keep being
     // paid for GRACE_SECONDS while they update; everyone else must prove.
-    // since = 0 turns the requirement off.
+    // since = 0 turns the requirement off. `firstSeen` is the NODE's first
+    // registration (the earliest row of its id under the same secret), not the
+    // row's, so a router restart during the grace period doesn't end it.
     struct ProofRule {
         int64_t since = 0;
         static const int64_t GRACE_SECONDS = 30LL * 24 * 60 * 60;
-        bool unprovenMayBePaid(const Row& r, int64_t now) const {
+        bool unprovenMayBePaid(int64_t firstSeen, int64_t now) const {
             if (since == 0) return true;
-            return r.firstSeen < since && now < since + GRACE_SECONDS;
+            return firstSeen < since && now < since + GRACE_SECONDS;
         }
+        bool unprovenMayBePaid(const Row& r, int64_t now) const { return unprovenMayBePaid(r.firstSeen, now); }
     };
 
     // How long a claim on an identity lasts after its rows stop checking in. A
@@ -178,11 +308,14 @@ namespace PeerIdent {
     // claim, so the real node can always take its id back from a squatter.
     // Empty = an unproven owner row from before secrets existed (any secret is
     // accepted for it, as before). An id with no recent row has no owner.
-    inline std::map<std::string, std::string> ownerSecrets(const std::vector<Row>& rows, int64_t since) {
+    // `ids[i]` is extractPeerId(rows[i].peerId), worked out once by the caller.
+    inline std::map<std::string, std::string> ownerSecrets(const std::vector<Row>& rows, const std::vector<std::string>& ids,
+                                                           int64_t since) {
         std::map<std::string, std::pair<int64_t, std::string>> oldest, proven;
-        for (const auto& r: rows) {
+        for (size_t i = 0; i < rows.size(); i++) {
+            const Row& r = rows[i];
             if (r.lastSeen < since) continue;
-            std::string id = extractPeerId(r.peerId);
+            const std::string& id = ids[i];
             auto it = oldest.find(id);
             if (it == oldest.end() || r.firstSeen < it->second.first)
                 oldest[id] = {r.firstSeen, r.secret};
@@ -196,6 +329,12 @@ namespace PeerIdent {
         for (const auto& kv: proven) out[kv.first] = kv.second.second;
         return out;
     }
+    inline std::map<std::string, std::string> ownerSecrets(const std::vector<Row>& rows, int64_t since) {
+        std::vector<std::string> ids;
+        ids.reserve(rows.size());
+        for (const auto& r: rows) ids.push_back(extractPeerId(r.peerId));
+        return ownerSecrets(rows, ids, since);
+    }
 
     // Has this identity been proven by this secret (on any of its rows)?
     inline bool isProven(const std::vector<Row>& rows, const std::string& id, const std::string& secret) {
@@ -208,17 +347,30 @@ namespace PeerIdent {
     // row held by the identity's owner. Without this a node whose IP changed was
     // paid twice for up to a week (the old row keeps passing on DHT provider
     // records), and a squatter's row for someone else's id was paid at all.
-    // Returns indexes into `rows`.
+    // Returns indexes into `rows`, in identity order. One pass to group the rows
+    // by (id, secret), one to pick, so it stays O(n log n) as the table grows.
     inline std::vector<size_t> payableRows(const std::vector<Row>& rows, int64_t now, ProofRule proof = ProofRule()) {
-        auto owners = ownerSecrets(rows, now - OWNER_WINDOW_SECONDS);
+        std::vector<std::string> ids;
+        ids.reserve(rows.size());
+        for (const auto& r: rows) ids.push_back(extractPeerId(r.peerId));
+        auto owners = ownerSecrets(rows, ids, now - OWNER_WINDOW_SECONDS);
+        // Per node (id + secret): proven on any row? first registered when?
+        struct Node { bool proven = false; int64_t firstSeen = INT64_MAX; };
+        std::map<std::pair<std::string, std::string>, Node> nodes;
+        for (size_t i = 0; i < rows.size(); i++) {
+            Node& n = nodes[{ids[i], rows[i].secret}];
+            if (rows[i].provenAt > 0) n.proven = true;
+            if (rows[i].firstSeen < n.firstSeen) n.firstSeen = rows[i].firstSeen;
+        }
         std::map<std::string, size_t> best;
         for (size_t i = 0; i < rows.size(); i++) {
             const Row& r = rows[i];
             if (!r.eligible) continue;
-            std::string id = extractPeerId(r.peerId);
+            const std::string& id = ids[i];
             auto own = owners.find(id);
             if (own != owners.end() && !own->second.empty() && !constTimeEquals(own->second, r.secret)) continue;
-            if (!proof.unprovenMayBePaid(r, now) && !isProven(rows, id, r.secret)) continue;
+            const Node& n = nodes[{id, r.secret}];
+            if (!n.proven && !proof.unprovenMayBePaid(n.firstSeen, now)) continue;
             auto it = best.find(id);
             if (it == best.end() || r.lastSeen > rows[it->second].lastSeen) best[id] = i;
         }

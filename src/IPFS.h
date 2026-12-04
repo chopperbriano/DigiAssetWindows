@@ -107,6 +107,9 @@ private:
     static bool _shouldWarn(std::atomic<long long>& lastWarning);
     // How long a download that IPFS dropped mid-request waits before it is tried again.
     static const unsigned int DROPPED_DOWNLOAD_RETRY_MS = 60000;
+    // How far past its maxTime callOnDownloadSync waits for the worker to report before it
+    // gives up on its own.
+    static const unsigned int SYNC_DOWNLOAD_GRACE_MS = 2000;
     ///peer count + queue depth appended to a timeout warning, so the log says whether the
     ///daemon is cut off or the content just has no provider
     std::string _timeoutContext() const;
@@ -126,11 +129,19 @@ private:
     // Low-level HTTP POST to the local node's API (url = _nodePrefix + command).
     // Returns the response body, or saves it to outputPath when given (binary
     // download). Translates Curl timeout/connection errors into IPFS exceptions.
+    // maxBytes caps an in-memory response (0 = no cap); a bigger one throws exceptionTooLarge.
     std::string
-    _command(const std::string& command, const std::map<std::string, std::string>& data = {}, unsigned int timeout = 0, const std::string& outputPath = "") const;
+    _command(const std::string& command, const std::map<std::string, std::string>& data = {}, unsigned int timeout = 0, const std::string& outputPath = "", size_t maxBytes = 0) const;
 
 
 public:
+    // Largest file the node reads into memory with cat for a download job or a sync download:
+    // asset metadata, vote labels, domain and pool JSON. Real metadata is a few KB (issuance
+    // tools store it raw, which caps it at 2MB); without a limit a CID pointing at a
+    // multi-GB file would be buffered whole by a 24/7 process. Pins don't read the content
+    // and downloadFile streams to disk, so neither is affected.
+    static const size_t IPFS_METADATA_MAX_BYTES = 4 * 1024 * 1024;
+
     // Returns this node's public IP: publicip= from config.cfg when set, otherwise what the
     // external IP-echo services see (getOutboundIP).
     static std::string getIP();
@@ -294,6 +305,13 @@ public:
     public:
         explicit exceptionNoConnection()
             : exception("IPFS Node Likely Down") {}
+    };
+
+    // Thrown when a file is larger than the caller allowed (see IPFS_METADATA_MAX_BYTES).
+    class exceptionTooLarge : public exception {
+    public:
+        explicit exceptionTooLarge()
+            : exception("File too large") {}
     };
 };
 

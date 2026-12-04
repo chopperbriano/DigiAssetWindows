@@ -11,14 +11,24 @@
 http://opensource.org/licenses/MIT. -->
             <tt class="docutils literal">getassetholders</tt>
             <p>
-                Returns a list of all addresses holding a specific asset and the
-                quantity they hold.
+                Returns the addresses holding a specific asset and the quantity
+                they hold, in address order. At most 10000 holders are returned
+                unless a limit is given; page through larger assets with
+                <tt>offset</tt>. DigiByte itself (assetIndex 1) is not supported.
             </p>
             <div class="section" id="input">
                 <h2>Input Parameters</h2>
                 <p>
-                    <tt>assetIndex</tt> (unsigned int): The index of the asset
-                    for which holder information is requested.
+                    <tt>assetIndex</tt> (unsigned int) or <tt>assetId</tt>
+                    (string): The asset for which holder information is requested.
+                </p>
+                <p>
+                    <tt>limit</tt> (unsigned int, optional, default 10000): The
+                    most holders to return. 0 returns them all.
+                </p>
+                <p>
+                    <tt>offset</tt> (unsigned int, optional, default 0): The
+                    number of holders to skip first.
                 </p>
             </div>
             <div class="section" id="output">

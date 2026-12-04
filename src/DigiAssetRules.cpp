@@ -861,8 +861,9 @@ Json::Value DigiAssetRules::toJSON() {
                 options[option.address] = "Label corrupt";
             }
             vote["options"] = options;
-        } catch (const IPFS::exception& e) {
-            //labels could not be fetched in time.  Still answer with the addresses - an asset
+        } catch (const std::exception& e) {
+            //labels could not be fetched in time (IPFS::exceptionTimeout), were too large, or
+            //the daemon returned an error.  Still answer with the addresses - an asset
             //whose label file is unavailable must not make getassetdata fail outright
             Json::Value options(Json::objectValue);
             vector<VoteOption> voteOptions = _voteOptions;
