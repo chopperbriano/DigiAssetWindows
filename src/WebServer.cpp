@@ -127,22 +127,56 @@ std::string WebServer::getExternalIP() {
     return getOutboundIP();
 }
 
-// Returns the address outbound traffic leaves from, fetching it once from api.ipify.org
-// (5s timeout) and caching the result. Trailing whitespace/newlines are trimmed; on any
-// error the value is cached as "unknown". Subsequent calls return the cached string.
+// Returns the address outbound traffic leaves from. The first call looks it up from
+// api.ipify.org (5s timeout) as before. After that the value is refreshed on a background
+// thread - every 10 minutes, every minute while it is "unknown" - so the dashboard's
+// External IP and port checks follow a home router that came back from a reboot with a
+// new IP. It used to be fetched once per run: a new IP was never noticed, and a lookup
+// that failed at start-up (node started while the router was still rebooting) left
+// "unknown" until the app was restarted. The pool keepalive always looked it up afresh.
 std::string WebServer::getOutboundIP() {
-    if (_externalIPFetched) return _externalIP;
-    try {
-        _externalIP = CurlHandler::get("http://api.ipify.org", 5000);
-        // Trim whitespace/newlines
-        while (!_externalIP.empty() && (_externalIP.back() == '\n' || _externalIP.back() == '\r' || _externalIP.back() == ' ')) {
-            _externalIP.pop_back();
-        }
-    } catch (...) {
-        _externalIP = "unknown";
+    std::shared_ptr<OutboundIpState> st = _outboundIp;
+    std::lock_guard<std::mutex> lk(st->m);
+    if (!st->fetched) {
+        try {
+            st->ip = CurlHandler::get("http://api.ipify.org", 5000);
+            // Trim whitespace/newlines
+            while (!st->ip.empty() && (st->ip.back() == '\n' || st->ip.back() == '\r' || st->ip.back() == ' ')) {
+                st->ip.pop_back();
+            }
+        } catch (...) {}
+        if (st->ip.empty()) st->ip = "unknown";
+        st->fetched = true;
+        st->checkedAt = std::chrono::steady_clock::now();
+        return st->ip;
     }
-    _externalIPFetched = true;
-    return _externalIP;
+    auto every = (st->ip == "unknown") ? std::chrono::minutes(1) : std::chrono::minutes(10);
+    if (!st->refreshing && !_stopRequested && std::chrono::steady_clock::now() - st->checkedAt >= every) {
+        st->refreshing = true;
+        //detached and holding its own reference to the state: stop() never waits on a
+        //lookup (all three services can take 45s to fail while the connection is down)
+        std::thread([st]() {
+            //the same three services the pool keepalive uses; keeps the last good address
+            //while all of them fail
+            std::string ip;
+            try {
+                ip = IPFS::getOutboundIP();
+            } catch (...) {}
+            std::string before;
+            {
+                std::lock_guard<std::mutex> lk2(st->m);
+                before = st->ip;
+                if (!ip.empty()) st->ip = ip;
+                st->checkedAt = std::chrono::steady_clock::now();
+                st->refreshing = false;
+            }
+            if (!ip.empty() && !before.empty() && before != "unknown" && ip != before) {
+                Log::GetInstance()->addMessage("External IP changed from " + before + " to " + ip +
+                                               " (router restarted, or a new address from the ISP)");
+            }
+        }).detach();
+    }
+    return st->ip;
 }
 
 // Assembles the live node-status snapshot served at /api/status.json. Pulls from

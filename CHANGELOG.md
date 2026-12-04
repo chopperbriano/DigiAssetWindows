@@ -20,6 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.153 — the dashboard follows a new IP after a router restart
+
+- **External IP is refreshed while the node runs.** The dashboard's External IP, the
+  port-4001 self-check and the IPFS-announce check used an address looked up once at
+  start-up. A router restart that brought a new IP was never noticed until the app was
+  restarted. A lookup that failed at start-up (node started while the router was still
+  coming back) showed `unknown` for the whole run. It is now refreshed in the background
+  every 10 minutes (every minute while `unknown`), using the same three lookup services
+  as the pool keepalive, and a change is logged: `External IP changed from A to B`.
+- What the pool sees was already right: the keepalive looks the IP up afresh every 20
+  minutes, so a new IP reached the pool without a restart.
+
 ## Scripts after win.152 — a Taproot payout address if you want one (setup 2.43.0)
 
 - **Install asks what kind of payout address to create** when it makes one in the

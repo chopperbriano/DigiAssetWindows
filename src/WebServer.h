@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,8 +44,10 @@ public:
 
     // This node's public IP: publicip= from config.cfg when set, otherwise getOutboundIP().
     std::string getExternalIP();
-    // The address outbound traffic leaves from, per api.ipify.org (cached, fetched once;
-    // "unknown" on failure).
+    // The address outbound traffic leaves from. Looked up on the first call, then
+    // refreshed in the background every 10 minutes (every minute while still "unknown"),
+    // so a home router that gets a new IP on reboot is picked up without a restart.
+    // Never blocks after the first call; "unknown" until a lookup has succeeded.
     std::string getOutboundIP();
 
 private:
@@ -69,9 +72,16 @@ private:
     std::atomic<bool> _running{false};
     std::atomic<bool> _stopRequested{false};
 
-    // Cached external IP
-    std::string _externalIP;
-    bool _externalIPFetched = false;
+    // Cached external IP (see getOutboundIP). Shared with the detached refresh thread, so
+    // stop() never waits on a lookup and the thread never outlives what it writes to.
+    struct OutboundIpState {
+        std::mutex m;
+        std::string ip;
+        bool fetched = false;
+        bool refreshing = false;
+        std::chrono::steady_clock::time_point checkedAt;
+    };
+    std::shared_ptr<OutboundIpState> _outboundIp = std::make_shared<OutboundIpState>();
 
     // Process start, captured at construction, for the dashboard uptime figure.
     std::chrono::steady_clock::time_point _startTime = std::chrono::steady_clock::now();
