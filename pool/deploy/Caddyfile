@@ -45,7 +45,7 @@
 	# /peer/* is how peer pools reach each other over HTTPS (token-gated).
 	# /proof is a node's answer to its storage challenge; without it here the
 	# answer hit the static site, got 405, and no remote node could ever pass.
-	@api path /permanent/* /list/* /keepalive /proof /nodes.json /map.json /bad.json /pool/stats.json /peer/*
+	@api path /permanent/* /list/* /keepalive /proof /identity /nodes.json /map.json /bad.json /pool/stats.json /peer/*
 	handle @api {
 		# Every pool request is small; the pool server refuses bodies over 64 KB.
 		request_body {

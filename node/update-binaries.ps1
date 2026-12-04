@@ -30,7 +30,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '2.5.0'
+$ScriptVersion = '2.6.0'
 # A real Windows .exe starts with 'MZ'. Reject a truncated download or an HTML
 # error body before we overwrite a working binary with garbage.
 function Test-ValidExe($path) {
@@ -41,6 +41,9 @@ function Test-ValidExe($path) {
 }
 $Supervisors = @('DigiStampNode','DigiStampMaintenance')
 $Repo     = 'chopperbriano/DigiAssetWindows'
+# Release signing key, public half (tools/release-key.ps1). A release is only
+# installed if its SHA256SUMS.sig verifies against it - same rule as setup.
+$ReleasePublicKey = '<RSAKeyValue><Modulus>s/xQsmSkcWTLaVt7oz71hZYUeNQNEGw83gMh502QSS9ULT8wU7sNTfj32Bb4KaWZTrjg2Mz4lTUbexeV/3/A7OX/MRRrSHbOksP0uvdMgfMZUveTG+pFc9PTOvMEvT4OUOYX+Et4GDlYhoZL6Xo/bI4I9fb8Hssi/AIE/ifzmzq1Wjob/+Q/8/940ehZo5MYY35Q9MNiHyTogprjlVo2uMIYH8h3ZJFLXpJArM58NRGxTwS/HeAA62nQGxeXd+Z+3pyJeZDZy08IrrOcJxrIKgFY+/vdeJF4DtZg+roEz2k8jxBQG9IuN25lQN68rz66qmzIlfhCeO1DodVprgFQKg5VoZ7O6JnzjHb1Zz/z7w+3uh/JltSBUoWL10rLAigT92Wyg5U/7ZYQzoaypWkIm65au4MeDhj0bl3TfLIuX+vb3Q5VQ82WJHkc416BpjzpqSxm1EmGaDj6NyAm9hmY83xs+poRtBP6TgF9XreDXPfTWiD9xsYbyWJgC6Qsm4+F</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildDir = Join-Path $RepoRoot 'build'
 $Tmp      = Join-Path $env:TEMP 'digiasset-update'
@@ -102,27 +105,41 @@ $items = @(
     @{ name = 'DigiAssetPoolServer.exe';  buildSub = 'pool'; proc = 'DigiAssetPoolServer'; restart = $true;  want = $wantPool }
 )
 
-# Release SHA256SUMS, fetched once and cached for the whole run. $null when the
-# release does not publish one (anything before win.133), in which case the exe is
-# still format-checked but not hash-verified.
-#
-# Honest scope: the sums ship in the same release as the binaries, so this catches a
-# corrupt/truncated download or a wrong file attached to a release - not a hostile
-# release, which would need Authenticode signing to detect.
+# The release's SHA256SUMS, fetched once for the whole run from the tag read
+# above (not releases/latest, so sums and files are one release), and only
+# accepted if SHA256SUMS.sig verifies against $ReleasePublicKey. Anything that
+# fails - missing sums, missing or bad signature - stops the update: an
+# unverified exe never replaces a working one.
 $script:ReleaseSums = $null
-$script:ReleaseSumsTried = $false
+$script:ReleaseBase = if ($tag) { "https://github.com/$Repo/releases/download/$tag" } else { "https://github.com/$Repo/releases/latest/download" }
 function Get-ReleaseChecksums {
-    if ($script:ReleaseSumsTried) { return $script:ReleaseSums }
-    $script:ReleaseSumsTried = $true
+    if ($script:ReleaseSums) { return $script:ReleaseSums }
     $out = Join-Path $Tmp 'SHA256SUMS'
-    try { Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest/download/SHA256SUMS" -OutFile $out -UseBasicParsing -TimeoutSec 60 }
-    catch { Write-Host '  (this release publishes no SHA256SUMS - format check only)' -ForegroundColor Yellow; return $null }
+    $sig = "$out.sig"
+    try {
+        Invoke-WebRequest -Uri "$script:ReleaseBase/SHA256SUMS" -OutFile $out -UseBasicParsing -TimeoutSec 60
+        Invoke-WebRequest -Uri "$script:ReleaseBase/SHA256SUMS.sig" -OutFile $sig -UseBasicParsing -TimeoutSec 60
+    } catch { throw "this release has no signed SHA256SUMS ($($_.Exception.Message)) - not updating" }
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+    $rsa.PersistKeyInCsp = $false
+    $rsa.FromXmlString($ReleasePublicKey)
+    $ok = $false
+    try { $ok = $rsa.VerifyData([IO.File]::ReadAllBytes($out), 'SHA256', [Convert]::FromBase64String(([IO.File]::ReadAllText($sig)).Trim())) } catch {}
+    if (-not $ok) { throw 'the release signature does NOT verify against the release key - it may have been tampered with. Not updating.' }
+    Write-Host '  release signature verified' -ForegroundColor Green
     $map = @{}
     foreach ($line in (Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$') { $map[$Matches[2]] = $Matches[1].ToLower() }
     }
-    if ($map.Count -gt 0) { $script:ReleaseSums = $map }
-    return $script:ReleaseSums
+    if ($map.Count -eq 0) { throw 'the signed SHA256SUMS is empty - not updating' }
+    $script:ReleaseSums = $map
+    return $map
+}
+
+# Check the release signature up front, before anything is stopped or paused.
+if (-not $FromBuild) {
+    try { $null = Get-ReleaseChecksums }
+    catch { Write-Host "NOT UPDATING: $($_.Exception.Message)" -ForegroundColor Red; return }
 }
 
 # Resolve the new exe (download from the release, or the local build path).
@@ -132,7 +149,8 @@ function Get-SourceExe($item) {
         if (Test-Path $p) { return $p } else { return $null }
     }
     $sums = Get-ReleaseChecksums
-    $url = "https://github.com/$Repo/releases/latest/download/$($item.name)"
+    if (-not $sums.ContainsKey($item.name)) { Write-Host "  $($item.name) is not in the signed SHA256SUMS - skipped" -ForegroundColor Yellow; return $null }
+    $url = "$script:ReleaseBase/$($item.name)"
     $out = Join-Path $Tmp $item.name
     for ($i = 1; $i -le 3; $i++) {
         try {
@@ -140,19 +158,17 @@ function Get-SourceExe($item) {
             # Verify it's a real exe (not a truncated download or an HTML/error
             # body) BEFORE we let it overwrite the working binary.
             if (Test-ValidExe $out) {
-                if ($sums -and $sums.ContainsKey($item.name)) {
-                    $got = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower()
-                    if ($got -ne $sums[$item.name]) {
-                        # Retry rather than return: a corrupted transfer usually
-                        # succeeds on the next attempt, and the working exe is
-                        # untouched either way.
-                        Write-Host "  CHECKSUM MISMATCH on $($item.name) (retry $i)" -ForegroundColor Red
-                        Write-Host "    expected $($sums[$item.name])" -ForegroundColor DarkGray
-                        Write-Host "    got      $got" -ForegroundColor DarkGray
-                        Start-Sleep -Seconds (2 * $i); continue
-                    }
-                    Write-Host "  $($item.name) checksum OK" -ForegroundColor Green
+                $got = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower()
+                if ($got -ne $sums[$item.name]) {
+                    # Retry rather than return: a corrupted transfer usually
+                    # succeeds on the next attempt, and the working exe is
+                    # untouched either way.
+                    Write-Host "  CHECKSUM MISMATCH on $($item.name) (retry $i)" -ForegroundColor Red
+                    Write-Host "    expected $($sums[$item.name])" -ForegroundColor DarkGray
+                    Write-Host "    got      $got" -ForegroundColor DarkGray
+                    Start-Sleep -Seconds (2 * $i); continue
                 }
+                Write-Host "  $($item.name) checksum OK" -ForegroundColor Green
                 return $out
             }
             Write-Host "  downloaded $($item.name) failed validation (retry $i)..." -ForegroundColor Yellow
@@ -175,9 +191,13 @@ function Update-WebConsole {
             Write-Host "  + web console (from build)" -ForegroundColor Green
         } else {
             $zip = Join-Path $Tmp 'web.zip'
-            try { Invoke-WebRequest "https://github.com/$Repo/releases/latest/download/web.zip" -OutFile $zip -UseBasicParsing -TimeoutSec 120 }
-            catch { Write-Host "  (web.zip not in this release - keeping existing web console)" -ForegroundColor DarkGray; return }
-            if (-not (Test-Path $zip) -or (Get-Item $zip).Length -lt 1KB) { return }
+            $sums = Get-ReleaseChecksums
+            if (-not $sums.ContainsKey('web.zip')) { Write-Host "  (web.zip not in this release - keeping existing web console)" -ForegroundColor DarkGray; return }
+            try { Invoke-WebRequest "$script:ReleaseBase/web.zip" -OutFile $zip -UseBasicParsing -TimeoutSec 120 }
+            catch { Write-Host "  (web.zip download failed - keeping existing web console)" -ForegroundColor DarkGray; return }
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $sums['web.zip']) {
+                Write-Host "  (web.zip failed its signed checksum - keeping existing web console)" -ForegroundColor Yellow; return
+            }
             if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
             Expand-Archive -Path $zip -DestinationPath $DigiAssetDir -Force   # zip has a top-level web\ folder
             Write-Host "  + web console (from release)" -ForegroundColor Green

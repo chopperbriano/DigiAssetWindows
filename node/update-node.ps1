@@ -31,6 +31,9 @@ $ErrorActionPreference = 'Stop'
 $Repo        = 'chopperbriano/DigiAssetWindows'
 $Supervisors = @('DigiStampNode', 'DigiStampMaintenance')   # auto-restart tasks to pause during the swap
 $Files       = @('DigiAssetWindows.exe', 'DigiAssetWindows-cli.exe')
+# Release signing key, public half (tools\release-key.ps1). Nothing from a
+# release is installed unless its SHA256SUMS.sig verifies against it.
+$ReleasePublicKey = '<RSAKeyValue><Modulus>s/xQsmSkcWTLaVt7oz71hZYUeNQNEGw83gMh502QSS9ULT8wU7sNTfj32Bb4KaWZTrjg2Mz4lTUbexeV/3/A7OX/MRRrSHbOksP0uvdMgfMZUveTG+pFc9PTOvMEvT4OUOYX+Et4GDlYhoZL6Xo/bI4I9fb8Hssi/AIE/ifzmzq1Wjob/+Q/8/940ehZo5MYY35Q9MNiHyTogprjlVo2uMIYH8h3ZJFLXpJArM58NRGxTwS/HeAA62nQGxeXd+Z+3pyJeZDZy08IrrOcJxrIKgFY+/vdeJF4DtZg+roEz2k8jxBQG9IuN25lQN68rz66qmzIlfhCeO1DodVprgFQKg5VoZ7O6JnzjHb1Zz/z7w+3uh/JltSBUoWL10rLAigT92Wyg5U/7ZYQzoaypWkIm65au4MeDhj0bl3TfLIuX+vb3Q5VQ82WJHkc416BpjzpqSxm1EmGaDj6NyAm9hmY83xs+poRtBP6TgF9XreDXPfTWiD9xsYbyWJgC6Qsm4+F</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 
 function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 
@@ -39,11 +42,14 @@ function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 # the release. Non-fatal: a release without web.zip just leaves the existing
 # web\ in place, and the swapped exe still runs fine.
 function Update-WebAssets($dir, $repo) {
-    $url = "https://github.com/$repo/releases/latest/download/web.zip"
+    try { $sums = Get-SignedSums } catch { Say "  (web console not updated: $($_.Exception.Message))" 'Yellow'; return }
+    if (-not $sums.ContainsKey('web.zip')) { Say '  (web.zip not in this release - keeping existing web console)' 'DarkGray'; return }
     $zip = Join-Path $env:TEMP 'dgb-web.zip'
-    try { Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120 }
-    catch { Say '  (web.zip not in this release - keeping existing web console)' 'DarkGray'; return }
-    if (-not (Test-Path $zip) -or (Get-Item $zip).Length -lt 1KB) { return }
+    try { Invoke-WebRequest -Uri "$script:ReleaseBase/web.zip" -OutFile $zip -UseBasicParsing -TimeoutSec 120 }
+    catch { Say '  (web.zip download failed - keeping existing web console)' 'DarkGray'; return }
+    if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $sums['web.zip']) {
+        Say '  (web.zip failed its signed checksum - keeping existing web console)' 'Yellow'; return
+    }
     try {
         $dest = Join-Path $dir 'web'
         if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
@@ -51,6 +57,33 @@ function Update-WebAssets($dir, $repo) {
         Say '  updated web console (dashboard + RPC reference)' 'Green'
     } catch { Say "  (could not extract web.zip: $($_.Exception.Message))" 'Yellow' }
     finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+}
+
+# The release's SHA256SUMS as a name -> hash map, accepted only if SHA256SUMS.sig
+# verifies against $ReleasePublicKey. Throws otherwise. Fetched once per run, from
+# the tag read below (not releases/latest), so sums and files are one release.
+$script:SignedSums = $null
+$script:ReleaseBase = "https://github.com/$Repo/releases/latest/download"
+function Get-SignedSums {
+    if ($script:SignedSums) { return $script:SignedSums }
+    $sf = Join-Path $env:TEMP 'dgb-SHA256SUMS'
+    try {
+        Invoke-WebRequest -Uri "$script:ReleaseBase/SHA256SUMS" -OutFile $sf -UseBasicParsing -TimeoutSec 60
+        Invoke-WebRequest -Uri "$script:ReleaseBase/SHA256SUMS.sig" -OutFile "$sf.sig" -UseBasicParsing -TimeoutSec 60
+    } catch { throw "this release has no signed SHA256SUMS ($($_.Exception.Message))" }
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+    $rsa.PersistKeyInCsp = $false
+    $rsa.FromXmlString($ReleasePublicKey)
+    $ok = $false
+    try { $ok = $rsa.VerifyData([IO.File]::ReadAllBytes($sf), 'SHA256', [Convert]::FromBase64String(([IO.File]::ReadAllText("$sf.sig")).Trim())) } catch {}
+    if (-not $ok) { throw 'the release signature does NOT verify against the release key - it may have been tampered with' }
+    $map = @{}
+    foreach ($line in (Get-Content $sf)) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$') { $map[$Matches[2]] = $Matches[1].ToLower() }
+    }
+    if ($map.Count -eq 0) { throw 'the signed SHA256SUMS is empty' }
+    $script:SignedSums = $map
+    return $map
 }
 
 # A real Windows .exe starts with 'MZ' and is not tiny - reject a truncated
@@ -73,7 +106,7 @@ if (-not $admin) {
     throw 'Run this in an elevated (Administrator) PowerShell.'
 }
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 Say "=== Update DigiAsset node binaries  (v$ScriptVersion) ===" 'Cyan'
 if (-not (Test-Path $DigiAssetDir)) { throw "Node folder not found: $DigiAssetDir (pass -DigiAssetDir)." }
 
@@ -81,6 +114,7 @@ if (-not (Test-Path $DigiAssetDir)) { throw "Node folder not found: $DigiAssetDi
 $tag = ''
 try { $tag = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'node-updater' } -TimeoutSec 20).tag_name } catch {}
 Say ("Latest release: " + $(if ($tag) { $tag } else { '(could not read - will still try)' })) 'White'
+if ($tag) { $script:ReleaseBase = "https://github.com/$Repo/releases/download/$tag" }
 
 # Already up to date?
 # Still refresh the web console before returning. The exes and the :8090 console
@@ -103,7 +137,7 @@ $tmp = Join-Path $env:TEMP 'dgb-node-update'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $downloaded = @{}
 foreach ($f in $Files) {
-    $url = "https://github.com/$Repo/releases/latest/download/$f"
+    $url = "$script:ReleaseBase/$f"
     $out = Join-Path $tmp $f
     Say "Downloading $f..."
     $ok = $false
@@ -115,25 +149,16 @@ foreach ($f in $Files) {
     $downloaded[$f] = $out
 }
 
-# Check each download against the release's SHA256SUMS before anything installed
-# is touched. A mismatch is fatal; a release without SHA256SUMS (before win.133)
-# falls back to the format check above, as setup-digiasset.ps1 does.
-$sums = $null
-try {
-    $sf = Join-Path $tmp 'SHA256SUMS'
-    Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest/download/SHA256SUMS" -OutFile $sf -UseBasicParsing -TimeoutSec 60
-    $sums = Get-Content $sf
-} catch { Say '  (this release publishes no SHA256SUMS - format check only)' 'Yellow' }
-if ($sums) {
-    foreach ($f in $Files) {
-        $line = $sums | Where-Object { $_ -match ("\s\*?" + [regex]::Escape($f) + "$") } | Select-Object -First 1
-        if (-not $line) { throw "SHA256SUMS has no entry for $f - not installing it." }
-        $want = ($line -split '\s+')[0].ToLower()
-        $got = (Get-FileHash $downloaded[$f] -Algorithm SHA256).Hash.ToLower()
-        if ($want -ne $got) { throw "$f failed its SHA256 check - not installing it. The installed binaries are untouched." }
-    }
-    Say '  checksums verified (SHA256SUMS)' 'Green'
+# Check each download against the release's SIGNED SHA256SUMS before anything
+# installed is touched. No signature, a bad signature, a missing entry or a
+# mismatch all stop here with the installed binaries untouched.
+$sums = Get-SignedSums
+foreach ($f in $Files) {
+    if (-not $sums.ContainsKey($f)) { throw "the signed SHA256SUMS has no entry for $f - not installing it." }
+    $got = (Get-FileHash $downloaded[$f] -Algorithm SHA256).Hash.ToLower()
+    if ($sums[$f] -ne $got) { throw "$f failed its signed SHA256 check - not installing it. The installed binaries are untouched." }
 }
+Say '  release signature and checksums verified' 'Green'
 
 # Pause the auto-restart tasks so they can't relaunch the old exe during the swap.
 # Disabling a task does not stop the copy of it already running since logon - the

@@ -345,6 +345,20 @@ int main(int /*argc*/, char** /*argv*/) {
                       << "\n";
         }
 
+        // Identity proof (POST /identity, PeerIdent.h). On unless poolidentity=0.
+        // With poolrequireidentity=1 (default) only nodes that proved they hold
+        // their IPFS key are paid; nodes registered before this pool first asked
+        // for proof keep being paid for 30 days while they update.
+        {
+            bool identity = readConfigInt(cfg, "poolidentity", 1) != 0;
+            bool require = identity && readConfigInt(cfg, "poolrequireidentity", 1) != 0;
+            server->setIdentityApi(identity ? ipfsApi : "");
+            db->setRequireIdentity(require);
+            std::cout << "  identity proof: " << (identity ? "ON" : "off (poolidentity=0)")
+                      << (require ? ", required for payouts (nodes registered before it was turned on have 30 days)" : "")
+                      << "  proven so far: " << db->countProvenIdentities() << "\n";
+        }
+
         // Donation/treasury stats page (GET /pool/stats.json). Optional — if
         // the donation address or RPC creds are unset the endpoint reports
         // zeros. Uses the SAME DigiByte Core RPC creds the payout path uses.

@@ -226,6 +226,11 @@ public:
     // a pool's storage challenge, so callers check isPinned first: this must
     // never be the node fetching a file it does not hold. Throws on failure.
     std::string catRange(const std::string& cid, uint64_t offset, uint64_t length) const;
+    // Signs `data` with this node's libp2p key (kubo key/sign, key "self") and
+    // returns the multibase signature. A pool uses it to confirm the node really
+    // is the IPFS id it registers under. Throws if kubo can't sign (kubo older
+    // than 0.25, or the API is down).
+    std::string signWithPeerKey(const std::string& data) const;
     // Blocking download of a CID to filePath; optionally pins it first (used for
     // startup files that must be present).
     void downloadFile(const std::string& cid, const std::string& filePath, bool pinAlso = false);

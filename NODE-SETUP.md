@@ -161,6 +161,22 @@ the binaries and the web console in, and restarts it.
 start-up tasks): re-run the one-line install. It keeps your config, payout address
 and wallet.
 
+**Check this PC** (read-only, changes nothing): what is installed and running, whether
+DigiByte, IPFS and the node agree with each other (RPC login and port), ports held by the
+wrong program, and folders other accounts can change. Run it before installing on a PC
+that already has DigiByte Core or IPFS, or when something seems off:
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Check
+```
+
+**Already have DigiByte Core or IPFS?** The installer uses them instead of installing
+second copies: a DigiByte Core that is 9.26.7 or newer is used where it is; an existing
+full blockchain and wallet (usually `%APPDATA%\DigiByte`) are used in place, with no
+re-download, and its `digibyte.conf` is kept as `digibyte.conf.before-digiasset`; a
+standalone kubo (not IPFS Desktop) is used as-is and never stopped by setup. A pruned
+chain can't serve DigiAssets, so it is left alone and a full chain is downloaded.
+
 **Fix settings and permissions only**: use this when `digibyte.conf` or `config.cfg`
 won't save, when the DigiByte wallet shows a **Welcome** screen offering to download
 the whole blockchain, or to add the Start-menu shortcuts and taskbar pins. Close the

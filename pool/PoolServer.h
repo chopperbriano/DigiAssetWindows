@@ -85,6 +85,15 @@ public:
         _plan = plan;
     }
 
+    // Identity proof (POST /identity). The keepalive reply hands a node that
+    // has not proven its IPFS identity a one-time nonce; the node signs it with
+    // its libp2p key (kubo key/sign) and the pool checks the signature with its
+    // own kubo at `ipfsApi` (key/verify). Empty = proofs off. Set before start().
+    void setIdentityApi(const std::string& ipfsApi) {
+        _identityApi = ipfsApi;
+        if (!_identityApi.empty() && _identityApi.back() != '/') _identityApi += '/';
+    }
+
     // Info needed to serve GET /pool/stats.json (the public donation/balance
     // page). The donation address is published on the web page; the RPC creds
     // let the server read the wallet balance + amount received. All optional —
@@ -294,6 +303,16 @@ private:
     static const unsigned int MAX_NODE_ROWS = 5000;
     std::mutex _regMutex;
     std::map<std::string, std::vector<int64_t>> _newRowsByIp;   // clientIp -> new-row times, last 24h
+
+    // Identity proof state. Nonces are keyed by libp2p id + the secret's hash,
+    // so a stranger asking for a nonce for someone else's id can't replace the
+    // one the real node is about to sign. One-time, 15-minute life.
+    std::string _identityApi;
+    std::mutex _identityMutex;
+    struct IdentityNonce { std::string nonce; int64_t issuedAt = 0; };
+    std::map<std::string, IdentityNonce> _identityNonces;
+    std::string identityNonceFor(const std::string& id, const std::string& secret);
+    void handleIdentity(const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody);
 
     // POST /peer/announce only queues the URL; the discovery thread probes it
     // on its next cycle, so an announcement never holds a request worker for

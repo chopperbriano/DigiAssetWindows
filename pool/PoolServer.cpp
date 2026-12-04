@@ -686,6 +686,12 @@ void PoolServer::handleRequest(const std::string& method,
         return;
     }
 
+    // --- POST /identity (a node proving it holds its IPFS key) ------------
+    if (method == "POST" && path == "/identity") {
+        handleIdentity(body, clientIp, outStatus, outBody);
+        return;
+    }
+
     // --- POST /proof (a node's answer to its storage challenge) -----------
     if (method == "POST" && path == "/proof") {
         handleProof(body, outStatus, outBody);
@@ -1777,7 +1783,7 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
     auto form = parseFormBody(body);
     auto addrIt = form.find("address");
     auto peerIt = form.find("peerId");
-    std::string challenge;
+    std::string challenge, identityNonce;
     if (addrIt != form.end() && peerIt != form.end()
         && !addrIt->second.empty() && !peerIt->second.empty()) {
         try {
@@ -1786,12 +1792,19 @@ void PoolServer::handleKeepalive(const std::string& body, const std::string& cli
             if (registerNode(peerIt->second, addrIt->second, secret, clientIp) &&
                 _db.nodeSecretMatches(peerIt->second, secret))
                 challenge = challengeFor(peerIt->second);
+            // Not proven yet (or refused because someone else claimed this id
+            // first): offer a nonce, so the real node can prove itself.
+            std::string id = PeerIdent::extractPeerId(peerIt->second);
+            if (!_identityApi.empty() && !secret.empty() && PeerIdent::isValidRegistration(peerIt->second) &&
+                !_db.identityProven(id, secret))
+                identityNonce = identityNonceFor(id, secret);
         } catch (...) {}
     }
     // Match mctrivia's server response exactly — existing clients parse it
     // as the expected-ok sentinel. Don't "fix" this string.
     outBody = "{\"error\":\"unsubscribe failed will time out anyways\"";
     if (!challenge.empty()) outBody += ",\"challenge\":" + challenge;
+    if (!identityNonce.empty()) outBody += ",\"identity\":{\"nonce\":\"" + identityNonce + "\"}";
     outBody += "}";
 }
 
@@ -1829,6 +1842,104 @@ bool PoolServer::registerNode(const std::string& peerId, const std::string& payo
                           " new registrations a day from one address, or the node table is full)");
     }
     return r == PoolDatabase::Upsert::Inserted || r == PoolDatabase::Upsert::Updated;
+}
+
+namespace {
+    std::string sha256Hex(const std::string& s) {
+        SHA256 h;
+        h.update(s);
+        return SHA256::toString(h.digest());
+    }
+}
+
+std::string PoolServer::identityNonceFor(const std::string& id, const std::string& secret) {
+    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch()).count();
+    std::string key = id + "|" + sha256Hex(secret);
+    std::lock_guard<std::mutex> lk(_identityMutex);
+    auto it = _identityNonces.find(key);
+    if (it != _identityNonces.end() && now - it->second.issuedAt < 600) return it->second.nonce;   // reuse while fresh
+    if (_identityNonces.size() > 20000) {
+        for (auto e = _identityNonces.begin(); e != _identityNonces.end();)
+            e = (now - e->second.issuedAt > 900) ? _identityNonces.erase(e) : std::next(e);
+        if (_identityNonces.size() > 20000) _identityNonces.clear();
+    }
+    std::random_device rd;
+    char buf[33];
+    snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", rd(), rd(), rd(), rd());
+    _identityNonces[key] = {buf, now};
+    return buf;
+}
+
+// POST /identity, form-encoded:
+//   peerId=<registration string>&address=<payout>&secret=<secret to own the id>
+//   &oldsecret=<secret being replaced, optional>&nonce=<from keepalive>&signature=<kubo key/sign>
+// The signature is over PeerIdent::identityMessage(nonce, sha256(secret)) with
+// the node's libp2p key. Checked by the pool's own kubo (key/verify), which
+// takes the public key from the peer id itself, so nothing else is trusted.
+void PoolServer::handleIdentity(const std::string& body, const std::string& clientIp, int& outStatus, std::string& outBody) {
+    auto form = parseFormBody(body);
+    auto field = [&](const char* k) { auto it = form.find(k); return it == form.end() ? std::string() : it->second; };
+    std::string peerId = field("peerId"), address = field("address"), secret = field("secret");
+    std::string oldSecret = field("oldsecret"), nonce = field("nonce"), signature = field("signature");
+    outStatus = 403;
+    if (_identityApi.empty()) {
+        outStatus = 404;
+        outBody = "{\"ok\":false,\"error\":\"identity proofs are off on this pool\"}";
+        return;
+    }
+    if (!PeerIdent::isValidRegistration(peerId) || !PeerIdent::isPlausiblePayoutAddress(address) ||
+        secret.size() < 16 || secret.size() > 128 || oldSecret.size() > 128 ||
+        nonce.size() != 32 || !PeerIdent::isPlausibleSignature(signature)) {
+        outStatus = 400;
+        outBody = "{\"ok\":false,\"error\":\"malformed proof (a secret of 16+ characters is required)\"}";
+        return;
+    }
+    std::string id = PeerIdent::extractPeerId(peerId);
+    std::string secretHash = sha256Hex(secret);
+    {
+        // The nonce was issued to the secret that registered (the OLD one when
+        // the node is moving to a new secret), so look under both.
+        int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lk(_identityMutex);
+        bool found = false;
+        for (const std::string& s: {secret, oldSecret}) {
+            if (s.empty()) continue;
+            auto it = _identityNonces.find(id + "|" + sha256Hex(s));
+            if (it != _identityNonces.end() && now - it->second.issuedAt <= 900 &&
+                PeerIdent::constTimeEquals(it->second.nonce, nonce)) {
+                _identityNonces.erase(it);   // one use
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            outBody = "{\"ok\":false,\"error\":\"unknown or expired nonce - it comes with the keepalive reply\"}";
+            return;
+        }
+    }
+    std::string reply;
+    try {
+        reply = CurlHandler::postFile(_identityApi + "key/verify?key=" + id + "&signature=" + signature + "&ipns-base=b58mh",
+                                      "file", "message", PeerIdent::identityMessage(nonce, secretHash), 15000);
+    } catch (const std::exception& e) {
+        outStatus = 503;
+        outBody = "{\"ok\":false,\"error\":\"the pool could not reach its own IPFS to check the signature\"}";
+        PoolLog::line(std::string("WARNING: identity check for ") + id + " failed: pool IPFS unreachable (" + e.what() + ")");
+        return;
+    }
+    bool valid = reply.find("\"SignatureValid\":true") != std::string::npos &&
+                 reply.find("\"Id\":\"" + id + "\"") != std::string::npos;
+    if (!valid) {
+        outBody = "{\"ok\":false,\"error\":\"signature does not match this IPFS id\"}";
+        PoolLog::line("WARNING: identity proof for " + id + " from " + clientIp + " failed - signature does not match");
+        return;
+    }
+    _db.claimIdentity(peerId, address, secret, oldSecret, clientIp);
+    PoolLog::line("INFO: node " + id + " proved its IPFS identity" + (oldSecret.empty() ? "" : " and moved to a new secret"));
+    outStatus = 200;
+    outBody = "{\"ok\":true,\"proven\":true}";
 }
 
 // The node's open challenge, or a new one: a byte range of a file the plan

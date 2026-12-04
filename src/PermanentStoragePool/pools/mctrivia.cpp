@@ -302,14 +302,9 @@ void mctrivia::_setConfig(const Config& config) {
     // identity each restart. Read from config; generate + persist on first run.
     _secretCode = config.getString(configPrefix() + "secret", "");
     if (_secretCode.empty()) {
-        //32 characters, each drawn straight from the OS random source: 165 bits.  The
-        //old 8 characters came from an mt19937 seeded once, so at most 2^32 secrets
-        //were possible.  An existing secret is kept, since the pool binds it to this node
-        {
-            static const char chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-            std::random_device rd;
-            for (int i = 0; i < 32; i++) _secretCode += chars[rd() % 36];
-        }
+        //An existing secret is kept, since the pool binds it to this node; an old short
+        //one is replaced through the pool's identity proof (proveIdentity)
+        _secretCode = strongSecret();
         try {
             std::lock_guard<std::mutex> cfgLock(configWriteMutex());
             Config writable("config.cfg");
@@ -478,6 +473,96 @@ void mctrivia::notePermanentFailure(const std::string& what) {
     Log::GetInstance()->addMessage("PSP permanent " + what + streak, Log::WARNING);
     std::lock_guard<std::mutex> lk(_healthMutex);
     _permanentFetchHealth = Health::Broken;
+}
+
+/**
+ * 32 characters, each drawn straight from the OS random source: 165 bits. The
+ * old 8-character secret came from an mt19937 seeded once, so at most 2^32
+ * secrets were possible.
+ */
+std::string mctrivia::strongSecret() {
+    static const char chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::random_device rd;
+    std::string out;
+    for (int i = 0; i < STRONG_SECRET_LENGTH; i++) out += chars[rd() % 36];
+    return out;
+}
+
+/**
+ * Prove to the pool that this node holds the IPFS key of the id it registers
+ * under, when the keepalive reply asks ("identity":{"nonce":...}). The nonce is
+ * signed with the node's libp2p key (kubo key/sign) and the pool checks it with
+ * its own kubo. Without it, anyone could register this node's IPFS id first and
+ * be paid for its storage; with it, the real node always wins its id back.
+ *
+ * The same exchange retires a short legacy secret: the proof binds a NEW strong
+ * secret (kept in <prefix>secretnext until the pool confirms, so every retry
+ * offers the same one), and only after the pool accepts it does config.cfg's
+ * secret change. Never throws.
+ */
+void mctrivia::proveIdentity(const std::string& response, const std::string& peerId, const std::string& address) {
+    Log* log = Log::GetInstance();
+    try {
+        Json::Value root;
+        Json::CharReaderBuilder builder;
+        std::istringstream in(response);
+        std::string errs;
+        if (!Json::parseFromStream(builder, in, &root, &errs)) return;
+        const Json::Value& idObj = root["identity"];
+        if (!idObj.isObject()) return;   // proven already, or a pool that doesn't ask
+        std::string nonce = idObj.get("nonce", "").asString();
+        if (nonce.size() != 32) return;
+
+        std::string secret = _secretCode;
+        std::string oldSecret;
+        if (_secretCode.size() < (size_t) STRONG_SECRET_LENGTH) {
+            Config cfg("config.cfg");
+            secret = cfg.getString(configPrefix() + "secretnext", "");
+            if (secret.size() < (size_t) STRONG_SECRET_LENGTH) {
+                secret = strongSecret();
+                std::lock_guard<std::mutex> cfgLock(configWriteMutex());
+                Config writable("config.cfg");
+                writable.setString(configPrefix() + "secretnext", secret);
+                writable.write();
+            }
+            oldSecret = _secretCode;
+        }
+
+        //must match PeerIdent::identityMessage in pool/PeerIdent.h
+        SHA256 h;
+        h.update(secret);
+        std::string message = "digiasset-pool-identity:" + nonce + ":" + SHA256::toString(h.digest());
+        std::string signature = AppMain::GetInstance()->getIPFS()->signWithPeerKey(message);
+
+        std::string reply = CurlHandler::post(_baseUrl + "/identity",
+                                              {{"peerId", peerId}, {"address", address}, {"secret", secret},
+                                               {"oldsecret", oldSecret}, {"nonce", nonce}, {"signature", signature}},
+                                              PSP_SERVER_TIMEOUT_MS);
+        if (reply.find("\"proven\":true") == std::string::npos) {
+            long status = CurlHandler::lastHttpStatus();
+            log->addMessage("Pool identity check not accepted (HTTP " + std::to_string(status) + ": " +
+                                    (reply.empty() ? std::string("empty reply") : reply) + ") - tried again at the next check-in",
+                            _identityWarned ? Log::DEBUG : Log::WARNING);
+            _identityWarned = true;
+            return;
+        }
+        if (!oldSecret.empty()) {
+            _secretCode = secret;
+            std::lock_guard<std::mutex> cfgLock(configWriteMutex());
+            Config writable("config.cfg");
+            writable.setString(configPrefix() + "secret", secret);
+            writable.setString(configPrefix() + "secretnext", "");
+            writable.write();
+        }
+        log->addMessage(std::string("The pool confirmed this node's IPFS identity") +
+                                (oldSecret.empty() ? "" : " and its new, stronger pool secret"),
+                        Log::INFO);
+    } catch (const std::exception& e) {
+        log->addMessage(std::string("Pool identity check could not be answered: ") + e.what(),
+                        _identityWarned ? Log::DEBUG : Log::WARNING);
+        _identityWarned = true;
+    } catch (...) {
+    }
 }
 
 /**
@@ -868,7 +953,10 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
                             peerId + ")", Log::DEBUG);
         }
         noteKeepaliveResult(responseOk, "returned UNEXPECTED response: " + describePoolReply(status, response));
-        if (responseOk) answerStorageChallenge(response, peerId);
+        if (responseOk) {
+            answerStorageChallenge(response, peerId);
+            proveIdentity(response, peerId, address);
+        }
     }
 
     //update the bad list

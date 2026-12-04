@@ -20,6 +20,64 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.155 — proven node identity, signed updates, existing installs (setup 2.45.0)
+
+The four items left open by the win.154 review.
+
+**Nodes prove they are the IPFS node they register as** (pool + node; the pool box needs the
+new `DigiAssetPoolServer.exe` and `setup-caddy.ps1` re-run so Caddy forwards `/identity`):
+
+- A node that has not proven itself gets a one-time nonce in its keepalive reply. It signs
+  the nonce with its IPFS key (kubo `key/sign`), and the pool checks the signature with its
+  own kubo (`key/verify`), which reads the public key straight out of the peer id. Until
+  now anyone could register a real node's IPFS id first and be paid for its storage.
+- A proof beats any earlier claim, so a node that a squatter registered first takes its id
+  back, and the squatter's rows stop being paid.
+- With `poolrequireidentity=1` (the default) only proven nodes are paid. Nodes registered
+  before the pool first asked for proof are paid for 30 more days while they update.
+  `poolidentity=0` turns proofs off. Needs kubo 0.25 or newer (IPFS Desktop has it).
+
+**Old pool secrets are replaced.** A node still on the old 8-character secret makes a new
+32-character one and binds it in the same signed proof. config.cfg changes only after the
+pool accepts it; until then the new secret waits in `psp<N>secretnext`, so a retry offers
+the same one.
+
+**Updates are signed** (setup 2.45.0, update-binaries 2.6.0, update-node 1.2.0):
+
+- Every release now carries `SHA256SUMS.sig`, an RSA-3072 signature over `SHA256SUMS` by a
+  release key kept only on the release PC (`tools/release-key.ps1`). Nodes install nothing
+  from a release whose signature does not verify: not the exes, web.zip, the pool server,
+  the node tools, or the maintenance script itself. Before, anyone who could replace files
+  on a GitHub release could push code that every node ran as SYSTEM.
+- Files come from one tagged release, not `releases/latest`, so the sums and the files can't
+  come from two different releases.
+- The maintenance script and node tools update from the signed release instead of `master`,
+  so a script fix reaches nodes with the next release.
+- `vc_redist` must be signed by Microsoft. A DigiByte installer with no published checksum,
+  or an IPFS Desktop installer with no checksum and no code signature, is not run.
+
+**Existing DigiByte Core and IPFS** (setup 2.45.0):
+
+- A DigiByte Core already installed (for example in Program Files) is used if it is
+  9.26.7 or newer, instead of installing a second copy.
+- An existing full blockchain and wallet (usually `%APPDATA%\DigiByte`) are used in place:
+  no multi-day re-download, and the wallet stays where its owner expects it. Before,
+  DigiByte-Qt was pointed at a new, empty folder and the wallet seemed to have vanished.
+  Its RPC login is carried over. Its `digibyte.conf` now includes ours, and the settings ours
+  owns are commented out, not deleted; the original is kept as
+  `digibyte.conf.before-digiasset`. An RPC port that the node itself needs (14024) is
+  moved to 14022. A pruned chain is left alone.
+- A running DigiByte that setup can't stop over RPC is never force-closed. Setup asks you to
+  close it, and stops cleanly if nobody does.
+- A standalone kubo (`ipfs.exe` or a Windows service) is used as-is. IPFS Desktop is not
+  installed beside it, and setup never shuts it down or kills it.
+- config.cfg's DigiByte RPC port and login now follow `digibyte.conf` (install and Repair).
+  A conf with its own `rpcport` used to leave the node talking to 14022.
+- **`-Mode Check`**: a read-only report. It covers what is installed and running, which
+  existing installs setup would use, whether the RPC login and port agree, the kubo version,
+  peers, ports held by the wrong program or open beyond this PC, and folders other accounts
+  can change.
+
 ## 0.3.3-win.154 — security and performance review fixes (pool, node, setup 2.44.0)
 
 From a security and performance review of the pool server, the node and the scripts.

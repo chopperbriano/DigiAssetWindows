@@ -130,7 +130,39 @@ namespace PeerIdent {
         std::string secret;     // the secret bound to the row
         int64_t firstSeen = 0;
         int64_t lastSeen = 0;
+        int64_t provenAt = 0;   // when this secret proved it holds the id's key (0 = never)
         bool eligible = false;  // passes the payout gate (seen, verified, few failures)
+    };
+
+    // The message a node signs with its IPFS key to prove it IS that node: the
+    // pool's one-time nonce, bound to the secret it will register under (by
+    // hash, so the secret itself never travels in the signed text). kubo
+    // prefixes "libp2p-key signed message:" before signing, so the signature
+    // can't be replayed as anything else.
+    inline std::string identityMessage(const std::string& nonce, const std::string& secretSha256Hex) {
+        return "digiasset-pool-identity:" + nonce + ":" + secretSha256Hex;
+    }
+
+    // A multibase signature as kubo returns it (base64url, 'u' prefix).
+    inline bool isPlausibleSignature(const std::string& s) {
+        if (s.size() < 20 || s.size() > 200 || s[0] != 'u') return false;
+        for (char c: s)
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+                return false;
+        return true;
+    }
+
+    // Which rows may be paid before they have proven their identity. Nodes
+    // registered before the pool started asking for proof (`since`) keep being
+    // paid for GRACE_SECONDS while they update; everyone else must prove.
+    // since = 0 turns the requirement off.
+    struct ProofRule {
+        int64_t since = 0;
+        static const int64_t GRACE_SECONDS = 30LL * 24 * 60 * 60;
+        bool unprovenMayBePaid(const Row& r, int64_t now) const {
+            if (since == 0) return true;
+            return r.firstSeen < since && now < since + GRACE_SECONDS;
+        }
     };
 
     // How long a claim on an identity lasts after its rows stop checking in. A
@@ -138,24 +170,38 @@ namespace PeerIdent {
     // with it the secret) can register its id again instead of being locked out.
     const int64_t OWNER_WINDOW_SECONDS = 30LL * 24 * 60 * 60;
 
-    // The secret that owns each identity: the one on the identity's OLDEST row
-    // among rows seen since `since`. A later row for the same id with a
-    // different secret is someone else claiming the node, and is never paid or
-    // allowed in. Empty = an owner row from before secrets existed (any secret
-    // is accepted for it, as before). An id with no recent row has no owner.
+    // The secret that owns each identity, among rows seen since `since`:
+    //   - a secret that PROVED it holds the id's key (the latest proof wins), else
+    //   - the one on the identity's OLDEST row.
+    // A row for the same id with a different secret is someone else claiming
+    // the node, and is never paid or allowed in. A proof overrides any earlier
+    // claim, so the real node can always take its id back from a squatter.
+    // Empty = an unproven owner row from before secrets existed (any secret is
+    // accepted for it, as before). An id with no recent row has no owner.
     inline std::map<std::string, std::string> ownerSecrets(const std::vector<Row>& rows, int64_t since) {
-        std::map<std::string, std::pair<int64_t, std::string>> oldest;
+        std::map<std::string, std::pair<int64_t, std::string>> oldest, proven;
         for (const auto& r: rows) {
             if (r.lastSeen < since) continue;
             std::string id = extractPeerId(r.peerId);
             auto it = oldest.find(id);
-            if (it == oldest.end() || r.firstSeen < it->second.first ||
-                (r.firstSeen == it->second.first && r.peerId < it->first))
+            if (it == oldest.end() || r.firstSeen < it->second.first)
                 oldest[id] = {r.firstSeen, r.secret};
+            if (r.provenAt > 0) {
+                auto pt = proven.find(id);
+                if (pt == proven.end() || r.provenAt > pt->second.first) proven[id] = {r.provenAt, r.secret};
+            }
         }
         std::map<std::string, std::string> out;
         for (const auto& kv: oldest) out[kv.first] = kv.second.second;
+        for (const auto& kv: proven) out[kv.first] = kv.second.second;
         return out;
+    }
+
+    // Has this identity been proven by this secret (on any of its rows)?
+    inline bool isProven(const std::vector<Row>& rows, const std::string& id, const std::string& secret) {
+        for (const auto& r: rows)
+            if (r.provenAt > 0 && extractPeerId(r.peerId) == id && constTimeEquals(r.secret, secret)) return true;
+        return false;
     }
 
     // The rows to pay: at most ONE per identity, the most recently seen eligible
@@ -163,7 +209,7 @@ namespace PeerIdent {
     // paid twice for up to a week (the old row keeps passing on DHT provider
     // records), and a squatter's row for someone else's id was paid at all.
     // Returns indexes into `rows`.
-    inline std::vector<size_t> payableRows(const std::vector<Row>& rows, int64_t now) {
+    inline std::vector<size_t> payableRows(const std::vector<Row>& rows, int64_t now, ProofRule proof = ProofRule()) {
         auto owners = ownerSecrets(rows, now - OWNER_WINDOW_SECONDS);
         std::map<std::string, size_t> best;
         for (size_t i = 0; i < rows.size(); i++) {
@@ -172,6 +218,7 @@ namespace PeerIdent {
             std::string id = extractPeerId(r.peerId);
             auto own = owners.find(id);
             if (own != owners.end() && !own->second.empty() && !constTimeEquals(own->second, r.secret)) continue;
+            if (!proof.unprovenMayBePaid(r, now) && !isProven(rows, id, r.secret)) continue;
             auto it = best.find(id);
             if (it == best.end() || r.lastSeen > rows[it->second].lastSeen) best[id] = i;
         }

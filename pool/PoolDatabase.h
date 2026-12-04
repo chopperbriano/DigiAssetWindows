@@ -11,6 +11,7 @@
 #define DIGIASSET_POOL_DATABASE_H
 
 #include "sqlite3.h"
+#include "PeerIdent.h"
 #include "StoragePlan.h"
 #include <cstdint>
 #include <mutex>
@@ -259,9 +260,28 @@ public:
     void setConfig(const std::string& key, const std::string& value);
     std::string getConfig(const std::string& key, const std::string& defaultValue = "");
 
+    // ---- Identity proof (POST /identity) ----
+    // Has this libp2p id been proven by a node presenting this secret?
+    bool identityProven(const std::string& id, const std::string& secret);
+    // A node proved (by signing the pool's nonce with its IPFS key) that it IS
+    // this libp2p id. Its exact row is created or taken over with `secret` and
+    // `payoutAddress`, and every other row of the id held by `secret` or by
+    // `oldSecret` (the secret it is moving away from) moves to `secret`. Rows
+    // other secrets made for the id stay, but no longer own it, so are not paid.
+    void claimIdentity(const std::string& peerId, const std::string& payoutAddress,
+                       const std::string& secret, const std::string& oldSecret,
+                       const std::string& observedIp);
+    // Payouts require a proven identity, except for nodes registered before the
+    // pool first required it, which get PeerIdent::ProofRule::GRACE_SECONDS to
+    // update. The first call records that start date in pool_config.
+    void setRequireIdentity(bool require);
+    int64_t identitySince() const { return _proof.since; }
+    unsigned int countProvenIdentities();
+
 private:
     sqlite3* _db = nullptr;
     std::mutex _mutex;
+    PeerIdent::ProofRule _proof;
     void exec(const char* sql);
     void buildSchema();
 };

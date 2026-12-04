@@ -89,6 +89,22 @@ within 6 hours anyway:
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Repair
 ```
 
+**Check this PC** (read-only, changes nothing): what is installed and running, whether
+DigiByte, IPFS and the node agree with each other (RPC login and port), ports held by the
+wrong program, and folders other accounts can change. Run it before installing on a PC
+that already has DigiByte Core or IPFS, or when something seems off:
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1" -Mode Check
+```
+
+**Already have DigiByte Core or IPFS?** The installer uses them instead of installing
+second copies: a DigiByte Core that is 9.26.7 or newer is used where it is; an existing
+full blockchain and wallet (usually `%APPDATA%\DigiByte`) are used in place, with no
+re-download, and its `digibyte.conf` is kept as `digibyte.conf.before-digiasset`; a
+standalone kubo (not IPFS Desktop) is used as-is and never stopped by setup. A pruned
+chain can't serve DigiAssets, so it is left alone and a full chain is downloaded.
+
 **Change the ports** — the IPFS port (default 4001, the one the pool checks) and the
 DigiByte P2P port (default 12024). Change them when another node behind the same router
 already uses them. The script asks for the new ports (or pass `-IpfsPort 4002

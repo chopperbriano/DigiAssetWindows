@@ -7,11 +7,10 @@
     web.zip from the repo's web\ folder, and writes a SHA256SUMS file over all of
     them. Prints the `gh release create` command to run next.
 
-    SHA256SUMS exists so a node can detect a corrupt or truncated download before
-    it replaces a working binary (setup-digiasset.ps1 and node\update-binaries.ps1
-    both verify against it). It is NOT protection against a hostile release: the
-    sums ship in the same release as the binaries, so anyone who could swap an exe
-    could swap the sums too. Only Authenticode signing would cover that.
+    SHA256SUMS lists every asset's hash and is signed with the release key
+    (SHA256SUMS.sig, tools\release-key.ps1). Nodes install nothing from a release
+    whose signature does not verify, so swapping files on GitHub is not enough to
+    push code to them: that also takes the private key, which stays on this PC.
 
     Generating it here rather than by hand is the point - a checksum file that is
     only published when someone remembers is worse than none, because the installer
@@ -46,6 +45,14 @@ $Assets = [ordered]@{
     'DigiAssetPoolServer.exe'  = "build\pool\$Config\DigiAssetPoolServer.exe"
     'example.cfg'              = 'example.cfg'
     'seed-digibyte.ps1'        = 'snapshots\seed-digibyte.ps1'
+    # The scripts nodes update themselves from. They come from the SIGNED release
+    # (setup-digiasset.ps1 checks SHA256SUMS.sig), so they ship here, not via master.
+    'setup-digiasset.ps1'      = 'setup-digiasset.ps1'
+    'monitor-node.ps1'         = 'node\monitor-node.ps1'
+    'stop-node.ps1'            = 'node\stop-node.ps1'
+    'update-node.ps1'          = 'node\update-node.ps1'
+    'update-binaries.ps1'      = 'node\update-binaries.ps1'
+    'memwatch.ps1'             = 'node\memwatch.ps1'
 }
 
 Write-Host "Staging release assets -> $OutDir" -ForegroundColor Cyan
@@ -84,6 +91,11 @@ $lines = Get-ChildItem $OutDir -File | Sort-Object Name | ForEach-Object {
     (Join-Path $OutDir 'SHA256SUMS'),
     (($lines -join "`n") + "`n"),
     (New-Object System.Text.ASCIIEncoding))
+
+# Sign SHA256SUMS with the release key (tools\release-key.ps1). Nodes refuse a
+# release without a valid SHA256SUMS.sig, so an unsigned staging is an error.
+& (Join-Path $RepoRoot 'tools\release-key.ps1') -Sign (Join-Path $OutDir 'SHA256SUMS')
+if (-not (Test-Path (Join-Path $OutDir 'SHA256SUMS.sig'))) { throw 'SHA256SUMS was not signed - nodes would refuse this release' }
 
 # Read the version back from the binary that will actually ship, rather than from
 # CMakeLists - this catches a stale build being staged against a bumped WIN_BUILD.

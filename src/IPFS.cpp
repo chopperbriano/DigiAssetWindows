@@ -921,6 +921,16 @@ string IPFS::catRange(const string& cid, uint64_t offset, uint64_t length) const
     return _command("cat?arg=" + cid + "&offset=" + to_string(offset) + "&length=" + to_string(length));
 }
 
+string IPFS::signWithPeerKey(const string& data) const {
+    string response = CurlHandler::postFile(_nodePrefix + "key/sign?key=self&ipns-base=b58mh", "file", "message", data, 15000);
+    Json::Value root;
+    Json::Reader reader;
+    if (!reader.parse(response, root) || !root.isObject() || !root.isMember("Signature")) {
+        throw exception("IPFS could not sign (kubo 0.25 or newer is needed): " + response.substr(0, 200));
+    }
+    return root["Signature"].asString();
+}
+
 bool IPFS::isPinned(const string& cid) const {
     std::lock_guard<std::mutex> lock(_pinnedCacheMutex);
 

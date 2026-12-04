@@ -77,7 +77,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Service','LaunchNode','Repair','SetPorts')]
+    [ValidateSet('Install','Service','LaunchNode','Repair','SetPorts','Check')]
     [string]$Mode           = 'Install',
     [string]$DigiByteDir    = 'C:\DigiByte',
     [string]$DigiAssetDir   = 'C:\DigiAssetWindows',
@@ -144,9 +144,16 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.44.0'
+$SCRIPT_VERSION = '2.45.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
+# Public half of the release signing key (tools\release-key.ps1). Every update
+# this script installs - the node exes, web.zip, the pool server, this script and
+# the node tools - must be listed in a SHA256SUMS whose signature (SHA256SUMS.sig)
+# verifies against this key. Replacing files on a GitHub release is then not
+# enough to push code to nodes; it takes the private key, which never leaves
+# the release PC.
+$ReleasePublicKey = '<RSAKeyValue><Modulus>s/xQsmSkcWTLaVt7oz71hZYUeNQNEGw83gMh502QSS9ULT8wU7sNTfj32Bb4KaWZTrjg2Mz4lTUbexeV/3/A7OX/MRRrSHbOksP0uvdMgfMZUveTG+pFc9PTOvMEvT4OUOYX+Et4GDlYhoZL6Xo/bI4I9fb8Hssi/AIE/ifzmzq1Wjob/+Q/8/940ehZo5MYY35Q9MNiHyTogprjlVo2uMIYH8h3ZJFLXpJArM58NRGxTwS/HeAA62nQGxeXd+Z+3pyJeZDZy08IrrOcJxrIKgFY+/vdeJF4DtZg+roEz2k8jxBQG9IuN25lQN68rz66qmzIlfhCeO1DodVprgFQKg5VoZ7O6JnzjHb1Zz/z7w+3uh/JltSBUoWL10rLAigT92Wyg5U/7ZYQzoaypWkIm65au4MeDhj0bl3TfLIuX+vb3Q5VQ82WJHkc416BpjzpqSxm1EmGaDj6NyAm9hmY83xs+poRtBP6TgF9XreDXPfTWiD9xsYbyWJgC6Qsm4+F</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
 # Fast-sync snapshot manifest (snapshot.json on your Cloudflare R2). Set this to
 # your public URL to turn fast-sync ON for everyone; leave '' to sync normally.
 # The -SnapshotUrl parameter overrides it. Until the snapshot files are uploaded,
@@ -456,11 +463,11 @@ function Read-State {
     # Always return an object with all fields present, so Service mode can
     # assign to them even if an older/partial state file is on disk (assigning
     # to a missing property of a PSCustomObject throws in PowerShell 5.1).
-    $d = @{ digibyte = ''; kubo = ''; digiasset = ''; script = ''; user = ''; startOnLogon = '' }
+    $d = @{ digibyte = ''; kubo = ''; digiasset = ''; script = ''; user = ''; startOnLogon = ''; dgbData = ''; ipfsMode = '' }
     if (Test-Path $StateFile) {
         try {
             $j = Get-Content $StateFile -Raw | ConvertFrom-Json
-            foreach ($k in @('digibyte','kubo','digiasset','script','user','startOnLogon')) {
+            foreach ($k in @('digibyte','kubo','digiasset','script','user','startOnLogon','dgbData','ipfsMode')) {
                 if (($j.PSObject.Properties.Name -contains $k) -and $j.$k) { $d[$k] = [string]$j.$k }
             }
         } catch {}
@@ -551,6 +558,8 @@ function Set-ConfKey([string]$path, [string]$key, [string]$value) {
 }
 
 function Stop-IpfsDesktop {
+    # Someone else's kubo (Find-ExternalKubo): never shut down or killed from here.
+    if (Test-ExternalKuboMode) { Log '  restart your IPFS daemon to apply the new IPFS settings (it is not IPFS Desktop, so setup leaves it running).' 'WARN'; return }
     try { Invoke-RestMethod -Uri ((Get-IpfsApi) + 'shutdown') -Method Post -TimeoutSec 10 | Out-Null } catch {}
     for ($i = 0; $i -lt 60 -and (Test-ProcRunning 'ipfs'); $i++) { Start-Sleep -Seconds 1 }
     Get-Process 'IPFS Desktop', 'ipfs' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -1026,6 +1035,7 @@ function Request-Autologon {
 function Repair-StartupTasks($state) {
     $left = @()
     Repair-DigiByteLaunch
+    Sync-NodeRpcConfig
     Protect-SecretFile $NodeConfig
     Set-AppPins
     Set-NetworkFootprint | Out-Null   # takes effect when IPFS / DigiByte next start
@@ -1162,6 +1172,12 @@ function Ensure-VCRuntime {
     $vc = Join-Path $Tmp 'vc_redist.x64.exe'
     if (-not (Get-File 'https://aka.ms/vs/17/release/vc_redist.x64.exe' $vc)) {
         throw 'could not download the Visual C++ x64 runtime (vc_redist.x64.exe).'
+    }
+    # Microsoft signs it; anything else is not what we asked for.
+    $sigv = Get-AuthenticodeSignature -FilePath $vc
+    if ($sigv.Status -ne 'Valid' -or $sigv.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        Remove-Item $vc -Force -ErrorAction SilentlyContinue
+        throw "the downloaded vc_redist.x64.exe is not signed by Microsoft (signature: $($sigv.Status)) - not run."
     }
     $proc = Start-Process -FilePath $vc -ArgumentList @('/install','/quiet','/norestart') -Wait -PassThru
     $rc = $proc.ExitCode
@@ -1685,7 +1701,10 @@ function Install-DigiByteBinaries($asset) {
             Log '  DigiByte installer checksum verified (SHA-256 published by DigiByte-Core).' 'OK'
             [void](Add-DefenderExclusion $DigiByteDir)
         } else {
-            Log '  (no published DigiByte checksum; downloaded over HTTPS from GitHub)'
+            # No checksum to compare with (GitHub API unreachable and no SHA256SUMS in
+            # the release): this installer runs as SYSTEM, so don't take it on trust.
+            Remove-Item $inst -Force -ErrorAction SilentlyContinue
+            throw 'no published DigiByte checksum could be fetched to verify the installer - nothing was installed. Try again later (GitHub API limits reset hourly).'
         }
 
         # NSIS silent install. /D=<dir> MUST be the last arg and cannot be quoted, so
@@ -1825,6 +1844,13 @@ function Start-DigiByte {
 # The GUI wallet (visible, taskbar). Served RPC comes from digibyte-qt with
 # server=1 in digibyte.conf. The full DigiByte install puts it at <dir>\digibyte-qt.exe.
 function Get-DigiByteQt {
+    # An adopted install (Use-ExistingDigiByte): Qt sits one folder above daemon\digibyted.exe.
+    $d = Get-Digibyted
+    if ($d -and (Test-Path $d)) {
+        foreach ($c in @((Join-Path (Split-Path (Split-Path $d)) 'digibyte-qt.exe'), (Join-Path (Split-Path $d) 'digibyte-qt.exe'))) {
+            if (Test-Path $c) { return $c }
+        }
+    }
     $found = Get-ChildItem $DigiByteDir -Recurse -Filter 'digibyte-qt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { return $found.FullName }
     return (Join-Path $DigiByteDir 'digibyte-qt.exe')
@@ -1897,7 +1923,13 @@ function Test-IpfsDesktopInstaller($asset, $inst) {
         $m = [regex]::Match($yml, '(?m)url:\s*' + [regex]::Escape($asset.name) + '\s*[\r\n]+\s*sha512:\s*(\S+)')
         if ($m.Success) { $want = $m.Groups[1].Value }
     } catch {}
-    if (-not $want) { Log '  (no published IPFS Desktop checksum; verified via HTTPS instead)'; return }
+    if (-not $want) {
+        # No latest.yml checksum: accept only a validly code-signed installer.
+        $sigv = Get-AuthenticodeSignature -FilePath $inst
+        if ($sigv.Status -eq 'Valid') { Log "  IPFS Desktop installer signature valid ($($sigv.SignerCertificate.Subject))." 'OK'; return }
+        Remove-Item $inst -Force -ErrorAction SilentlyContinue
+        throw 'no published IPFS Desktop checksum could be fetched and the installer is not code-signed - aborting. Try again later.'
+    }
     $sha = [Security.Cryptography.SHA512]::Create()
     $fs = [IO.File]::OpenRead($inst)
     try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose(); $sha.Dispose() }
@@ -1943,6 +1975,7 @@ function Install-IpfsDesktop {
     return $asset.ver
 }
 function Start-IpfsDesktop {
+    if (Test-ExternalKuboMode) { return $false }   # the PC's own kubo is used instead
     if (-not (Test-Path $IpfsDesktopExe)) { return $false }
     # Launch detached (separate console) so its logs don't spam our window.
     if (-not (Test-ProcRunning 'IPFS Desktop')) { Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" `"$IpfsDesktopExe`"" -WindowStyle Hidden }
@@ -1982,15 +2015,42 @@ function Test-PeImage($path) {
 # Fetch the release's SHA256SUMS and parse it into @{ filename = hash }.
 # Returns $null when the release does not publish one (anything before win.133).
 #
-# Honest scope: the sums live on the same GitHub release as the binaries, so this
-# does NOT defend against a compromised release - someone who can swap the exe can
-# swap the sums too. What it does catch is the realistic failure: a truncated or
-# corrupted download, a CDN serving a stale object, or the wrong file being attached
-# to a release. Real protection against a hostile release needs Authenticode signing.
-function Get-ReleaseChecksums {
-    $url = "https://github.com/$Repo/releases/latest/download/SHA256SUMS"
+# Signed releases. SHA256SUMS lists every file in the release; SHA256SUMS.sig is
+# an RSA-SHA256 signature over it by the release key ($ReleasePublicKey). So one
+# check covers every file, and a hostile or tampered release - someone who can
+# replace files on GitHub but does not hold the key - is refused.
+#
+# Files come from releases/download/<tag>/ for ONE tag, not releases/latest/,
+# so the sums and the files can't come from two different releases.
+#
+# Returns @{ Tag; Base; Hashes } or $null; on $null, $script:ReleaseTrustError
+# says why. Cached for the run, so several updaters share one download.
+$script:ReleaseSums = $null
+$script:ReleaseTrustError = ''
+function Test-ReleaseSignature([string]$sumsPath, [string]$sigPath) {
+    try {
+        $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+        $rsa.PersistKeyInCsp = $false
+        $rsa.FromXmlString($ReleasePublicKey)
+        $sig = [Convert]::FromBase64String(([IO.File]::ReadAllText($sigPath)).Trim())
+        return [bool]$rsa.VerifyData([IO.File]::ReadAllBytes($sumsPath), 'SHA256', $sig)
+    } catch { return $false }
+}
+function Get-ReleaseChecksums([string]$tag = '') {
+    if (-not $tag) { $tag = Get-DigiAssetLatestTag }
+    if (-not $tag) { $script:ReleaseTrustError = 'could not read the latest release tag from GitHub'; return $null }
+    if ($script:ReleaseSums -and $script:ReleaseSums.Tag -eq $tag) { return $script:ReleaseSums }
+    $base = "https://github.com/$Repo/releases/download/$tag"
     $tmp = Join-Path $Tmp 'SHA256SUMS'
-    if (-not (Get-File $url $tmp)) { return $null }
+    $sig = "$tmp.sig"
+    Remove-Item $tmp, $sig -Force -ErrorAction SilentlyContinue
+    if (-not (Get-File "$base/SHA256SUMS" $tmp)) { $script:ReleaseTrustError = "release $tag has no SHA256SUMS"; return $null }
+    if (-not (Get-File "$base/SHA256SUMS.sig" $sig)) { $script:ReleaseTrustError = "release $tag is not signed (no SHA256SUMS.sig)"; return $null }
+    if (-not (Test-ReleaseSignature $tmp $sig)) {
+        $script:ReleaseTrustError = "release $tag has a signature that does NOT match the release key - it may have been tampered with"
+        Log "  SIGNATURE CHECK FAILED for release $tag - nothing from it will be installed" 'ERROR'
+        return $null
+    }
     $map = @{}
     foreach ($line in (Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue)) {
         # "<64 hex>  <filename>" - the sha256sum format, with one or two spaces.
@@ -1998,27 +2058,39 @@ function Get-ReleaseChecksums {
             $map[$Matches[2]] = $Matches[1].ToLower()
         }
     }
-    if ($map.Count -eq 0) { return $null }
-    return $map
+    if ($map.Count -eq 0) { $script:ReleaseTrustError = "release $tag has an empty SHA256SUMS"; return $null }
+    Log "  release $tag signature verified" 'OK'
+    $script:ReleaseSums = @{ Tag = $tag; Base = $base; Hashes = $map }
+    return $script:ReleaseSums
 }
 
-# Verify one downloaded file against the checksum map.
-# MISMATCH is fatal - that is the signal worth acting on. A MISSING entry only warns,
-# so a rollback to a release published before SHA256SUMS existed still installs.
+# Verify one downloaded file against the signed checksums. Missing sums, a file
+# not listed, or a mismatch all refuse: an unverified file is never installed.
 function Test-ReleaseChecksum($sums, $name, $path) {
-    if (-not $sums) { return $true }
-    if (-not $sums.ContainsKey($name)) {
-        Log "  ($name is not listed in SHA256SUMS - integrity not verified)" 'WARN'
-        return $true
+    if (-not $sums) { Log "  ($name not verified: $script:ReleaseTrustError)" 'ERROR'; return $false }
+    if (-not $sums.Hashes.ContainsKey($name)) {
+        Log "  ($name is not listed in the signed SHA256SUMS of $($sums.Tag) - not installed)" 'WARN'
+        return $false
     }
     $got = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
-    if ($got -ne $sums[$name]) {
+    if ($got -ne $sums.Hashes[$name]) {
         Log "  CHECKSUM MISMATCH on $name" 'ERROR'
-        Log "    expected $($sums[$name])" 'ERROR'
+        Log "    expected $($sums.Hashes[$name])" 'ERROR'
         Log "    got      $got" 'ERROR'
         return $false
     }
     Log "  $name checksum OK" 'OK'
+    return $true
+}
+
+# Download one file of the signed release to $dest and verify it. $true only if
+# it is there and matches; otherwise $dest is removed.
+function Get-VerifiedReleaseFile($sums, [string]$name, [string]$dest) {
+    if (-not $sums) { return $false }
+    if (-not $sums.Hashes.ContainsKey($name)) { return $false }
+    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    if (-not (Get-File "$($sums.Base)/$name" $dest)) { return $false }
+    if (-not (Test-ReleaseChecksum $sums $name $dest)) { Remove-Item $dest -Force -ErrorAction SilentlyContinue; return $false }
     return $true
 }
 
@@ -2057,16 +2129,17 @@ function Update-NodeToolRpc {
     Log "  config.cfg: added $($add -join ', ') - applies when the node next restarts." 'OK'
 }
 
-# Companion tools, staged FLAT into $DigiAssetDir from node/ on master. Refreshed on
-# every maintenance run so existing nodes get fixes (e.g. new monitor-node checks)
-# without a reinstall. A download must parse and differ before it replaces the copy.
+# Companion tools, staged FLAT into $DigiAssetDir from the signed release (they
+# ship as release assets beside the exes). Refreshed on every maintenance run so
+# existing nodes get fixes without a reinstall. A download must verify against the
+# signed SHA256SUMS, parse, and differ before it replaces the copy.
 $NodeTools = @('monitor-node.ps1','stop-node.ps1','update-node.ps1','update-binaries.ps1','memwatch.ps1')
 function Update-NodeTools {
     foreach ($tool in $NodeTools) {
         try {
             $dest = Join-Path $DigiAssetDir $tool
             $tmp = Join-Path $Tmp $tool
-            if (-not (Get-File "https://raw.githubusercontent.com/$Repo/master/node/$tool" $tmp 2)) { continue }
+            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) $tool $tmp)) { continue }
             $perr = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$perr)
             if ($perr -and $perr.Count -gt 0) { Log "  ($tool download did not parse - keeping the current copy)" 'WARN'; continue }
@@ -2077,9 +2150,9 @@ function Update-NodeTools {
     }
 }
 
-function Install-DigiAsset {
-    $sums = Get-ReleaseChecksums
-    if (-not $sums) { Log '  (this release publishes no SHA256SUMS - falling back to a format check only)' 'WARN' }
+function Install-DigiAsset([string]$tag = '') {
+    $sums = Get-ReleaseChecksums $tag
+    if (-not $sums) { throw "not installing DigiAsset: $script:ReleaseTrustError. The existing binaries are untouched." }
     foreach ($f in 'DigiAssetWindows.exe','DigiAssetWindows-cli.exe') {
         $out = Join-Path $DigiAssetDir $f
         $tmp = "$out.new"
@@ -2087,7 +2160,7 @@ function Install-DigiAsset {
         # Download to a SIDE file first and validate it BEFORE touching the live
         # exe, so a truncated/failed download can never leave a corrupt binary in
         # place (the old exe keeps running). Only then stop + atomically swap. (B-INST2)
-        if (-not (Get-File "https://github.com/$Repo/releases/latest/download/$f" $tmp)) {
+        if (-not (Get-File "$($sums.Base)/$f" $tmp)) {
             Remove-Item $tmp -Force -ErrorAction SilentlyContinue
             throw "could not download $f"
         }
@@ -2099,7 +2172,7 @@ function Install-DigiAsset {
         # a working binary - the running one keeps going and the install stops here.
         if (-not (Test-ReleaseChecksum $sums $f $tmp)) {
             Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-            throw "$f failed its SHA256 check - refusing to install it. The existing binary is untouched. Re-run to download again; if it keeps failing, report it."
+            throw "$f failed its signed SHA256 check - refusing to install it. The existing binary is untouched. Re-run to download again; if it keeps failing, report it."
         }
         if ($wasRunning) { Stop-NodeGracefully; Start-Sleep 2 }
         if (Test-Path $out) { Copy-Item $out "$out.bak" -Force -ErrorAction SilentlyContinue }  # roll-back copy
@@ -2107,16 +2180,17 @@ function Install-DigiAsset {
         catch { Start-Sleep 2; Move-Item $tmp $out -Force }   # exe may still be releasing its lock
         Log "  + $f" 'OK'
     }
-    Install-WebAssets
+    Install-WebAssets $sums
 }
 # The node serves a local web console on http://localhost:8090 (live node
 # dashboard + searchable RPC reference). Its static files live in a web/ folder
 # next to the exe; they ship as web.zip in the release. Non-fatal: an older
 # release without web.zip simply leaves the previous web/ (or none) in place.
-function Install-WebAssets {
+function Install-WebAssets($sums = $null) {
+    if (-not $sums) { $sums = Get-ReleaseChecksums }
     $zip = Join-Path $Tmp 'digiasset-web.zip'
-    if (-not (Get-File "https://github.com/$Repo/releases/latest/download/web.zip" $zip)) {
-        Log '  (web console assets not in this release - skipping)' 'WARN'; return
+    if (-not (Get-VerifiedReleaseFile $sums 'web.zip' $zip)) {
+        Log '  (web console not updated: web.zip missing from the signed release or failed its check)' 'WARN'; return
     }
     try {
         $dest = Join-Path $DigiAssetDir 'web'
@@ -2131,19 +2205,27 @@ function Install-WebAssets {
 # pool + node ship in the SAME release, so this is called when a new release is
 # detected. Stops the running pool, swaps the exe, and restarts it (headless is
 # fine for a server) so the pool doesn't fall behind the node.
-function Update-PoolServer {
+function Update-PoolServer([string]$tag = '') {
     if (-not (Test-Path $PoolExe)) { return }
     Log '  updating DigiAssetPoolServer.exe...' 'STEP'
+    # Verified to a side file BEFORE the running pool is stopped, so a bad or
+    # unsigned download never takes the pool down.
+    $new = "$PoolExe.new"
+    if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums $tag) 'DigiAssetPoolServer.exe' $new) -or -not (Test-PeImage $new)) {
+        Remove-Item $new -Force -ErrorAction SilentlyContinue
+        Log "  pool server not updated: download failed its signed check ($script:ReleaseTrustError)." 'WARN'
+        return
+    }
     $wasRunning = Test-ProcRunning 'DigiAssetPoolServer'
     if ($wasRunning) {
         Get-Process DigiAssetPoolServer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         for ($w = 0; $w -lt 20 -and (Test-ProcRunning 'DigiAssetPoolServer'); $w++) { Start-Sleep -Milliseconds 500 }
     }
     Add-ProgramAllowRule 'DigiAsset pool server' $PoolExe
-    if (Get-File "https://github.com/$Repo/releases/latest/download/DigiAssetPoolServer.exe" $PoolExe) {
-        Log '  + DigiAssetPoolServer.exe updated.' 'OK'
-        if ($wasRunning) { Start-Process -FilePath $PoolExe -WorkingDirectory $DigiAssetDir; Log '  pool server restarted.' 'OK' }
-    } else { Log '  pool server update download failed.' 'WARN' }
+    Copy-Item $PoolExe "$PoolExe.bak" -Force -ErrorAction SilentlyContinue
+    Move-Item $new $PoolExe -Force
+    Log '  + DigiAssetPoolServer.exe updated.' 'OK'
+    if ($wasRunning) { Start-Process -FilePath $PoolExe -WorkingDirectory $DigiAssetDir; Log '  pool server restarted.' 'OK' }
 }
 
 function Start-Node {
@@ -2347,6 +2429,23 @@ addnode=64.182.71.56:12024
 # RPC listens on 127.0.0.1 and still needs rpcuser/rpcpassword.
 $NodeToolRpc = @('version','syncstate','getnodestats','getipfscount','shutdown')
 
+# Make config.cfg's DigiByte RPC port + login match digibyte.conf. They were written
+# once at install, so an existing digibyte.conf with its own rpcport (or a login
+# changed by hand) left the node talking to the wrong port or with the wrong password.
+function Sync-NodeRpcConfig {
+    if (-not (Test-Path $NodeConfig) -or -not (Test-Path $DgbConf)) { return }
+    $c = Read-Conf $DgbConf
+    if (-not ($c['rpcuser'] -and $c['rpcpassword'])) { return }
+    $n = Read-Conf $NodeConfig
+    $want = [ordered]@{ rpcport = "$(Get-DgbRpcPort)"; rpcuser = $c['rpcuser']; rpcpassword = $c['rpcpassword'] }
+    foreach ($k in $want.Keys) {
+        if ($n[$k] -ne $want[$k]) {
+            Set-ConfKey $NodeConfig $k $want[$k] | Out-Null
+            Log "  config.cfg $k now matches digibyte.conf" 'OK'
+        }
+    }
+}
+
 function Write-NodeConfig($rpc) {
     Ensure-Dir $DigiAssetDir
     if (Test-Path $NodeConfig) {
@@ -2428,7 +2527,7 @@ function Write-NodeConfig($rpc) {
         '#   They MUST match rpcuser / rpcpassword / rpcport in C:\DigiByte\digibyte.conf.',
         '#   Local only - never port-forward 14022 to the internet.',
         "rpcbind=127.0.0.1",
-        "rpcport=$RpcPort",
+        "rpcport=$(Get-DgbRpcPort)",
         "rpcuser=$($rpc.user)",
         "rpcpassword=$($rpc.pass)",
         '',
@@ -2489,11 +2588,14 @@ function Write-NodeConfig($rpc) {
 }
 
 # Keep the local copy of THIS script current so the maintenance task always
-# runs the newest logic. Returns $true if it changed.
+# runs the newest logic. Returns $true if it changed. The new copy comes from the
+# signed release (setup-digiasset.ps1 is a release asset), not from master: this
+# file runs as SYSTEM, so it gets the same signature check as the exes. A script
+# fix therefore reaches nodes with the next release, not with a push to master.
 function Update-SelfScript {
     try {
         $tmp = Join-Path $Tmp 'setup-latest.ps1'
-        if (Get-File $RawScriptUrl $tmp 1) {
+        if (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $tmp) {
             # Only adopt the new copy if it actually PARSES - never overwrite a
             # working maintenance script with a truncated or corrupt download.
             $perr = $null
@@ -2685,6 +2787,354 @@ function Restore-Snapshot {
 }
 
 # ---------------------------------------------------------------------------
+#  EXISTING DIGIBYTE / IPFS  (use what is already on the PC instead of
+#  installing a second copy beside it)
+# ---------------------------------------------------------------------------
+# What this covers, and why:
+#   - DigiByte Core installed by its own installer (usually C:\Program Files\DigiByte):
+#     if it is new enough it is used as-is; otherwise ours goes to $DigiByteDir and the
+#     old copy is left alone.
+#   - An existing blockchain + wallet (usually %APPDATA%\DigiByte): used in place, so
+#     there is no multi-day re-download and the wallet stays where its owner expects
+#     it. Without this, DigiByte-Qt was pointed at a new empty folder and the wallet
+#     seemed to vanish. A PRUNED chain can't serve DigiAssets, so it is not used.
+#   - Its RPC login is carried over, so DigiByte, config.cfg and this script agree.
+#   - A standalone kubo (ipfs.exe or a Windows service, not IPFS Desktop): used as-is.
+#     IPFS Desktop is not installed beside it (two kubos fight over ports 4001/5001),
+#     and this script never shuts it down or kills it.
+
+function Get-FileVersionString([string]$exe) {
+    try {
+        $vi = (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo
+        foreach ($s in @($vi.ProductVersion, $vi.FileVersion)) { if ($s -match '(\d+\.\d+\.\d+)') { return $Matches[1] } }
+    } catch {}
+    return ''
+}
+
+# DigiByte installs and data folders on this PC that are NOT this script's own.
+function Find-ExistingDigiByte {
+    $exes = @()
+    foreach ($p in @(Get-Process digibyted, digibyte-qt -ErrorAction SilentlyContinue)) { try { if ($p.Path) { $exes += $p.Path } } catch {} }
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        foreach ($k in @(Get-ChildItem $root -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+            if ($p -and $p.DisplayName -match '^DigiByte' -and $p.InstallLocation) {
+                $exes += (Join-Path $p.InstallLocation 'daemon\digibyted.exe'); $exes += (Join-Path $p.InstallLocation 'digibyte-qt.exe')
+            }
+        }
+    }
+    foreach ($d in @("$env:ProgramFiles\DigiByte", "${env:ProgramFiles(x86)}\DigiByte")) {
+        $exes += (Join-Path $d 'daemon\digibyted.exe'); $exes += (Join-Path $d 'digibyte-qt.exe')
+    }
+    $daemon = $null; $qt = $null
+    $ours = $DigiByteDir.TrimEnd('\') + '\'
+    foreach ($e in @($exes | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)) {
+        if ($e.StartsWith($ours, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $leaf = Split-Path $e -Leaf
+        if (-not $daemon -and $leaf -ieq 'digibyted.exe') { $daemon = $e }
+        if (-not $qt -and $leaf -ieq 'digibyte-qt.exe') { $qt = $e }
+    }
+    if ($qt -and -not $daemon) { $c = Join-Path (Split-Path $qt) 'daemon\digibyted.exe'; if (Test-Path $c) { $daemon = $c } }
+    $ver = if ($daemon) { Get-FileVersionString $daemon } elseif ($qt) { Get-FileVersionString $qt } else { '' }
+
+    $dirs = @()
+    foreach ($h in @(Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' })) {
+        try { $v = (Get-ItemProperty "Registry::$($h.Name)\Software\DigiByte\DigiByte-Qt" -ErrorAction Stop).strDataDir; if ($v) { $dirs += $v } } catch {}
+    }
+    foreach ($u in @(Get-ChildItem (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue)) {
+        $dirs += (Join-Path $u.FullName 'AppData\Roaming\DigiByte')
+    }
+    $data = @()
+    foreach ($d in @($dirs | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Select-Object -Unique)) {
+        if ($d -ieq $DgbData.TrimEnd('\')) { continue }
+        if (-not (Test-Path (Join-Path $d 'blocks'))) { continue }
+        $conf = Read-Conf (Join-Path $d 'digibyte.conf')
+        $pruned = $false; try { $pruned = ([int]$conf['prune']) -gt 0 } catch {}
+        $wallets = (Test-Path (Join-Path $d 'wallets')) -or (Test-Path (Join-Path $d 'wallet.dat'))
+        $data += [pscustomobject]@{ Path = $d; Pruned = $pruned; Wallets = $wallets; Conf = $conf }
+    }
+    return [pscustomobject]@{ Daemon = $daemon; Qt = $qt; Version = $ver; DataDirs = $data }
+}
+
+# The data folder this node uses: the one adopted at install (state), else $DigiByteDir\Data.
+# Called before any mode runs, so every function's $DgbData agrees.
+function Initialize-DigiByteDataDir {
+    try {
+        $s = Read-State
+        if ($s.dgbData -and (Test-Path (Join-Path $s.dgbData 'blocks'))) { $script:DgbData = $s.dgbData }
+    } catch {}
+}
+
+# Stop a DigiByte that this script can't stop over RPC (DigiByte-Qt without server=1).
+# Never force-killed: asks the person at the keyboard to close it, and gives up
+# cleanly if nobody does, rather than risk the wallet.
+function Wait-ForDigiByteClosed([string]$why) {
+    if (-not ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt'))) { return }
+    $cfg = Read-Conf $DgbConf
+    if ($cfg['rpcuser'] -and $cfg['rpcpassword']) {
+        try { Invoke-DgbRpc 'stop' | Out-Null } catch {}
+    }
+    for ($i = 0; $i -lt 20 -and ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')); $i++) { Start-Sleep -Seconds 3 }
+    if (-not ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt'))) { return }
+    Write-Host ''
+    Write-Host "  DigiByte Core is running. $why" -ForegroundColor Yellow
+    Write-Host '  Please close it now: File > Exit in the DigiByte window (wait for it to finish).' -ForegroundColor Yellow
+    Write-Host '  Waiting up to 10 minutes...' -ForegroundColor Gray
+    for ($i = 0; $i -lt 200 -and ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')); $i++) { Start-Sleep -Seconds 3 }
+    if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+        throw 'DigiByte Core is still running. Close it (File > Exit) and run the installer again - nothing has been changed yet.'
+    }
+}
+
+# Use an existing chain + wallet folder: carry its RPC login over, and point its
+# digibyte.conf at ours with includeconf, commenting out (not deleting) the settings
+# ours now owns. The original conf is kept as digibyte.conf.before-digiasset.
+function Use-DigiByteDataDir($cand) {
+    Wait-ForDigiByteClosed 'Setup needs to change its settings so the DigiAsset node can use it.'
+    $script:DgbData = $cand.Path
+    $state = Read-State; $state.dgbData = $cand.Path; Write-State $state
+
+    Ensure-Dir $DigiByteDir
+    $ours = Read-Conf $DgbConf
+    if (-not ($ours['rpcuser'] -and $ours['rpcpassword']) -and $cand.Conf['rpcuser'] -and $cand.Conf['rpcpassword']) {
+        $seed = @("rpcuser=$($cand.Conf['rpcuser'])", "rpcpassword=$($cand.Conf['rpcpassword'])")
+        # Keep its RPC port unless the node needs that port itself (14024 is the
+        # node's own RPC, a common pick for DigiByte's too): then DigiByte moves to
+        # the default, and anything else that used the old port must follow it.
+        $reserved = @(5001, 4001, 8080, 8090, 14024, 14025)
+        $theirs = 0; try { $theirs = [int]$cand.Conf['rpcport'] } catch {}
+        if ($theirs -and ($reserved -notcontains $theirs)) { $seed += "rpcport=$theirs" }
+        elseif ($theirs) { Log "  DigiByte's RPC port $theirs is one the DigiAsset node uses, so DigiByte moves to $RpcPort. Update anything else that talked to DigiByte on $theirs." 'WARN' }
+        Set-Content -Path $DgbConf -Value $seed -Encoding ASCII
+        Log "  kept the RPC login from $($cand.Path)\digibyte.conf" 'OK'
+    }
+
+    $userConf = Join-Path $cand.Path 'digibyte.conf'
+    if (Test-Path $userConf) {
+        $raw = Get-Content $userConf
+        if (-not ($raw -match '^\s*includeconf\s*=')) {
+            Copy-Item $userConf "$userConf.before-digiasset" -Force
+            # Settings ours sets: left active here they would override it (DigiByte takes the first value).
+            $owned = 'prune','txindex','server','rpcport','rpcuser','rpcpassword','rpcbind','rpcallowip','listen','disablewallet','dbcache','maxconnections','maxuploadtarget'
+            $out = New-Object System.Collections.Generic.List[string]
+            $out.Add('# DigiAsset for Windows: the node settings live in ' + $DgbConf + ' (included below).')
+            $out.Add('# Your original file is saved next to this one as digibyte.conf.before-digiasset.')
+            $out.Add("includeconf=$DgbConf")
+            $section = $false
+            foreach ($l in $raw) {
+                if ($l -match '^\s*\[') { $section = $true }
+                if (-not $section -and $l -match '^\s*([A-Za-z0-9_]+)\s*=') {
+                    if ($owned -contains $Matches[1].ToLower()) { $out.Add("# (now set in $DgbConf) $l"); continue }
+                }
+                $out.Add($l)
+            }
+            Set-Content -Path $userConf -Value $out -Encoding ASCII
+            Log "  $userConf now includes $DgbConf (original kept as digibyte.conf.before-digiasset)" 'OK'
+        }
+    }
+    if (($cand.Conf['txindex'] + '') -ne '1') {
+        Log '  note: DigiByte will build its transaction index on the next start (a few hours, once). The chain is NOT downloaded again.' 'WARN'
+    }
+}
+
+# Install-time adoption, before step 1. Returns what was found (for the log).
+function Use-ExistingDigiByte {
+    $ex = Find-ExistingDigiByte
+    $state = Read-State
+    if ($ex.Daemon -and -not $state.digibyte -and -not (Test-Path $DgbExeDefault)) {
+        if ($ex.Version -and -not (Test-Newer $DigiByteVersion $ex.Version)) {
+            Log "  found DigiByte Core $($ex.Version) at $(Split-Path $ex.Daemon) - using it instead of installing a second copy." 'OK'
+            Ensure-Dir (Split-Path $DgbExeMarker)
+            Set-Content -Path $DgbExeMarker -Value $ex.Daemon -Encoding ASCII
+            $state.digibyte = $ex.Version; Write-State $state
+        } else {
+            $v = if ($ex.Version) { $ex.Version } else { 'an unknown version' }
+            Log "  found DigiByte Core $v at $(Split-Path $ex.Daemon) - older than $DigiByteVersion, so $DigiByteVersion goes to $DigiByteDir and is used instead. The old copy is not touched." 'WARN'
+            Wait-ForDigiByteClosed 'It is older than this node needs, and two copies must not run at once.'
+        }
+    }
+    foreach ($p in @($ex.DataDirs | Where-Object { $_.Pruned })) {
+        Log "  found a PRUNED DigiByte chain at $($p.Path) - a DigiAsset node needs the full chain, so it is not used. Its wallet stays where it is." 'WARN'
+    }
+    if (-not (Test-Path (Join-Path $DgbData 'blocks')) -and -not $state.dgbData) {
+        $cand = @($ex.DataDirs | Where-Object { -not $_.Pruned }) | Select-Object -First 1
+        if ($cand) {
+            $w = if ($cand.Wallets) { ' and wallet' } else { '' }
+            Log "  found an existing DigiByte blockchain$w at $($cand.Path) - using it in place (no re-download)." 'OK'
+            Use-DigiByteDataDir $cand
+        }
+    }
+    return $ex
+}
+
+# The DigiByte RPC port: what digibyte.conf says, else the default.
+function Get-DgbRpcPort {
+    $cfg = Read-Conf $DgbConf
+    if ($cfg['rpcport']) { try { return [int]$cfg['rpcport'] } catch {} }
+    return $RpcPort
+}
+
+# A kubo that is NOT IPFS Desktop's: ipfs.exe run by hand or as a Windows service.
+function Find-ExternalKubo {
+    $procs = @(Get-Process ipfs -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ($_.Path -notmatch '\\IPFS Desktop\\') } catch { $false } })
+    $svc = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'ipfs|kubo' -or $_.DisplayName -match 'ipfs|kubo' })
+    $apiUp = Test-IpfsUp
+    $desktop = Test-IpfsDesktopInstalled
+    $ext = ($procs.Count -gt 0) -or ($svc.Count -gt 0) -or ($apiUp -and -not $desktop)
+    $ver = ''
+    if ($apiUp) { try { $ver = (Invoke-RestMethod -Uri ((Get-IpfsApi) + 'version') -Method Post -TimeoutSec 10).Version } catch {} }
+    $path = ''; if ($procs.Count -gt 0) { try { $path = $procs[0].Path } catch {} }
+    return [pscustomobject]@{ External = $ext; Path = $path; Service = ($svc | Select-Object -First 1); ApiUp = $apiUp; Version = $ver; Desktop = $desktop }
+}
+function Test-ExternalKuboMode { try { return ((Read-State).ipfsMode -eq 'external') } catch { return $false } }
+
+# Write access for Everyone / Users / Authenticated Users / Interactive?
+function Test-DirOpenToEveryone([string]$dir) {
+    if (-not (Test-Path $dir)) { return $false }
+    $open = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4')
+    $writeBits = [Security.AccessControl.FileSystemRights]'CreateFiles, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    foreach ($rule in (Get-Acl -LiteralPath $dir).Access) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        try { $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+        if ($open -contains $sid -and ($rule.FileSystemRights -band $writeBits)) { return $true }
+    }
+    return $false
+}
+
+# ---------------------------------------------------------------------------
+#  CHECK MODE  (read-only: what is installed, what is running, what disagrees)
+# ---------------------------------------------------------------------------
+# Changes nothing and writes no log - safe on any PC, before or after an install,
+# and with or without admin rights. Each line is OK, NOTE or PROBLEM.
+function Invoke-Check {
+    function Say-Line([string]$level, [string]$text) {
+        $c = @{ OK = 'Green'; NOTE = 'Yellow'; PROBLEM = 'Red'; INFO = 'Gray' }[$level]
+        Write-Host ("  {0,-8} {1}" -f $level, $text) -ForegroundColor $c
+        if ($level -eq 'PROBLEM') { $script:CheckProblems++ }
+    }
+    $script:CheckProblems = 0
+    Write-Host "`nDigiAsset for Windows - check (script v$SCRIPT_VERSION, read-only)`n" -ForegroundColor Cyan
+
+    # --- DigiByte ---
+    Write-Host 'DigiByte Core' -ForegroundColor White
+    $state = Read-State
+    $dgbd = Get-Digibyted
+    if (Test-Path $dgbd) { Say-Line OK "digibyted: $dgbd ($(Get-FileVersionString $dgbd))" } else { Say-Line INFO "not installed by this script ($dgbd)" }
+    $ex = Find-ExistingDigiByte
+    if ($ex.Daemon -and ($ex.Daemon -ne $dgbd)) {
+        Say-Line NOTE "another DigiByte install: $(Split-Path $ex.Daemon) ($($ex.Version)) - setup uses it if it is $DigiByteVersion or newer"
+    }
+    foreach ($p in $ex.DataDirs) {
+        $what = if ($p.Pruned) { 'PRUNED chain - not usable by a DigiAsset node' } else { 'full chain - setup would use it in place' }
+        $w = if ($p.Wallets) { ', has a wallet' } else { '' }
+        Say-Line NOTE "existing DigiByte data at $($p.Path): $what$w"
+    }
+    if (Test-Path (Join-Path $DgbData 'blocks')) { Say-Line OK "data folder in use: $DgbData" } else { Say-Line INFO "no blockchain yet at $DgbData" }
+    $conf = Read-Conf $DgbConf
+    if (-not (Test-Path $DgbConf)) { Say-Line INFO "no $DgbConf yet" }
+    elseif (-not ($conf['rpcuser'] -and $conf['rpcpassword'])) { Say-Line PROBLEM "$DgbConf has no rpcuser/rpcpassword - the node can't talk to DigiByte" }
+    else {
+        Say-Line OK "$DgbConf has an RPC login (port $(Get-DgbRpcPort))"
+        if ($conf['prune'] -and $conf['prune'] -ne '0') { Say-Line PROBLEM "prune=$($conf['prune']) - a DigiAsset node needs the full chain (prune=0)" }
+        if ($conf['txindex'] -ne '1') { Say-Line PROBLEM 'txindex is not 1 - the node needs the transaction index' }
+    }
+    $running = (Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')
+    if ($running) {
+        try {
+            $bc = Invoke-DgbRpc 'getblockchaininfo'
+            $pct = [math]::Round([double]$bc.verificationprogress * 100, 2)
+            Say-Line OK "running, block $($bc.blocks) of $($bc.headers) headers ($pct%)"
+        } catch { Say-Line PROBLEM "running, but RPC on port $(Get-DgbRpcPort) did not answer with the login in $DgbConf ($($_.Exception.Message))" }
+    } else { Say-Line NOTE 'not running' }
+
+    # --- IPFS ---
+    Write-Host "`nIPFS" -ForegroundColor White
+    $k = Find-ExternalKubo
+    $dv = Get-IpfsDesktopInstalledVersion
+    if ($k.Desktop) { Say-Line OK "IPFS Desktop installed$(if ($dv) { " ($dv)" })" }
+    if ($k.External) {
+        $how = if ($k.Service) { "Windows service '$($k.Service.Name)'" } elseif ($k.Path) { $k.Path } else { 'answering on the API port' }
+        Say-Line NOTE "a standalone kubo is present ($how) - setup uses it and does not install IPFS Desktop beside it"
+        if ($k.Desktop) { Say-Line PROBLEM 'IPFS Desktop AND a standalone kubo: they compete for ports 4001/5001 - keep one' }
+    }
+    if ($k.ApiUp) {
+        Say-Line OK "API answering at $(Get-IpfsApi) (kubo $($k.Version))"
+        if ($k.Version -and (Test-Newer '0.25.0' $k.Version)) {
+            Say-Line PROBLEM "kubo $($k.Version) can't sign the pool's identity check (needs 0.25 or newer) - update IPFS"
+        }
+        try {
+            $peers = @((Invoke-RestMethod -Uri ((Get-IpfsApi) + 'swarm/peers') -Method Post -TimeoutSec 15).Peers).Count
+            if ($peers -ge 8) { Say-Line OK "$peers peers connected" } else { Say-Line NOTE "only $peers peers connected - is port $((Get-NodePorts).ipfs) forwarded on the router?" }
+        } catch {}
+    } else { Say-Line PROBLEM "IPFS API not answering at $(Get-IpfsApi) ($script:IpfsApiError)" }
+
+    # --- DigiAsset node ---
+    Write-Host "`nDigiAsset node" -ForegroundColor White
+    if (Test-Path $NodeExe) { Say-Line OK "$NodeExe ($((Get-Item $NodeExe).LastWriteTime.ToString('yyyy-MM-dd')))" } else { Say-Line INFO "not installed ($NodeExe)" }
+    if (Test-Path $NodeConfig) {
+        $nc = Read-Conf $NodeConfig
+        if ($conf['rpcuser'] -and ($nc['rpcuser'] -ne $conf['rpcuser'] -or $nc['rpcpassword'] -ne $conf['rpcpassword'])) {
+            Say-Line PROBLEM 'config.cfg rpcuser/rpcpassword differ from digibyte.conf - run -Mode Repair'
+        }
+        if ($nc['rpcport'] -and ([int]$nc['rpcport'] -ne (Get-DgbRpcPort))) {
+            Say-Line PROBLEM "config.cfg rpcport=$($nc['rpcport']) but DigiByte listens on $(Get-DgbRpcPort) - run -Mode Repair"
+        }
+        foreach ($i in 0..2) {
+            $sec = $nc["psp${i}secret"]
+            if ($sec) {
+                if ($sec.Length -ge 32) { Say-Line OK "pool $i secret is strong" }
+                else { Say-Line NOTE "pool $i secret is the old short kind - the node replaces it when the pool confirms its IPFS identity" }
+            }
+        }
+        $pay = $nc['psp2payout']; if (-not $pay) { $pay = $nc['psp1payout'] }
+        if ($pay) { Say-Line OK "payout address: $pay" } else { Say-Line NOTE 'no payout address in config.cfg' }
+    } elseif (Test-Path $NodeExe) { Say-Line PROBLEM "$NodeConfig is missing" }
+    if (Test-ProcRunning 'DigiAssetWindows') { Say-Line OK 'node running' } elseif (Test-Path $NodeExe) { Say-Line NOTE 'node not running' }
+
+    # --- Security ---
+    Write-Host "`nSecurity" -ForegroundColor White
+    foreach ($d in @($DigiAssetDir, $DigiByteDir)) {
+        if (Test-DirOpenToEveryone $d) { Say-Line PROBLEM "$d can be changed by any account on this PC - run -Mode Repair (as admin) to lock it" }
+        elseif (Test-Path $d) { Say-Line OK "$d is closed to other accounts" }
+    }
+    if (Test-Path $InstalledScript) {
+        $raw = Get-Content -Raw $InstalledScript
+        if ($raw -match '\$ReleasePublicKey') { Say-Line OK 'auto-updates only install signed releases' }
+        else { Say-Line NOTE 'the installed maintenance script predates signed updates - it updates itself on its next run' }
+    }
+
+    # --- Ports ---
+    Write-Host "`nPorts listening on this PC" -ForegroundColor White
+    # port -> what it is for, the programs that should hold it, and whether it must stay local
+    $ipfsProcs = @('ipfs', 'IPFS Desktop'); $dgbProcs = @('digibyted', 'digibyte-qt'); $nodeProcs = @('DigiAssetWindows')
+    $ports = @(
+        @{ Port = 5001;                      What = 'IPFS API';         Owners = $ipfsProcs; Local = $true },
+        @{ Port = (Get-NodePorts).ipfs;      What = 'IPFS swarm';       Owners = $ipfsProcs; Local = $false },
+        @{ Port = (Get-DgbRpcPort);          What = 'DigiByte RPC';     Owners = $dgbProcs;  Local = $true },
+        @{ Port = (Get-NodePorts).dgb;       What = 'DigiByte P2P';     Owners = $dgbProcs;  Local = $false },
+        @{ Port = 8090;                      What = 'node web console'; Owners = $nodeProcs; Local = $true },
+        @{ Port = 14024;                     What = 'node RPC';         Owners = $nodeProcs; Local = $true }
+    )
+    foreach ($e in $ports) {
+        $p = $e.Port
+        $l = @(Get-NetTCPConnection -State Listen -LocalPort $p -ErrorAction SilentlyContinue)
+        if ($l.Count -eq 0) { Say-Line INFO ("{0,-6} {1}: nothing listening" -f $p, $e.What); continue }
+        $names = @($l | ForEach-Object { try { (Get-Process -Id $_.OwningProcess -ErrorAction Stop).ProcessName } catch { "pid $($_.OwningProcess)" } } | Select-Object -Unique)
+        $public = @($l | Where-Object { $_.LocalAddress -notin @('127.0.0.1', '::1') }).Count -gt 0
+        $where = if ($public) { 'all interfaces' } else { 'local only' }
+        $line = "{0,-6} {1}: {2} ({3})" -f $p, $e.What, ($names -join ', '), $where
+        $foreign = @($names | Where-Object { $e.Owners -notcontains $_ })
+        if ($foreign.Count -gt 0) { Say-Line PROBLEM "$line - another program holds this port; $($e.What) can't use it" }
+        elseif ($public -and $e.Local) { Say-Line PROBLEM "$line - should be local only" }
+        else { Say-Line OK $line }
+    }
+
+    Write-Host ''
+    if ($script:CheckProblems -eq 0) { Write-Host 'No problems found.' -ForegroundColor Green }
+    else { Write-Host "$script:CheckProblems problem(s) found. Most are fixed by:  -Mode Repair  (as administrator)" -ForegroundColor Yellow }
+}
+
+# ---------------------------------------------------------------------------
 #  INSTALL MODE
 # ---------------------------------------------------------------------------
 function Invoke-Install {
@@ -2826,6 +3276,10 @@ function Invoke-Install {
     Log 'Checking prerequisites (Visual C++ x64 runtime the node needs)...' 'STEP'
     Ensure-VCRuntime
 
+    # 0c. DigiByte / IPFS already on this PC? Use them rather than install beside them.
+    Log 'Looking for DigiByte Core and IPFS already on this PC...' 'STEP'
+    $null = Use-ExistingDigiByte
+
     # 1. DigiByte (GUI wallet) -----------------------------------------------
     # A re-run on a live box: never downgrade DigiByte (the maintenance task may have
     # moved it past the pin) and never install over a running wallet - NSIS fails on
@@ -2874,12 +3328,25 @@ function Invoke-Install {
             Log '  cleared a stale machine-level IPFS_PATH left by the old headless kubo install.' 'OK'
         }
     } catch { Log "  (could not check IPFS_PATH: $($_.Exception.Message))" 'WARN' }
-    $ipfsVer = Install-IpfsDesktop
-    # Pre-authorize BEFORE the first launch. Step 4's Ensure-Firewall runs too late:
-    # by then kubo has already bound 4001 and Windows has already shown its prompt.
-    Add-IpfsFirewallRules
-    Start-IpfsDesktop | Out-Null
-    Log '  IPFS Desktop running (tray icon) + auto-starts at logon.' 'OK'
+    $kubo = Find-ExternalKubo
+    if ($kubo.External -and -not $kubo.Desktop) {
+        $state = Read-State; $state.ipfsMode = 'external'; Write-State $state
+        $ipfsVer = "kubo $($kubo.Version)"
+        $how = if ($kubo.Service) { "the Windows service '$($kubo.Service.Name)'" } elseif ($kubo.Path) { $kubo.Path } else { "the IPFS answering at $(Get-IpfsApi)" }
+        Log "  using the IPFS already on this PC ($how, kubo $($kubo.Version)) - IPFS Desktop is not installed beside it." 'OK'
+        if ($kubo.Path) { Add-ProgramAllowRule 'IPFS (kubo)' $kubo.Path }
+        if (-not $kubo.ApiUp) { throw "the IPFS on this PC is not answering at $(Get-IpfsApi) - start it (or set its API to that address) and run the installer again." }
+        if ($kubo.Version -and (Test-Newer '0.25.0' $kubo.Version)) {
+            Log "  kubo $($kubo.Version) can't sign the pool's identity check (0.25 or newer can). Update it, or the pool stops paying this node once its grace period ends." 'WARN'
+        }
+    } else {
+        $ipfsVer = Install-IpfsDesktop
+        # Pre-authorize BEFORE the first launch. Step 4's Ensure-Firewall runs too late:
+        # by then kubo has already bound 4001 and Windows has already shown its prompt.
+        Add-IpfsFirewallRules
+        Start-IpfsDesktop | Out-Null
+        Log '  IPFS Desktop running (tray icon) + auto-starts at logon.' 'OK'
+    }
     Log '  what this does: IPFS stores the DigiAsset files; your node PINS them so they stay online for everyone.'
 
     # 3. DigiAsset node ------------------------------------------------------
@@ -2905,6 +3372,7 @@ function Invoke-Install {
     Ensure-DigiByteWallet      # a fresh DigiByte Core has no wallet until one is created
     Resolve-PayoutAddress      # creates the payout address in that wallet (no prompt)
     Write-NodeConfig $rpc
+    Sync-NodeRpcConfig
     Protect-SecretFile $NodeConfig   # config.cfg mirrors the RPC password (B-INST7)
     if ($IpfsPort -or $DigiBytePort) { Log '  setting the ports you chose...' 'STEP'; Set-NodePorts $IpfsPort $DigiBytePort; Wait-ForIpfs 300 | Out-Null; Wait-ForDigiByteRpc 300 | Out-Null }
     Protect-Wallet             # applies the passphrase collected up front; may restart the wallet + re-wait for RPC
@@ -2942,7 +3410,12 @@ function Invoke-Install {
         } catch {}
     }
     if (-not $staged) {
-        try { Get-File $RawScriptUrl $InstalledScript 3 | Out-Null } catch {}
+        try {
+            # The signed release copy if there is one; master only as the first-install fallback.
+            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $InstalledScript)) {
+                Get-File $RawScriptUrl $InstalledScript 3 | Out-Null
+            }
+        } catch {}
         $staged = (Test-Path $InstalledScript)
     }
     if ($staged) { Log "  installer staged at $InstalledScript" 'OK' }
@@ -3256,7 +3729,9 @@ function Invoke-LaunchNode {
     # (repairs a genuine loss and upgrades an old copy correctly, unlike the SYSTEM
     # maintenance task), then start it. A current install is a no-op here.
     if (-not (Test-IpfsDesktopInstalled)) { Log 'launch-node: IPFS Desktop not installed - installing now...' 'WARN' }
-    try { Install-IpfsDesktop | Out-Null } catch { Log "launch-node: IPFS Desktop install/upgrade failed: $($_.Exception.Message)" 'WARN' }
+    if (-not (Test-ExternalKuboMode)) {
+        try { Install-IpfsDesktop | Out-Null } catch { Log "launch-node: IPFS Desktop install/upgrade failed: $($_.Exception.Message)" 'WARN' }
+    }
     # Again before launching, to catch a rule lost to an IPFS Desktop auto-update.
     # This task runs as the USER, not elevated, so New-NetFirewallRule may be denied -
     # it is best-effort here and the elevated installer/maintenance run is what
@@ -3456,8 +3931,8 @@ function Invoke-Service {
             # Stop-NodeGracefully, and the swap then failed on the locked file.
             Set-SupervisorPause "maintenance: updating DigiAsset to $latest"
             try {
-                Install-DigiAsset
-                Update-PoolServer   # no-op unless DigiAssetPoolServer.exe is deployed
+                Install-DigiAsset $latest
+                Update-PoolServer $latest   # no-op unless DigiAssetPoolServer.exe is deployed
                 $state.digiasset = $latest; Write-State $state
             } finally { Clear-SupervisorPause }
         }
@@ -3539,8 +4014,10 @@ if ($Mode -in 'Install','Repair','SetPorts' -and -not (Test-Admin)) {
     exit 1
 }
 
+Initialize-DigiByteDataDir   # an adopted chain folder (Use-ExistingDigiByte), for every mode
 try {
     switch ($Mode) {
+        'Check'      { Invoke-Check }
         'Service'    { Invoke-Service }
         'LaunchNode' { Invoke-LaunchNode }
         'Repair'     { Invoke-Repair }

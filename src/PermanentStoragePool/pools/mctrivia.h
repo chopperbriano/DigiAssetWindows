@@ -106,6 +106,12 @@ private:
     // <pool>/proof. A file not pinned here is not fetched to answer; the
     // challenge simply goes unanswered. Never throws.
     void answerStorageChallenge(const std::string& response, const std::string& peerId);
+    // Prove this node holds its IPFS key when the keepalive reply asks, and
+    // retire a short legacy secret in the same step. See the .cpp. Never throws.
+    void proveIdentity(const std::string& response, const std::string& peerId, const std::string& address);
+    bool _identityWarned = false;   // first failure is a WARNING, the rest DEBUG
+    static const int STRONG_SECRET_LENGTH = 32;
+    static std::string strongSecret();
     std::chrono::steady_clock::time_point _lastRegistrationProbe{};
     // Whether the pool server's last /list response said it is actively
     // distributing payouts. A pool can be reachable and accept our

@@ -91,6 +91,14 @@ poolautopayout=1
 # node's share worth having as more nodes join; 0 means no cap.
 poolmaxpaidnodes=10
 poolreplicas=3
+
+# Identity proof (win.155+): a node signs a one-time nonce with its IPFS key, so
+# nobody can register someone else's IPFS node for payouts. With
+# poolrequireidentity=1 only proven nodes are paid; nodes registered before the
+# pool first required it are paid for 30 more days while they update.
+# Needs kubo 0.25+ on the pool box and on the nodes.
+poolidentity=1
+poolrequireidentity=1
 ```
 
 Every key (and the payout options) is documented in

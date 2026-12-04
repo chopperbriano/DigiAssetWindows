@@ -147,3 +147,53 @@ TEST(PeerIdentTest, LegacyOwnerWithoutASecretAcceptsAny) {
     };
     EXPECT_EQ(payableRows(rows, NOW).size(), 1u);
 }
+
+TEST(PeerIdentTest, AProofTakesTheIdBackFromASquatter) {
+    // The squatter registered the id first; the real node proves its key later.
+    std::vector<Row> rows = {
+        row("/ip4/6.6.6.6/tcp/4001/p2p/" + ID_A, "thief", NOW - 20 * DAY, NOW),
+        row("/ip4/1.1.1.1/tcp/4001/p2p/" + ID_A, "owner", NOW - DAY, NOW),
+    };
+    EXPECT_EQ(ownerSecrets(rows, NOW - OWNER_WINDOW_SECONDS)[ID_A], "thief");
+    rows[1].provenAt = NOW;
+    EXPECT_EQ(ownerSecrets(rows, NOW - OWNER_WINDOW_SECONDS)[ID_A], "owner");
+    auto pay = payableRows(rows, NOW);
+    ASSERT_EQ(pay.size(), 1u);
+    EXPECT_EQ(rows[pay[0]].secret, "owner");
+}
+
+TEST(PeerIdentTest, ProofRequiredExceptForGrandfatheredNodes) {
+    ProofRule rule;
+    rule.since = NOW - 5 * DAY;
+    std::vector<Row> rows = {
+        row("/ip4/1.1.1.1/tcp/4001/p2p/" + ID_A, "old", NOW - 90 * DAY, NOW),   // registered before: grace
+        row("/ip4/3.3.3.3/tcp/4001/p2p/" + ID_B, "new", NOW - DAY, NOW),        // registered after: must prove
+    };
+    auto pay = payableRows(rows, NOW, rule);
+    ASSERT_EQ(pay.size(), 1u);
+    EXPECT_EQ(rows[pay[0]].secret, "old");
+    rows[1].provenAt = NOW;
+    EXPECT_EQ(payableRows(rows, NOW, rule).size(), 2u);
+    // grace over: the unproven old node is no longer paid
+    EXPECT_EQ(payableRows(rows, rule.since + ProofRule::GRACE_SECONDS + 1, rule).size(), 1u);
+}
+
+TEST(PeerIdentTest, AProofCoversTheNodesOtherAddresses) {
+    std::vector<Row> rows = {
+        row("/ip4/1.1.1.1/tcp/4001/p2p/" + ID_A, "s", NOW - 90 * DAY, NOW - DAY),
+        row("/ip4/2.2.2.2/tcp/4001/p2p/" + ID_A, "s", NOW - DAY, NOW),
+    };
+    rows[0].provenAt = NOW - DAY;
+    EXPECT_TRUE(isProven(rows, ID_A, "s"));
+    EXPECT_FALSE(isProven(rows, ID_A, "other"));
+    ProofRule rule;
+    rule.since = NOW - 200 * DAY;   // nobody grandfathered
+    ASSERT_EQ(payableRows(rows, NOW, rule).size(), 1u);
+}
+
+TEST(PeerIdentTest, IdentityMessageAndSignatureShape) {
+    EXPECT_EQ(identityMessage("abc", "def"), "digiasset-pool-identity:abc:def");
+    EXPECT_TRUE(isPlausibleSignature("u90-zRShz4IWd0uqgw75XeNZ8ok96QYRHSfvnkbsZekb6vg9peS33p9RNdxbnyGU1XriE_RggF6XFZt07K3j_Aw"));
+    EXPECT_FALSE(isPlausibleSignature("90-zRShz4IWd0uqgw75XeNZ8ok96QYRHSfvnkbsZekb6vg"));    // no multibase prefix
+    EXPECT_FALSE(isPlausibleSignature("u90&key=evil&x=zRShz4IWd0uqgw75XeNZ8ok96QY"));        // URL injection
+}
