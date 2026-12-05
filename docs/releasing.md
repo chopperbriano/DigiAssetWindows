@@ -40,17 +40,43 @@ workflow, and that is deliberate — see [Why there is no CI release](#why-there
    with the release key on this PC). It refuses to finish without a signature. Reading the
    version from the binary means a stale build cannot be staged against a bumped `WIN_BUILD`.
 
-4. **Create the release** with the command the script prints, from `release-staging`. The
-   tag MUST be exactly the one `SHA256SUMS` was signed for (the script prints it): nodes
-   refuse a release whose signed `SHA256SUMS` names another tag.
+4. **Create the release as a pre-release** with the command the script prints, from
+   `release-staging`, plus `--prerelease`. Use exactly the tag the script prints: it is
+   written into the signed `SHA256SUMS`.
 
-5. **Verify from the published release**, not from the staging folder:
+   Nodes follow `releases/latest`, which never points at a pre-release, so nothing
+   happens on them yet.
+
+5. **Canary.** Install it on your own node and the pool box first:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\update-binaries.ps1 -Tag v0.3.3-win.<N>
+   ```
+
+   (add `-IncludePool` on the pool box). Leave it running for a day: node log, dashboard,
+   pool log, payouts.
+
+6. **Promote it.** When it's been quiet, mark it as the latest release:
+
+   ```
+   gh release edit v0.3.3-win.<N> --repo chopperbriano/DigiAssetWindows --prerelease=false --latest
+   ```
+
+   Every node's maintenance task picks it up within about 6 hours. If something went wrong
+   on the canary, delete the pre-release instead and fix forward; no other node ever saw it.
+
+7. **Verify from the published release**, not from the staging folder:
 
    ```
    curl -sL -O https://github.com/chopperbriano/DigiAssetWindows/releases/latest/download/SHA256SUMS
    # download each asset, then:
    sha256sum -c SHA256SUMS
    ```
+
+**Go slowly with the update path itself.** `setup-digiasset.ps1`'s maintenance mode and the
+two updaters are how every other mistake gets fixed; a bug there can only be repaired by
+hand, node by node. Change them rarely, in small steps, each in its own release. Larger
+hardening (admin-only folders, rollback refusal) is parked on the `setup-hardening` branch.
 
 ## Published assets
 
@@ -96,7 +122,7 @@ exes, `web.zip`, the pool server, and the scripts the maintenance task runs as S
   from the signed release, no longer from `master`. The one-line installer still fetches
   `master` (that first download is the trust anchor).
 
-## Release line and rollback protection (win.156 and later)
+## Release line (win.156 and later)
 
 The first line of `SHA256SUMS` names the release it belongs to, and is covered by the
 signature:
@@ -107,52 +133,30 @@ signature:
 ...
 ```
 
-Setup 2.46+, `update-binaries.ps1` 2.7+ and `update-node.ps1` 1.3+:
+Nodes on setup 2.45 and 2.47 ignore it (their parser only reads `<hash>  <name>` lines),
+and `sha256sum -c` skips lines starting with `#`. It is there for rollback protection
+later (parked on the `setup-hardening` branch). A node that picked up setup 2.46 from
+`master` while it was there for a few hours already enforces it: it refuses a release
+whose line names another tag. So always create the release with exactly the tag
+`stage-release.ps1` prints.
 
-- use a release only if that line **equals the tag they downloaded it from**, so an old
-  signed `SHA256SUMS` re-published under a new tag is refused;
-- accept a signed `SHA256SUMS` **without** the line only for releases up to `v0.3.3-win.155`
-  (the last one published before it existed: `$LastUntaggedRelease` in those scripts);
-- never install a release **older** than the one installed (tags compare by version, then
-  by the `win.<N>` number), and setup never replaces itself with a lower `$SCRIPT_VERSION`
-  (nor a node tool with a lower `$ScriptVersion`).
+## Versions and canaries (setup 2.47 and later)
 
-The installed release is recorded in both `state\versions.json` (`digiasset`) and
-`.installed-tag`; the maintenance task and both updaters read the newer of the two and
-write both.
-
-Older nodes (setup 2.45) ignore the line - their parser only reads `<hash>  <name>`
-lines - so they still install a tagged release and update themselves to 2.46.
-`sha256sum -c` skips lines starting with `#` (coreutils, also with `--strict`).
-
-## What SYSTEM runs (setup 2.46 and later)
-
-The node's user can write `C:\DigiAssetWindows` (the node keeps its database, logs and
-`config.cfg` there), so nothing the SYSTEM maintenance task runs or trusts lives directly
-in it any more:
-
-- `C:\DigiAssetWindows\maintenance\setup-digiasset.ps1` is the copy both scheduled tasks
-  run; `maintenance\tmp\` is where every download is verified and every installer launched.
-  Both are admin-only. The copy in `C:\DigiAssetWindows` is kept identical for people who
-  run it by hand, and locked like the exes.
-- The exes, the node tools, `.installed-tag`, `state\` and `web\` are admin-only.
-- `C:\DigiByte`'s program files are admin-only; the node's user keeps Modify on `Data\`
-  and `wallet-backups\`. A DigiByte install found elsewhere is only adopted when it is
-  admin-only too.
-- The node is stopped over its JSON-RPC (`shutdown` on `rpcassetport`), not with
-  `DigiAssetWindows-cli.exe`; DigiByte is started as SYSTEM only from an admin-only folder.
-  A running pool server is no longer swapped by the maintenance task (it could not be
-  restarted without running it as SYSTEM): update it with `update-binaries.ps1 -IncludePool`.
-
-The first 2.46 maintenance run migrates an existing install by itself: it creates the
-locked folders, downloads the signed setup into `maintenance\`, points the tasks at it,
-and locks the files.
+- Release tags compare by version, then by the `win.<N>` number, so a node moved ahead
+  to a pre-release by hand is never taken back to the older `latest`.
+- The setup script and the node tools never replace themselves with a lower version
+  (`$SCRIPT_VERSION` / `$ScriptVersion`). **Bump the version of every script you
+  change**, or nodes keep the copy they have.
+- `update-binaries.ps1 -Tag <tag>` installs that release's binaries, web console, setup
+  script and node tools, which is how a canary box gets a pre-release.
+- The installed release is recorded in both `state\versions.json` (`digiasset`) and
+  `.installed-tag`; the maintenance task and both updaters accept either and write both.
 
 ## Windows Defender (AMSI)
 
 Defender judges a PowerShell script as a whole. `setup-digiasset.ps1` does things malware
 also does (a Defender exclusion for the DigiByte installer, permission changes, deletes),
-and a 2.46 draft was flagged as "malicious content" - on a node that blocks the
+and a draft of the (parked) setup 2.46 was flagged as "malicious content" - on a node that blocks the
 maintenance task for good. `stage-release.ps1` therefore scans every staged script and
 stops if one is flagged. Restructure the change, or report the false positive to
 Microsoft; never obfuscate.
@@ -160,8 +164,7 @@ Microsoft; never obfuscate.
 ## Checksums
 
 `SHA256SUMS` is published with every release. A **mismatch is fatal** and leaves the working
-binary untouched, and since setup 2.45.0 so is a file **missing** from it. Since setup 2.46
-every file is verified in an admin-only folder and checked again once it is in place.
+binary untouched, and since setup 2.45.0 so is a file **missing** from it.
 
 It is written with **LF** line endings. `Set-Content` emits CRLF on Windows, and coreutils
 `sha256sum` then reads the trailing `\r` as part of the filename — every line fails while the

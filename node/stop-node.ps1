@@ -30,7 +30,7 @@ $ErrorActionPreference = "Continue"
 # does - so every web call here identifies itself as this script instead.
 $PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
 $PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
-$ScriptVersion = '1.4.0'
+$ScriptVersion = '1.5.0'
 
 # Elevation (needed to stop SYSTEM tasks / remove firewall rules).
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -55,22 +55,6 @@ function Read-Cfg([string]$path) {
 # legacy headless task names so an older install is cleaned up too).
 $tasks = "DigiStampNode", "DigiStampWallet", "DigiStampMaintenance", "DigiStampIPFS", "DigiStampDigiByte"
 
-# Delete a folder tree WITHOUT following junctions/symlinks (a link is removed as a
-# link). Windows PowerShell 5.1's Remove-Item -Recurse follows a directory junction
-# and deletes what it points at - and the node folder is writable by the node's user.
-function Remove-TreeSafe([string]$path) {
-    $it = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-    if (-not $it) { return }
-    if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        if ($it.PSIsContainer) { [IO.Directory]::Delete($it.FullName) } else { [IO.File]::Delete($it.FullName) }
-        return
-    }
-    if ($it.PSIsContainer) {
-        foreach ($c in @(Get-ChildItem -LiteralPath $it.FullName -Force -ErrorAction SilentlyContinue)) { Remove-TreeSafe $c.FullName }
-        [IO.Directory]::Delete($it.FullName)
-    } else { Remove-Item -LiteralPath $it.FullName -Force }
-}
-
 Write-Host "=== Stopping DigiStamp node stack  (v$ScriptVersion) ===" -ForegroundColor Cyan
 
 # 0. Stop the supervisor FIRST ------------------------------------------
@@ -86,19 +70,6 @@ try { Set-Content -Path $pauseFile -Value "$(Get-Date -Format s) stop-node: stop
 if (Get-ScheduledTask -TaskName 'DigiStampNode' -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName 'DigiStampNode' -ErrorAction SilentlyContinue
     Write-Host "  supervisor (DigiStampNode) stopped." -ForegroundColor Green
-}
-
-# Clean node shutdown over its JSON-RPC (what `DigiAssetWindows-cli shutdown` sends),
-# rather than running the cli out of the node folder, which the node's user can write to.
-function Invoke-NodeShutdownRpc($c) {
-    if (-not $c['rpcuser']) { return }
-    $port = 14024; if ($c['rpcassetport']) { try { $port = [int]$c['rpcassetport'] } catch {} }
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($c['rpcuser']):$($c['rpcpassword'])"))
-    try {
-        Invoke-RestMethod -Uri "http://127.0.0.1:$port/" -Method Post -ContentType 'application/json' -Headers @{ Authorization = "Basic $b64" } `
-            -TimeoutSec 30 -Body '{"jsonrpc":"1.0","id":"stop","method":"shutdown","params":[]}' | Out-Null
-        Write-Host "  DigiAsset node: clean shutdown requested." -ForegroundColor Green
-    } catch { Write-Host "  DigiAsset node: shutdown RPC failed ($($_.Exception.Message)) - it is force-stopped if it does not exit." -ForegroundColor Yellow }
 }
 
 # 1. Graceful stops -----------------------------------------------------
@@ -117,8 +88,11 @@ if ($cfg["rpcuser"] -and $cfg["rpcpassword"]) {
         Write-Host "  DigiByte Core: clean shutdown requested." -ForegroundColor Green
     } catch { Write-Host "  DigiByte Core: RPC stop failed (may already be down)." -ForegroundColor Yellow }
 }
-# DigiAsset node: clean shutdown via its RPC (avoids a torn chain.db).
-if (Get-Process DigiAssetWindows,DigiAssetCore -EA SilentlyContinue) { Invoke-NodeShutdownRpc $cfg }
+# DigiAsset node: clean shutdown via its CLI (avoids a torn chain.db).
+$cli = Join-Path $DigiAssetDir 'DigiAssetWindows-cli.exe'
+if ((Test-Path $cli) -and (Get-Process DigiAssetWindows,DigiAssetCore -EA SilentlyContinue)) {
+    try { Push-Location $DigiAssetDir; & $cli shutdown 2>$null | Out-Null; Pop-Location } catch { try{Pop-Location}catch{} }
+}
 # IPFS: graceful shutdown via API (safe to force-stop afterwards if needed).
 try { Invoke-RestMethod -Uri "http://127.0.0.1:5001/api/v0/shutdown" -Method Post -TimeoutSec 6 | Out-Null; Write-Host "  IPFS: shutdown requested." -ForegroundColor Green } catch {}
 
@@ -170,7 +144,7 @@ foreach ($r in $rules) {
     if (Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue) { Remove-NetFirewallRule -DisplayName $r; Write-Host "  removed firewall rule: $r" -ForegroundColor Green }
 }
 [Environment]::SetEnvironmentVariable("IPFS_PATH", $null, "Machine")
-if (Test-Path $DigiAssetDir) { Remove-TreeSafe $DigiAssetDir; Write-Host "  removed $DigiAssetDir (incl. its admin-only maintenance\ folder)" -ForegroundColor Green }
+if (Test-Path $DigiAssetDir) { Remove-Item -LiteralPath $DigiAssetDir -Recurse -Force; Write-Host "  removed $DigiAssetDir" -ForegroundColor Green }
 Write-Host "`nUninstalled the DigiAsset node." -ForegroundColor Green
 Write-Host "DigiByte Core (in $DigiByteDir) and IPFS Desktop are separate installed apps." -ForegroundColor Gray
 Write-Host "Remove them from Settings > Apps if you want them gone too (blockchain data is in $DigiByteDir\data)." -ForegroundColor Gray
