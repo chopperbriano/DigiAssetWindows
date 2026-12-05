@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.48.1'
+$SCRIPT_VERSION = '2.48.2'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -2048,7 +2048,10 @@ function Install-IpfsDesktop {
     $have = ''
     # IPFS Desktop installs per user. Run as a user, a copy in ANOTHER profile is not
     # this user's install - put one here. (SYSTEM can't install per-user, so it accepts any.)
-    $mine = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or (Test-Path $IpfsDesktopExe) -or (Test-ProcRunning 'IPFS Desktop')
+    $mine = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or (Test-IpfsDesktopComplete $IpfsDesktopExe) -or (Test-ProcRunning 'IPFS Desktop')
+    if (-not (Test-ProcRunning 'IPFS Desktop') -and (Test-Path $IpfsDesktopExe) -and -not (Test-IpfsDesktopComplete $IpfsDesktopExe)) {
+        Log '  found pieces of an uninstalled IPFS Desktop (the program is gone) - installing it fresh.' 'WARN'
+    }
     if ($mine -and (Test-IpfsDesktopInstalled)) {
         $have = Get-IpfsDesktopInstalledVersion
         if (-not $have) { Log '  IPFS Desktop already installed (version unknown - leaving it).' 'OK'; return 'installed' }
@@ -2078,7 +2081,7 @@ function Install-IpfsDesktop {
     # dump its Electron logs into OUR installer window.
     Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" /wait `"$inst`" /S" -WindowStyle Hidden -Wait
     Start-Sleep -Seconds 3
-    if (Test-Path $IpfsDesktopExe) { Log "  + IPFS Desktop $($asset.ver) -> $IpfsDesktopExe" 'OK' }
+    if (Test-IpfsDesktopComplete $IpfsDesktopExe) { Log "  + IPFS Desktop $($asset.ver) -> $IpfsDesktopExe" 'OK' }
     else { Log "  + IPFS Desktop $($asset.ver) installed (tray icon appears at login)." 'OK' }
     return $asset.ver
 }
@@ -2116,12 +2119,22 @@ function Start-IpfsDesktopAndWait([int]$timeoutSec = 300) {
 # points at SYSTEM's own profile, so $IpfsDesktopExe (built from it) can't see the
 # user's copy. Search every user profile, and treat a running process as installed.
 function Get-IpfsDesktopExe {
-    if (Test-Path $IpfsDesktopExe) { return $IpfsDesktopExe }
+    if (Test-IpfsDesktopComplete $IpfsDesktopExe) { return $IpfsDesktopExe }
     try {
-        $hit = Get-ChildItem 'C:\Users\*\AppData\Local\Programs\IPFS Desktop\IPFS Desktop.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $hit = Get-ChildItem 'C:\Users\*\AppData\Local\Programs\IPFS Desktop\IPFS Desktop.exe' -ErrorAction SilentlyContinue |
+               Where-Object { Test-IpfsDesktopComplete $_.FullName } | Select-Object -First 1
         if ($hit) { return $hit.FullName }
     } catch {}
     return $null
+}
+# A working IPFS Desktop has its exe, the app itself (resources\app.asar) and the
+# kubo it runs (an ipfs.exe under resources). An uninstall can leave the exe behind
+# without the rest; that copy opens nothing, so it does not count as installed.
+function Test-IpfsDesktopComplete([string]$exe) {
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return $false }
+    $root = Split-Path $exe -Parent
+    if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\app.asar'))) { return $false }
+    try { return [bool](Get-ChildItem -LiteralPath $root -Filter 'ipfs.exe' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1) } catch { return $false }
 }
 function Test-IpfsDesktopInstalled {
     if (Test-ProcRunning 'IPFS Desktop') { return $true }

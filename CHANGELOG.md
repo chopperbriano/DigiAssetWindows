@@ -20,8 +20,13 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.1, install-digibyte 1.14.1)
+## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.2, install-digibyte 1.14.1)
 
+- **Leftovers of an uninstalled IPFS Desktop no longer count as an install.** An
+  uninstall can leave `IPFS Desktop.exe` behind; setup saw the file, said "already
+  installed", and the copy never opened. IPFS Desktop now counts as installed only
+  with its app (`resourcespp.asar`) and its bundled kubo `ipfs.exe` present;
+  otherwise setup installs it fresh.
 - **IPFS Desktop is really started, and the log says so honestly.** Setup counted a
   copy of IPFS Desktop in any user profile as installed, but only launched the one in
   the current profile, and printed "IPFS Desktop running" either way. A state file
