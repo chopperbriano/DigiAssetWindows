@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.48.2'
+$SCRIPT_VERSION = '2.48.3'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -2127,13 +2127,16 @@ function Get-IpfsDesktopExe {
     } catch {}
     return $null
 }
-# A working IPFS Desktop has its exe, the app itself (resources\app.asar) and the
-# kubo it runs (an ipfs.exe under resources). An uninstall can leave the exe behind
-# without the rest; that copy opens nothing, so it does not count as installed.
+# A working IPFS Desktop has its exe, Electron's runtime files, the app itself
+# (resources\app.asar) and the kubo it runs (an ipfs.exe under the folder). An
+# uninstall can leave the exe, app.asar and ipfs.exe behind (seen on a test box)
+# while removing the runtime; that copy exits at once, so it does not count.
 function Test-IpfsDesktopComplete([string]$exe) {
     if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return $false }
     $root = Split-Path $exe -Parent
-    if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\app.asar'))) { return $false }
+    foreach ($f in 'resources\app.asar', 'icudtl.dat', 'resources.pak', 'v8_context_snapshot.bin', 'ffmpeg.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $root $f))) { return $false }
+    }
     try { return [bool](Get-ChildItem -LiteralPath $root -Filter 'ipfs.exe' -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -First 1) } catch { return $false }
 }
 function Test-IpfsDesktopInstalled {
