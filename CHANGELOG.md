@@ -20,7 +20,54 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix (setup 2.47.4, install-digibyte 1.13.0)
+## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.0, install-digibyte 1.14.0)
+
+- **A full install on top of `install-digibyte.ps1` keeps that DigiByte.** Setup only
+  recognised a DigiByte that its own state file recorded, so it reinstalled DigiByte
+  over the one `install-digibyte.ps1` had just set up, stopping it to do so. Setup now
+  records the version found in `C:\DigiByte` and keeps it when it is not older than
+  the pin. It replaces install-digibyte's `DigiByteWallet` logon task with its own
+  `DigiStampWallet`, so two tasks no longer race to start DigiByte at logon.
+  `install-digibyte.ps1` doesn't add its task when a node's task is already there.
+- **The wallet survives a restart, and there is only one.** DigiByte reopens only the
+  wallets listed in its `settings.json`, and a wallet made over RPC isn't added unless
+  asked (`load_on_startup`). `install-digibyte.ps1`'s wallet was therefore not loaded
+  after the next reboot, and setup then created a second, empty `digiasset` wallet
+  for the payouts. Both scripts now create and load with `load_on_startup`. When no
+  wallet is loaded, each opens the one already on disk (its own, the other script's,
+  or the only one there) instead of creating another. With several unknown wallets
+  they create nothing and say which to open.
+- **A partial chain no longer blocks seeding.** If DigiByte started before the seed
+  (or after a failed one), the few GB of `blocks\` it wrote meant every later run said
+  "a blockchain is already present - not seeding", and the PC synced from scratch for
+  days. Under 5 GB of blocks (not pruned) now counts as partial. install-digibyte asks
+  to replace it with the snapshot (default Yes), and setup replaces it. `wallets\` is
+  never touched, and `indexes\` is now cleared with `blocks\` and `chainstate\`, so the
+  unpacked chain can be moved into place.
+- **An interrupted seed doesn't start over.** A finished 35 GB download that was
+  stopped during the check or the unpack is checked and reused, not deleted. A BITS
+  download an earlier run left in an error or suspended state is resumed. A failed
+  download can no longer count as success (`Resume-BitsTransfer` leaked a job object
+  into the return value).
+- **The seeding guard only acts while DigiByte's own folder is seeded.** It also ran
+  while setup downloaded `chain.db`, and would have closed a synced, running DigiByte.
+- **Changed `digibyte.conf` settings are applied, and a node keeps its type.** When
+  setup adds settings to the conf of a DigiByte it keeps running, it restarts DigiByte
+  cleanly so they take effect. The optional service indexes are only topped up on a
+  conf that already has some, since adding them to a synced lean node means hours of
+  index building. New lines no longer run onto the last line of a file without a
+  trailing newline.
+- **Reinstall over a running node.** The supervisor stays paused from replacing the
+  node until it starts with its new `config.cfg`; before, it could start the new node
+  on the old config while setup was still writing it. The IPFS Desktop upgrade is
+  paused too.
+- **Fit and finish.** install-digibyte's summary says what actually happened (running,
+  still loading, or not started), where the wallets are, how to see sync progress, and
+  doesn't claim a sync from scratch when the chain was already there. Wallet
+  encryption no longer announces a restart that DigiByte doesn't do, or waits 30 s for
+  it. A window opened to get administrator rights stays open at the end, so its
+  summary or error can be read. An existing `digibyte.conf` is reported as kept (full
+  or lean), not "installing a LEAN node".
 
 - **Nothing can run DigiByte on the folder being seeded.** The pause-file fix below
   wasn't enough. A node supervisor still running from an earlier full install

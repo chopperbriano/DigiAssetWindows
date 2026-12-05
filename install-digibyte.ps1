@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.13.0'
+$SCRIPT_VERSION = '1.14.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -379,7 +379,7 @@ function Invoke-UpnpForward {
 #  DigiByte install
 # ---------------------------------------------------------------------------
 function Resolve-DigiByteAsset($tag) {
-    # DigiByte ships a win64 NSIS installer (…-win64-setup.exe), not a zip.
+    # DigiByte ships a win64 NSIS installer (...-win64-setup.exe), not a zip.
     # tag like "v9.26.5"; returns @{ url; name; ver }
     $rel = $null
     try { $rel = Invoke-GitHubApi "https://api.github.com/repos/DigiByte-Core/digibyte/releases/tags/$tag" } catch {}
@@ -744,13 +744,25 @@ addnode=64.182.71.56:12024
         Set-Content -Path $DgbConf -Value $conf -Encoding ASCII
         Log "  wrote digibyte.conf ($levelLabel node; dbcache=${dbcache}MB) + RPC credentials." 'OK'
     } else {
-        # Existing conf: top up any required setting / addnode it is missing.
+        # Existing conf: top up any required setting / addnode it is missing. It keeps
+        # its node type: the optional service indexes are only topped up on a conf that
+        # already has some, since adding them to a synced lean node means hours of
+        # index building at its next start.
         $raw = (Get-Content $DgbConf -Raw); $added = @()
+        $optional = 'coinstatsindex', 'blockfilterindex', 'peerblockfilters', 'peerbloomfilters', 'digidollarstatsindex'
+        $hasOptional = @($optional | Where-Object { $cfg.ContainsKey($_) }).Count -gt 0
+        $lines = @()
         foreach ($k in $required.Keys) {
-            if (-not $cfg.ContainsKey($k)) { Add-Content -Path $DgbConf -Value ("$k=" + $required[$k]) -Encoding ASCII; $added += $k }
+            if (($optional -contains $k) -and -not $hasOptional) { continue }
+            if (-not $cfg.ContainsKey($k)) { $lines += ("$k=" + $required[$k]); $added += $k }
         }
         foreach ($ip in $addnodes) {
-            if ($raw -notmatch [regex]::Escape("addnode=$ip")) { Add-Content -Path $DgbConf -Value "addnode=$ip" -Encoding ASCII; $added += "addnode=$ip" }
+            if ($raw -notmatch [regex]::Escape("addnode=$ip")) { $lines += "addnode=$ip"; $added += "addnode=$ip" }
+        }
+        if ($lines.Count) {
+            # On its own line, even when the file doesn't end with a newline.
+            $pre = if ($raw -and -not $raw.EndsWith("`n")) { "`r`n" } else { '' }
+            [IO.File]::AppendAllText($DgbConf, $pre + (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
         }
         if ($added.Count -gt 0) { Log ("  topped up digibyte.conf (added: {0})" -f ($added -join ', ')) }
         else { Log '  digibyte.conf already complete - leaving it.' }
@@ -774,9 +786,12 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                 Get-BitsTransfer -Name $name -ErrorAction SilentlyContinue | Remove-BitsTransfer -ErrorAction SilentlyContinue
                 $job = Start-BitsTransfer -Source $url -Destination $dest -DisplayName $name -Asynchronous -Priority Foreground -ErrorAction Stop
             } else { Log '  resuming an in-progress download...' }
+            # A job an earlier run left stopped (error, or suspended) gets one more try
+            # rather than being thrown away with everything it already downloaded.
+            if ($job.JobState -in 'Error','Suspended') { try { Resume-BitsTransfer -BitsJob $job -Asynchronous -ErrorAction SilentlyContinue | Out-Null } catch {}; Start-Sleep -Seconds 2 }
             $lastBytes = 0; $lastTime = Get-Date; $lastLogPct = -10
             while ($job.JobState -in 'Connecting','Transferring','Queued','TransientError') {
-                if ($job.JobState -eq 'TransientError') { try { $job | Resume-BitsTransfer -Asynchronous -ErrorAction SilentlyContinue } catch {} }
+                if ($job.JobState -eq 'TransientError') { try { $job | Resume-BitsTransfer -Asynchronous -ErrorAction SilentlyContinue | Out-Null } catch {} }
                 $bt = $job.BytesTransferred; $tot = $job.BytesTotal; $now = Get-Date
                 $secs = ($now - $lastTime).TotalSeconds
                 $spd = if ($secs -ge 1) { ($bt - $lastBytes) / $secs } else { $null }
@@ -849,11 +864,21 @@ function Expand-WithProgress($archive, $destDir, $label) {
 
 function Get-Snapshot($url, $sha, $destDir, $label) {
     $dlFile = Join-Path $Tmp (Split-Path $url -Leaf)
-    if (Test-Path $dlFile) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue }
-    Log "  downloading $label snapshot (large; resumable - safe to leave running)..." 'STEP'
-    if (-not (Get-DownloadWithProgress $url $dlFile $label)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
-    Log "  verifying $label checksum (reads the whole file, ~a minute)..."
-    $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower()
+    $h = ''
+    # A finished download from a run that stopped during the check or the unpack:
+    # reuse it when it is the right file instead of fetching it all again.
+    if (Test-Path $dlFile) {
+        Log "  found the $label snapshot downloaded by an earlier run - checking it (a few minutes)..."
+        try { $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower() } catch {}
+        if ($h -ne ("$sha").ToLower()) { $h = ''; Remove-Item $dlFile -Force -ErrorAction SilentlyContinue }
+        else { Log '  it is complete and correct - no need to download it again.' 'OK' }
+    }
+    if (-not $h) {
+        Log "  downloading $label snapshot (large; resumable - safe to leave running)..." 'STEP'
+        if (-not (Get-DownloadWithProgress $url $dlFile $label) -or -not (Test-Path $dlFile)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
+        Log "  verifying $label checksum (reads the whole file, a few minutes)..."
+        $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower()
+    }
     if ($h -ne ("$sha").ToLower()) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log '  checksum OK.' 'OK'
     Stop-DigiByteDuringSeed -Now
@@ -909,7 +934,7 @@ function Stop-DigiByteDuringSeed([switch]$Now) {
     foreach ($p in $ours) {
         $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
         $by = if ($parent) { "$($parent.Name) (PID $($parent.ProcessId)) $($parent.CommandLine)" } else { "PID $($p.ParentProcessId), no longer running" }
-        Log "  DigiByte was started during seeding - closing it until the snapshot is in place. Started by: $by" 'WARN'
+        Log "  DigiByte is running on the folder being seeded - closing it until the snapshot is in place. Started by: $by" 'WARN'
         if ($parent -and "$($parent.CommandLine)" -match '-Mode\s+LaunchNode') {
             Log '  that is the DigiAsset node supervisor (DigiStampNode task): stopping it too. It starts again at the next logon.' 'WARN'
             Stop-Process -Id $parent.ProcessId -Force -ErrorAction SilentlyContinue
@@ -928,16 +953,30 @@ function Stop-DigiByteDuringSeed([switch]$Now) {
 # sync from genesis, and the snapshot landed on a running DigiByte. So stop it, and
 # drop the blocks\ + chainstate\ it began meanwhile; the snapshot replaces them.
 # wallets\ is never touched. False = don't unpack.
+# A blockchain worth keeping? A few GB of blocks\ is a sync from scratch that only
+# just began - DigiByte started before seeding, or after a seed that failed - and it
+# blocked every later seed. The snapshot is far quicker. Returns its size in GB, or
+# $null when there is no chain, a real one, or a pruned one.
+function Get-PartialChainGB {
+    $b = Join-Path $DgbData 'blocks'
+    if (-not (Test-Path $b)) { return $null }
+    $prune = "$((Read-Conf $DgbConf)['prune'])"
+    if ($prune -and $prune -ne '0') { return $null }
+    $sz = [double](Get-ChildItem $b -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+    if ($sz -lt 5GB) { return [math]::Round($sz / 1GB, 1) }
+    return $null
+}
+
 function Clear-SeedTarget($destDir) {
     Stop-DigiByteDuringSeed -Now
     if (@(Get-SeedTargetDigiByte).Count) {
         Log '  DigiByte is still running on this data folder - not unpacking the snapshot under it.' 'WARN'
         return $false
     }
-    foreach ($d in 'blocks', 'chainstate') {
+    foreach ($d in 'blocks', 'chainstate', 'indexes') {
         $p = Join-Path $destDir $d
         if (-not (Test-Path $p)) { continue }
-        Log "  removing the $d\ DigiByte began during the download (the snapshot replaces it)." 'WARN'
+        Log "  removing the partial $d\ (the snapshot replaces it; wallets are kept)."
         try { Remove-Item $p -Recurse -Force -ErrorAction Stop }
         catch { Log "  could not remove $p ($($_.Exception.Message)) - syncing normally." 'WARN'; return $false }
     }
@@ -960,8 +999,13 @@ function Restore-Snapshot {
 function Restore-SnapshotCore {
     if (-not $SnapshotUrl) { return $null }
     if (Test-Path (Join-Path $DataDir 'blocks')) {
-        Log '  a blockchain is already present in the data directory - not seeding.' 'WARN'
-        return $null
+        $partial = Get-PartialChainGB
+        if ($null -eq $partial) { Log '  a blockchain is already in the data folder - nothing to seed.' 'OK'; return $null }
+        Log "  found only a partial blockchain ($partial GB - a sync from scratch that had just begun)." 'WARN'
+        if (-not (Confirm-Step '  Replace it with the snapshot? Much faster; your wallet is kept.' $true)) {
+            Log '  keeping it - DigiByte carries on syncing from where it is.'
+            return $null
+        }
     }
     if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) {
         Log '  seeding needs tar.exe (Windows 10 1803+); syncing normally.' 'WARN'; return $null
@@ -1108,16 +1152,30 @@ function Wait-ForDigiByteRpc([int]$timeoutSec = 300) {
 function Ensure-DigiByteWallet {
     try { $loaded = @(Invoke-DgbRpc 'listwallets'); if ($loaded.Count -gt 0) { return } }
     catch { return }   # RPC not ready yet
-    try { Invoke-DgbRpc 'loadwallet' '["wallet"]' | Out-Null; Log '  loaded existing DigiByte wallet.' 'OK'; return } catch {}
+    # None loaded: open the wallet already on this PC rather than making a second one -
+    # ours, else a DigiAsset node's "digiasset", else the only one there is.
+    # load_on_startup: DigiByte reopens only the wallets listed in its settings.json,
+    # so without it the wallet was gone after the next restart.
+    $onDisk = @()
+    try { $onDisk = @((Invoke-DgbRpc 'listwalletdir').wallets | ForEach-Object { "$($_.name)" }) } catch {}
+    $pick = $null
+    foreach ($n in 'wallet', 'digiasset') { if ($onDisk -contains $n) { $pick = $n; break } }
+    if ($null -eq $pick -and $onDisk.Count -eq 1) { $pick = $onDisk[0] }
+    if ($null -ne $pick) {
+        try {
+            Invoke-DgbRpc 'loadwallet' ('{"filename":' + (ConvertTo-Json $pick) + ',"load_on_startup":true}') | Out-Null
+            Log "  loaded the DigiByte wallet `"$pick`" already on this PC." 'OK'; return
+        } catch { Log "  could not load the DigiByte wallet `"$pick`": $($_.Exception.Message)" 'WARN'; return }
+    }
+    if ($onDisk.Count -gt 1) { Log "  DigiByte has several wallets ($($onDisk -join ', ')) and none is loaded - open yours in DigiByte-Qt (File > Open Wallet)." 'WARN'; return }
     try {
-        Invoke-DgbRpc 'createwallet' '["wallet"]' | Out-Null
+        Invoke-DgbRpc 'createwallet' '{"wallet_name":"wallet","load_on_startup":true}' | Out-Null
         Log '  created a DigiByte wallet. ENCRYPT it + back up wallet.dat (see the notes at the end).' 'OK'
     } catch { Log "  could not create a wallet yet: $($_.Exception.Message)" 'WARN' }
 }
 
 # Offer to encrypt the wallet. Encrypting requires a passphrase to SPEND;
 # receiving still works without one. The passphrase is never stored or logged.
-# encryptwallet stops DigiByte, so we restart it afterward.
 function Protect-Wallet {
     if ($NoEncryptPrompt -or $Force -or -not [Environment]::UserInteractive) { return }
     Ensure-DigiByteWallet
@@ -1145,13 +1203,15 @@ function Protect-Wallet {
             # JSON-escape backslash first, then double-quote, so odd passphrases survive.
             $esc = ($p1 -replace '\\', '\\\\') -replace '"', '\"'
             Invoke-DgbRpc 'encryptwallet' ('["' + $esc + '"]') | Out-Null
-            Log '  wallet ENCRYPTED. DigiByte is restarting to apply the change.' 'OK'
+            Log '  wallet ENCRYPTED. Write the passphrase down now if you have not already.' 'OK'
             $p1 = $null; $p2 = $null; $esc = $null
+            # Older DigiByte Core shut down after encrypting; current versions carry on.
             Start-Sleep -Seconds 5
             $proc = if ($Headless) { 'digibyted' } else { 'digibyte-qt' }
-            for ($w = 0; $w -lt 30 -and (Test-ProcRunning $proc); $w++) { Start-Sleep -Seconds 1 }
-            Start-DigiByteWallet | Out-Null
-            Wait-ForDigiByteRpc 180 | Out-Null
+            if (-not (Test-ProcRunning $proc)) {
+                Start-DigiByteWallet | Out-Null
+                Wait-ForDigiByteRpc 180 | Out-Null
+            }
         } catch {
             Log "  encryptwallet failed: $($_.Exception.Message). Encrypt later in DigiByte-Qt (Settings > Encrypt Wallet)." 'WARN'
         }
@@ -1166,7 +1226,8 @@ function Protect-Wallet {
 # Elevate first - we install software, write firewall rules, and register a task.
 if (-not (Test-Admin)) {
     if ($PSCommandPath) {
-        $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -DigiByteDir `"$DigiByteDir`" -DigiByteVersion `"$DigiByteVersion`" -SnapshotUrl `"$SnapshotUrl`""
+        # -NoExit: the new window stays open at the end, so the summary (or an error) can be read.
+        $fwd = "-NoExit -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -DigiByteDir `"$DigiByteDir`" -DigiByteVersion `"$DigiByteVersion`" -SnapshotUrl `"$SnapshotUrl`""
         # Only forward -DataDir when it was actually set, so the elevated instance
         # still derives it from -DigiByteDir when the user didn't pick one.
         if ($DataDirExplicit) { $fwd += " -DataDir `"$DataDir`"" }
@@ -1280,11 +1341,11 @@ Protect-SecretFile $DgbConf
 # MUST happen before the first launch: extracting blocks\ + chainstate\ under a
 # running DigiByte would corrupt the database it has open.
 $seedHeight = $null
+$hadChain = Test-Path (Join-Path $DataDir 'blocks')
 if ($SkipSeed) {
     Step 3 'Skipping the snapshot (-SkipSeed) - DigiByte will sync from genesis.'
 } else {
     Step 3 'Seeding the blockchain from a snapshot (skips days of syncing)...'
-    $hadChain = Test-Path (Join-Path $DataDir 'blocks')
     $seedHeight = Restore-Snapshot
     # Seeding was wanted and didn't happen (disk, download, checksum - the reason is
     # logged above): don't quietly start a sync from genesis that takes days. Ask;
@@ -1308,15 +1369,23 @@ else         { $upnpOk = Invoke-UpnpForward }
 # --- 5. Start ---------------------------------------------------------------
 Step 5 'Starting DigiByte...'
 Repair-DigiByteLaunch
-if (-not $NoStartOnLogon) {
+if (Get-ScheduledTask -TaskName 'DigiStampWallet' -ErrorAction SilentlyContinue) {
+    # A DigiAsset node on this PC already starts DigiByte at logon; a second task
+    # would race it and show DigiByte's "cannot obtain a lock" error.
+    Log "  the DigiAsset node's 'DigiStampWallet' task already starts DigiByte at logon - not adding another." 'OK'
+    Get-ScheduledTask -TaskName $TaskWallet -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+} elseif (-not $NoStartOnLogon) {
     Register-LogonTask
     Log "  + registered '$TaskWallet' - DigiByte starts automatically at logon." 'OK'
 } else {
     Log '  auto-start at logon NOT registered (-NoStartOnLogon).' 'WARN'
 }
-if (Start-DigiByteWallet) {
+$started = Start-DigiByteWallet
+$rpcUp = $false
+if ($started) {
     Log '  DigiByte launched; waiting for its RPC to answer (up to 5 minutes)...'
     if (Wait-ForDigiByteRpc 300) {
+        $rpcUp = $true
         Log '  RPC is up.' 'OK'
         Ensure-DigiByteWallet
         Protect-Wallet
@@ -1334,12 +1403,17 @@ $blocks = $null
 try { $blocks = (Invoke-DgbRpc 'getblockchaininfo').blocks } catch {}
 
 Write-Host ''
-Write-Host '=============================================================' -ForegroundColor Green
-Write-Host ' DigiByte Core is installed, configured, and running' -ForegroundColor Green
-Write-Host '=============================================================' -ForegroundColor Green
+$hc = if ($rpcUp) { 'Green' } else { 'Yellow' }
+$headline = if ($rpcUp) { ' DigiByte Core is installed, configured, and running' }
+            elseif ($started) { ' DigiByte Core is installed and starting (still loading)' }
+            else { ' DigiByte Core is installed - but it is NOT running yet' }
+Write-Host '=============================================================' -ForegroundColor $hc
+Write-Host $headline -ForegroundColor $hc
+Write-Host '=============================================================' -ForegroundColor $hc
 Write-Host ''
 Write-Host "  Program      : $DigiByteDir"
 Write-Host "  Blockchain   : $DataDir"
+Write-Host "  Wallets      : $(Join-Path $DataDir 'wallets')"
 Write-Host "  Config       : $DgbConf"
 Write-Host "  RPC          : 127.0.0.1:$RpcPort  (user '$($rpc.user)' - local only, never port-forward this)"
 if ($seedHeight)      { Write-Host "  Seeded to    : block $('{0:N0}' -f $seedHeight)" -ForegroundColor Cyan }
@@ -1348,16 +1422,27 @@ if ($null -ne $prog)  { Write-Host ("  Sync         : {0:P2} complete" -f $prog)
 Write-Host "  P2P 12024    : local firewall open$(if ($upnpOk) { '; router forwarded via UPnP' } else { '; forward TCP 12024 on your router to accept inbound peers' })"
 Write-Host ''
 Write-Host '  What happens now:' -ForegroundColor Cyan
-if ($seedHeight) {
+if (-not $started) {
+    Write-Host '   * Start DigiByte from the Start menu, or run this one-liner again. The log says what went wrong.' -ForegroundColor Yellow
+} elseif ($seedHeight) {
     Write-Host '   * DigiByte is verifying the snapshot, then syncing only the recent blocks.'
     Write-Host '     Expect minutes-to-hours, not the days a sync from genesis takes.'
+} elseif ($hadChain) {
+    Write-Host '   * DigiByte carries on from the blockchain already on this PC.'
 } else {
     Write-Host '   * DigiByte is syncing the chain from scratch. This takes days - leave it running.'
 }
-if (-not $NoStartOnLogon) { Write-Host "   * It restarts automatically at every logon (task '$TaskWallet')." }
+if ($started -and -not $rpcUp) {
+    Write-Host '   * Its first start checks the whole chain, which can take 10-30 minutes before'
+    Write-Host '     the window shows progress. That is normal - leave it running.'
+}
+if (Get-ScheduledTask -TaskName 'DigiStampWallet' -ErrorAction SilentlyContinue) { Write-Host "   * It starts automatically at every logon (the DigiAsset node's task)." }
+elseif (-not $NoStartOnLogon) { Write-Host "   * It starts automatically at every logon (task '$TaskWallet')." }
+if (-not $Headless) { Write-Host '   * Sync progress: the bar at the bottom of the DigiByte window (Window > Information).' }
 Write-Host ''
 Write-Host '  IMPORTANT:' -ForegroundColor Yellow
-Write-Host '   * Back up your wallet: File > Backup Wallet in DigiByte-Qt, and keep a copy'
+if ($Headless) { Write-Host "   * Back up your wallet: copy $(Join-Path $DataDir 'wallets') off this PC, and keep a copy" }
+else { Write-Host '   * Back up your wallet: File > Backup Wallet in DigiByte-Qt, and keep a copy' }
 Write-Host '     of the backup OFF this PC. A dead disk with no backup means lost coins.'
 Write-Host '   * Encrypt the wallet if you skipped it: Settings > Encrypt Wallet.'
 Write-Host "   * Do NOT set txindex=0 or prune=1 in $DgbConf - either one throws away the"
