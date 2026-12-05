@@ -148,7 +148,10 @@ whose line names another tag. So always create the release with exactly the tag
   (`$SCRIPT_VERSION` / `$ScriptVersion`). **Bump the version of every script you
   change**, or nodes keep the copy they have.
 - `update-binaries.ps1 -Tag <tag>` installs that release's binaries, web console, setup
-  script and node tools, which is how a canary box gets a pre-release.
+  script and node tools, which is how a canary box gets a pre-release. From 2.9.0 it
+  first updates itself from that release (signed hash, newer version only) and continues
+  as the new copy, so the updater always matches the release it installs. A box still on
+  an older `update-binaries.ps1` needs it downloaded once from the release.
 - The installed release is recorded in both `state\versions.json` (`digiasset`) and
   `.installed-tag`; the maintenance task and both updaters accept either and write both.
 

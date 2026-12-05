@@ -27,11 +27,12 @@ param(
     [switch]$Build,
     [switch]$Force,                 # reinstall even if already on the latest release
     [string]$Tag = '',              # install this release (e.g. a pre-release canary) instead of the latest
-    [string]$Config = 'Release'
+    [string]$Config = 'Release',
+    [switch]$NoSelfUpdate           # internal: set on the run started by the self-update, so it can't loop
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptVersion = '2.8.0'
+$ScriptVersion = '2.9.0'
 # A real Windows .exe starts with 'MZ'. Reject a truncated download or an HTML
 # error body before we overwrite a working binary with garbage.
 function Test-ValidExe($path) {
@@ -259,6 +260,41 @@ function Update-ReleaseScripts {
             Write-Host "  + $name" -ForegroundColor Green
         } catch { Write-Host "  ($name refresh skipped: $($_.Exception.Message))" -ForegroundColor Yellow }
     }
+}
+
+# Update this script itself first, from the same signed release, and hand the run
+# over to the new copy - so `-Tag <pre-release>` runs the updater that ships with
+# it. Only the installed copy in $DigiAssetDir does this (a copy run from %TEMP% was
+# just downloaded anyway), never to an older version, and the new copy is started
+# with -NoSelfUpdate so it can't loop.
+if (-not $FromBuild -and -not $NoSelfUpdate -and $PSCommandPath -and
+    ($PSCommandPath -ieq (Join-Path $DigiAssetDir 'update-binaries.ps1'))) {
+    try {
+        $sums = Get-ReleaseChecksums
+        $me = 'update-binaries.ps1'
+        if ($sums.ContainsKey($me) -and (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLower() -ne $sums[$me]) {
+            $out = Join-Path $Tmp $me
+            Invoke-WebRequest -Uri "$script:ReleaseBase/$me" -OutFile $out -UseBasicParsing -TimeoutSec 120
+            $perr = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($out, [ref]$null, [ref]$perr)
+            $n = Get-ScriptVersionOf $out
+            if ((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower() -ne $sums[$me]) {
+                Write-Host "  (the release's $me failed its signed checksum - carrying on with this copy)" -ForegroundColor Yellow
+            } elseif ($perr -and $perr.Count -gt 0) {
+                Write-Host "  (the release's $me did not parse - carrying on with this copy)" -ForegroundColor Yellow
+            } elseif ($n -and $n -gt [version]$ScriptVersion) {
+                Copy-Item -LiteralPath $out -Destination $PSCommandPath -Force
+                Write-Host "  + $me updated itself to v$n - continuing with the new copy" -ForegroundColor Green
+                $relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-NoSelfUpdate',
+                              '-DigiAssetDir', $DigiAssetDir, '-Config', $Config)
+                if ($tag)         { $relaunch += @('-Tag', $tag) }
+                if ($IncludePool) { $relaunch += '-IncludePool' }
+                if ($Force)       { $relaunch += '-Force' }
+                & powershell.exe @relaunch
+                exit $LASTEXITCODE
+            }
+        }
+    } catch { Write-Host "  (self-update skipped: $($_.Exception.Message))" -ForegroundColor Yellow }
 }
 
 if ($upToDate) {

@@ -74,7 +74,7 @@ it up back to the normal layout.
   (default 10000). `/api/digidollar.json` builds only its own data and is cached for 15 s.
 - PSP tables are de-duplicated and indexed. `asyncstart` accepts only known method names.
 
-**Setup and updates** (setup 2.47.0, update-binaries 2.8.0, update-node 1.4.0, stop-node 1.5.0)
+**Setup and updates** (setup 2.47.0, update-binaries 2.9.0, update-node 1.4.0, stop-node 1.5.0)
 
 - `stop-node.ps1` pauses the supervisor first, so it no longer restarts DigiByte while it is
   being stopped (and then force-kills it).
@@ -84,6 +84,9 @@ it up back to the normal layout.
 - Pre-release canaries: `update-binaries.ps1 -Tag <tag>` installs a given release, binaries
   and scripts. Release tags now compare by build number and scripts never replace
   themselves with an older version, so the maintenance task doesn't undo it.
+- `update-binaries.ps1` updates itself: when the release it installs carries a newer copy
+  (checked against the signed hash), it replaces itself and hands the run to the new copy.
+  From 2.9.0 on, a canary never needs the updater downloaded by hand first.
 - One GitHub API call per maintenance run for the latest release instead of about eight, and
   scripts that already match the signed release are not downloaded again.
 - The IPFS Desktop fallback check requires Protocol Labs' signature.
