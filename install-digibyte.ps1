@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.11.0'
+$SCRIPT_VERSION = '1.12.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -94,6 +94,10 @@ $LogFile   = Join-Path $LogDir      'install-digibyte.log'
 $Tmp       = Join-Path $env:TEMP    'digibyte-install'
 $TaskWallet = 'DigiByteWallet'      # logon auto-start task
 $RpcPort   = 14022
+# A DigiAsset for Windows node on this PC (setup-digiasset.ps1) runs a supervisor
+# that restarts DigiByte whenever it is not running, unless this file exists and is
+# under 6h old. Seeding holds it (see Restore-Snapshot).
+$SupervisorPause = 'C:\DigiAssetWindows\supervisor.pause'
 
 # Node service level, read by Write-DigiByteConf.
 $script:LeanNode = [bool]$Lean
@@ -784,6 +788,7 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                         -Status ("{0:N1} / {1:N1} GB   {2}%   {3:N1} MB/s   ETA {4}" -f ($bt/1GB),($tot/1GB),$pct,(($(if($spd){$spd}else{0}))/1MB),$eta)
                     if ($pct -ge $lastLogPct + 10) { Log ("  ...download {0}% ({1:N1}/{2:N1} GB)" -f $pct,($bt/1GB),($tot/1GB)); $lastLogPct = $pct }
                 }
+                Update-SupervisorPause
                 Start-Sleep -Seconds 2
             }
             Write-Progress -Activity "Downloading $label snapshot" -Completed
@@ -816,6 +821,7 @@ function Expand-WithProgress($archive, $destDir, $label) {
     $t0 = Get-Date
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
+        Update-SupervisorPause
         $written = 0; if ($di) { try { $written = [math]::Max(0, $freeBefore - $di.AvailableFreeSpace) } catch {} }
         Write-Progress -Activity "Extracting $label snapshot" -Status ("~{0:N1} GB written   elapsed {1}   (working, please wait...)" -f ($written/1GB), (((Get-Date)-$t0).ToString('hh\:mm\:ss')))
     }
@@ -843,6 +849,7 @@ function Get-Snapshot($url, $sha, $destDir, $label) {
     $h = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
     if ($h -ne ("$sha").ToLower()) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log '  checksum OK.' 'OK'
+    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return $false }
     Ensure-Dir $destDir
     $ok = Expand-WithProgress $tmp $destDir $label
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -850,11 +857,63 @@ function Get-Snapshot($url, $sha, $destDir, $label) {
     return $true
 }
 
+# Supervisor pause (see $SupervisorPause). Only when a DigiAsset node is installed;
+# only our own pause is removed again.
+function Set-SupervisorPause {
+    if (-not (Test-Path (Split-Path $SupervisorPause))) { return $false }
+    if (Test-Path $SupervisorPause) { return $false }   # someone else's pause: leave it
+    try { Set-Content -Path $SupervisorPause -Value "$(Get-Date -Format s) install-digibyte: seeding from the snapshot" -Encoding ASCII; return $true } catch { return $false }
+}
+$script:OwnSupervisorPause = $false
+function Update-SupervisorPause {
+    if ($script:OwnSupervisorPause -and (Test-Path $SupervisorPause)) { try { (Get-Item $SupervisorPause).LastWriteTime = Get-Date } catch {} }
+}
+
+# Last check before unpacking. Restore-Snapshot only seeds a data folder that had no
+# blocks\, but the download takes hours, and meanwhile DigiByte can be started
+# anyway: by hand, at logon, or by a DigiAsset node's supervisor. It then began a
+# sync from genesis, and the snapshot landed on a running DigiByte. So stop it, and
+# drop the blocks\ + chainstate\ it began meanwhile; the snapshot replaces them.
+# wallets\ is never touched. False = don't unpack.
+function Clear-SeedTarget($destDir) {
+    if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+        Log '  DigiByte was started during the download - stopping it before unpacking (up to 5 min).' 'WARN'
+        try { Invoke-DgbRpc 'stop' | Out-Null } catch {}
+        for ($w = 0; $w -lt 300 -and ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')); $w++) { Start-Sleep -Seconds 1 }
+        if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+            Log '  DigiByte did not exit within 5 min - forcing it.' 'WARN'
+            Get-Process digibyted, digibyte-qt -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+        }
+        if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+            Log '  DigiByte is still running - not unpacking the snapshot under it (syncing normally).' 'WARN'
+            return $false
+        }
+    }
+    foreach ($d in 'blocks', 'chainstate') {
+        $p = Join-Path $destDir $d
+        if (-not (Test-Path $p)) { continue }
+        Log "  removing the $d\ DigiByte began during the download (the snapshot replaces it)." 'WARN'
+        try { Remove-Item $p -Recurse -Force -ErrorAction Stop }
+        catch { Log "  could not remove $p ($($_.Exception.Message)) - syncing normally." 'WARN'; return $false }
+    }
+    return $true
+}
+
 # Restore the blockchain from the snapshot manifest so the wallet skips the
 # multi-day sync. Only runs when there's no blocks\ already; any failure
 # (unreachable / checksum / extract) falls back to a normal sync. Returns the
-# snapshot height on success, or $null.
+# snapshot height on success, or $null. A DigiAsset node's supervisor is paused
+# for the whole step, so it can't start DigiByte while the snapshot downloads.
 function Restore-Snapshot {
+    $script:OwnSupervisorPause = Set-SupervisorPause
+    try { return (Restore-SnapshotCore) }
+    finally {
+        if ($script:OwnSupervisorPause) { Remove-Item $SupervisorPause -Force -ErrorAction SilentlyContinue }
+        $script:OwnSupervisorPause = $false
+    }
+}
+function Restore-SnapshotCore {
     if (-not $SnapshotUrl) { return $null }
     if (Test-Path (Join-Path $DataDir 'blocks')) {
         Log '  a blockchain is already present in the data directory - not seeding.' 'WARN'

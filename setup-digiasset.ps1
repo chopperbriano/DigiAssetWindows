@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.47.1'
+$SCRIPT_VERSION = '2.47.2'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -2770,6 +2770,7 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                         -Status ("{0:N1} / {1:N1} GB   {2}%   {3:N1} MB/s   ETA {4}" -f ($bt/1GB),($tot/1GB),$pct,(($(if($spd){$spd}else{0}))/1MB),$eta)
                     if ($pct -ge $lastLogPct + 10) { Log ("  ...download {0}% ({1:N1}/{2:N1} GB)" -f $pct,($bt/1GB),($tot/1GB)); $lastLogPct = $pct }
                 }
+                Update-SupervisorPause
                 Start-Sleep -Seconds 2
             }
             Write-Progress -Activity "Downloading $label snapshot" -Completed
@@ -2807,6 +2808,7 @@ function Expand-WithProgress($archive, $destDir, $label) {
     $t0 = Get-Date
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
+        Update-SupervisorPause
         $written = 0; if ($di) { try { $written = [math]::Max(0, $freeBefore - $di.AvailableFreeSpace) } catch {} }
         Write-Progress -Activity "Extracting $label snapshot" -Status ("~{0:N1} GB written   elapsed {1}   (working, please wait...)" -f ($written/1GB), (((Get-Date)-$t0).ToString('hh\:mm\:ss')))
     }
@@ -2864,6 +2866,7 @@ function Get-Snapshot($url, $sha, $destDir, $label, [int64]$sizeBytes = 0) {
     $h = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
     if ($h -ne ("$sha").ToLower()) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log "  checksum OK." 'OK'
+    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return $false }
     Ensure-Dir $destDir
     $ok = Expand-WithProgress $tmp $destDir $label
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -2871,10 +2874,43 @@ function Get-Snapshot($url, $sha, $destDir, $label, [int64]$sizeBytes = 0) {
     return $true
 }
 
+# Last check before unpacking the DigiByte snapshot. Restore-Snapshot only seeds a
+# data folder that had no blocks\, but the download takes hours, and meanwhile
+# DigiByte can be started anyway: by hand, at logon, or by the node supervisor of an
+# earlier install. It then began a sync from genesis, and the snapshot landed on a
+# running DigiByte. So stop it, and drop the blocks\ + chainstate\ it began meanwhile;
+# the snapshot replaces them. wallets\ is never touched. False = don't unpack.
+function Clear-SeedTarget($destDir) {
+    if ("$destDir".TrimEnd('\') -ine $DgbData.TrimEnd('\')) { return $true }
+    if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+        Log '  DigiByte was started during the download - stopping it before unpacking.' 'WARN'
+        Stop-DigiByteGracefully
+        if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+            Log '  DigiByte is still running - not unpacking the snapshot under it (syncing normally).' 'WARN'
+            return $false
+        }
+    }
+    foreach ($d in 'blocks', 'chainstate') {
+        $p = Join-Path $destDir $d
+        if (-not (Test-Path $p)) { continue }
+        Log "  removing the $d\ DigiByte began during the download (the snapshot replaces it)." 'WARN'
+        try { Remove-Item $p -Recurse -Force -ErrorAction Stop }
+        catch { Log "  could not remove $p ($($_.Exception.Message)) - syncing normally." 'WARN'; return $false }
+    }
+    return $true
+}
+
 # On a FRESH install, restore the DigiByte blockchain + chain.db from the snapshot
 # manifest so the node skips the multi-day sync. Only touches things not already
 # present; any failure (unreachable/checksum/extract) falls back to a normal sync.
+# The node supervisor of an earlier install restarts DigiByte and the node whenever
+# they are not running, so it is paused for the whole seed step (the download loops
+# keep the pause fresh past its 6h stale limit).
 function Restore-Snapshot {
+    Set-SupervisorPause 'installer: seeding from the snapshot'
+    try { Restore-SnapshotCore } finally { Clear-SupervisorPause }
+}
+function Restore-SnapshotCore {
     $url = if ($SnapshotUrl) { $SnapshotUrl } else { $DefaultSnapshotUrl }
     if (-not $url) { return }
     if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) { Log '  fast-sync needs tar (Win10 1803+); syncing normally.' 'WARN'; return }
@@ -3830,6 +3866,10 @@ function Set-SupervisorPause([string]$why) {
 }
 function Clear-SupervisorPause {
     Remove-Item $SupervisorPause -Force -ErrorAction SilentlyContinue
+}
+# Keep a pause fresh through a step that can take longer than 6h (a snapshot download).
+function Update-SupervisorPause {
+    if (Test-Path $SupervisorPause) { try { (Get-Item $SupervisorPause).LastWriteTime = Get-Date } catch {} }
 }
 
 # The two apps the node depends on. Started at login and restarted if they exit

@@ -20,7 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control (setup 2.47.1, install-digibyte 1.11.0)
+## Unreleased — Smart App Control, seeding fix (setup 2.47.2, install-digibyte 1.12.0)
+
+- **Snapshot seeding no longer loses a race with DigiByte.** Installing again on a PC
+  that already had a DigiAsset node left that node's supervisor (the `DigiStampNode`
+  task) running. The supervisor restarts DigiByte whenever it isn't running, so during
+  the hours-long snapshot download it started DigiByte. DigiByte then began a sync from
+  genesis, and the snapshot was skipped or unpacked under a running DigiByte. Both
+  installers now hold `supervisor.pause` for the whole seed step and refresh it so it
+  doesn't go stale after 6 h. `install-digibyte.ps1` only removes a pause it created.
+  Just before unpacking, the installers stop DigiByte if anything started it anyway.
+  They also remove the `blocks\` and `chainstate\` it began during the download; the
+  snapshot replaces them. `wallets\` is never touched.
 
 - **Windows 11 Smart App Control no longer stops a fresh install.** It blocks every
   program that isn't code-signed, which includes DigiByte Core and the node. Setup failed
