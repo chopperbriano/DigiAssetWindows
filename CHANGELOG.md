@@ -20,6 +20,23 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased — Smart App Control (setup 2.47.1, install-digibyte 1.11.0)
+
+- **Windows 11 Smart App Control no longer stops a fresh install.** It blocks every
+  program that isn't code-signed, which includes DigiByte Core and the node. Setup failed
+  with "An Application Control policy has blocked this file. Malicious binary reputation".
+  The Defender exclusion setup adds has no effect, because Smart App Control is separate
+  from the antivirus. `setup-digiasset.ps1` and `install-digibyte.ps1` now check for it
+  before installing anything. They explain the problem and offer to turn it off (default
+  Yes), the same switch as Windows Security > App & browser control. Then they continue.
+  If the installer is still blocked, they ask again at that point and retry. If Windows
+  needs a restart first, the script says so; the one-liner can be run again after it.
+  Neither script ever turns the setting off without asking, and scheduled maintenance runs
+  never touch it. On most Windows 11 versions Smart App Control can't be turned back on
+  without reinstalling, and a script that silently disables a protection is what
+  Defender's script scanner flags. `install-digibyte.ps1 -Force` counts as the answer
+  Yes. Ships to nodes with the next release; the one-liners use `master` straight away.
+
 ## 0.3.3-win.156 — second review: pool identity, node stability, steadier updates (setup 2.47.0)
 
 A second review of the pool, the node and the installer after win.155. Pool operators:

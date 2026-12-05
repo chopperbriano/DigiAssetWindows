@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.47.0'
+$SCRIPT_VERSION = '2.47.1'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -1701,10 +1701,49 @@ function Remove-DefenderExclusion($path) {
 
 # Turn an antivirus block into instructions instead of a bare "contains a virus".
 function Get-AvBlockMessage($msg) {
+    if (Test-AppControlBlock $msg) {
+        return "Windows Smart App Control blocked the DigiByte installer ($msg). DigiByte Core is not code-signed, so Smart App Control will not let it (or this node) run. Turn it off in Windows Security > App & browser control > Smart App Control settings, then run the same one-liner again."
+    }
     if ($msg -match 'virus|potentially unwanted') {
         return "antivirus blocked the DigiByte installer ($msg). This is a known false positive for the official DigiByte Core release. In Windows Security > Virus & threat protection > Protection history, choose Allow for the DigiByte item (or allow it in your antivirus), then run the same one-liner again."
     }
     return $msg
+}
+
+# Windows 11 Smart App Control blocks every program that is not code-signed with an
+# established reputation ("An Application Control policy has blocked this file").
+# DigiByte Core and the node binaries are not code-signed, so with it on they can
+# neither install nor run, whatever Defender allows. Turning it off is what Windows
+# Security > App & browser control > Smart App Control > Off does: the CI policy
+# state to 0, then a policy refresh. Asked, never done silently or from a scheduled
+# run: on most Windows 11 builds it cannot be turned back on without reinstalling.
+function Get-SmartAppControlState {
+    try { return [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { return 0 }
+}
+function Test-AppControlBlock($msg) { return ("$msg" -match 'Application Control policy|Smart App Control') }
+# True once Smart App Control is off (or was never on).
+function Disable-SmartAppControl {
+    if ((Get-SmartAppControlState) -eq 0) { return $true }
+    Log '  Windows Smart App Control is on. It blocks DigiByte Core and this node, which are not code-signed.' 'WARN'
+    Log '  It is separate from Defender antivirus, so allowing DigiByte there does not help.' 'WARN'
+    Log '  Setup can turn it off now. On most Windows 11 versions it cannot be turned back on without reinstalling Windows.' 'WARN'
+    if (-not [Environment]::UserInteractive) { return $false }
+    if ((Read-Host '   Turn Smart App Control off and continue? (Y/n)') -match '^[Nn]') { return $false }
+    try {
+        Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -Value 0 -Type DWord -ErrorAction Stop
+    } catch {
+        Log "  (could not turn Smart App Control off: $($_.Exception.Message))" 'WARN'
+        return $false
+    }
+    $ciTool = Join-Path $env:SystemRoot 'System32\CiTool.exe'
+    if (Test-Path $ciTool) {
+        try {
+            $p = Start-Process -FilePath $ciTool -ArgumentList @('--refresh', '--json') -WindowStyle Hidden -PassThru -ErrorAction Stop
+            if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch {} }
+        } catch {}
+    }
+    Log '  Smart App Control turned off.' 'OK'
+    return $true
 }
 
 # Download the DigiByte win64 setup.exe and install it silently into $DigiByteDir,
@@ -1749,7 +1788,15 @@ function Install-DigiByteBinaries($asset) {
         # the install dir must have no spaces (default C:\DigiByte is fine).
         Log "  installing DigiByte $($asset.ver) silently to $DigiByteDir (this can take a minute)..."
         try { $proc = Start-Process -FilePath $inst -ArgumentList @('/S', "/D=$DigiByteDir") -Wait -PassThru -ErrorAction Stop }
-        catch { throw (Get-AvBlockMessage $_.Exception.Message) }
+        catch {
+            $msg = $_.Exception.Message
+            if (-not (Test-AppControlBlock $msg) -or -not (Disable-SmartAppControl)) { throw (Get-AvBlockMessage $msg) }
+            try { $proc = Start-Process -FilePath $inst -ArgumentList @('/S', "/D=$DigiByteDir") -Wait -PassThru -ErrorAction Stop }
+            catch {
+                if (Test-AppControlBlock $_.Exception.Message) { throw 'Smart App Control is now off, but Windows applies that only after a restart. Restart the PC and run the same one-liner again - it skips what is already done.' }
+                throw (Get-AvBlockMessage $_.Exception.Message)
+            }
+        }
         if ($proc -and $proc.ExitCode -ne 0) {
             throw "DigiByte installer exited with code $($proc.ExitCode) - the install may be incomplete (locked files?)."
         }
@@ -3357,6 +3404,11 @@ function Invoke-Install {
 
     Log 'Checking prerequisites (Visual C++ x64 runtime the node needs)...' 'STEP'
     Ensure-VCRuntime
+
+    # 0b2. Smart App Control would block DigiByte and the node: ask once, up front.
+    if ((Get-SmartAppControlState) -eq 1 -and -not (Disable-SmartAppControl)) {
+        throw (Get-AvBlockMessage 'Smart App Control is on')
+    }
 
     # 0c. DigiByte / IPFS already on this PC? Use them rather than install beside them.
     Log 'Looking for DigiByte Core and IPFS already on this PC...' 'STEP'
