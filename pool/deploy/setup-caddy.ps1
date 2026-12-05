@@ -33,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 function Assert-Admin {
@@ -132,10 +132,47 @@ if (Test-Path $PoolCfg) {
     }
 }
 
-# --- 7. Start it now ------------------------------------------------------
-Start-ScheduledTask -TaskName $taskName
+# --- 7. Start it now, or load the new Caddyfile into the running Caddy -----
+# Start-ScheduledTask does nothing while the task is already running, so a re-run
+# used to leave Caddy on its OLD config until the next reboot (that is how /identity
+# and /proof stayed unproxied on the live pool). Reload it instead; if the reload
+# is refused, restart the task.
+$running = Get-Process caddy -ErrorAction SilentlyContinue
+if ($running) {
+    & $caddyExe reload --config $caddyfile --adapter caddyfile
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Running Caddy reloaded with the new Caddyfile." -ForegroundColor Green
+    } else {
+        Write-Host "Caddy refused the reload - restarting it." -ForegroundColor Yellow
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        Start-ScheduledTask -TaskName $taskName
+    }
+} else {
+    Start-ScheduledTask -TaskName $taskName
+}
+
+# --- 8. Check the pool routes reach the pool server, not the static site ----
+# An empty POST must get the POOL's own reply (400/403/200, with a JSON body), not
+# Caddy's empty 404. Asked of THIS Caddy (--resolve to 127.0.0.1, so the real domain
+# and certificate are used) - the pool box calling its own public address goes
+# through the router's NAT hairpin, which can answer with nothing or its own page.
+Start-Sleep -Seconds 5
+$curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+$bad = @()
+if (Test-Path $curl) {
+    foreach ($r in '/identity', '/proof', '/keepalive') {
+        $out = & $curl -s -k -o NUL -w '%{http_code} %{size_download}' --max-time 20 --resolve "${Domain}:443:127.0.0.1" -X POST -d 'check=1' "https://$Domain$r"
+        $code, $len = "$out" -split ' '
+        if (-not $code -or $code -eq '000') { Write-Host "  $r : Caddy did not answer on 127.0.0.1:443 (still starting? check again in a minute)" -ForegroundColor Yellow }
+        elseif ($code -eq '404' -and $len -eq '0') { Write-Host "  $r : HTTP 404 from Caddy - NOT reaching the pool server" -ForegroundColor Red; $bad += $r }
+        else { Write-Host "  $r : reaches the pool server (HTTP $code)" -ForegroundColor Green }
+    }
+} else { Write-Host '  (curl.exe not found - skipping the route check)' -ForegroundColor Yellow }
+if ($bad.Count) { Write-Host "  Caddy is still not proxying $($bad -join ', '). Restart the DigiStampCaddy task or reboot, then re-run this script." -ForegroundColor Red }
 Write-Host ""
-Write-Host "Done. Caddy is starting." -ForegroundColor Green
+Write-Host "Done. Caddy is running." -ForegroundColor Green
 Write-Host "  Landing page : https://$Domain/" -ForegroundColor Gray
 Write-Host "  Pool API     : proxied to 127.0.0.1:$PoolPort" -ForegroundColor Gray
 Write-Host ""

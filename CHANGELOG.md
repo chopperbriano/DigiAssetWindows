@@ -22,6 +22,13 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.3, install-digibyte 1.14.1)
 
+- **Pool box: `setup-caddy.ps1` 1.1.0 applies a new Caddyfile to a running Caddy.** A
+  re-run wrote the new Caddyfile but `Start-ScheduledTask` does nothing while Caddy is
+  running, so the live pool kept an old config that did not proxy `/identity` or
+  `/proof`: every node's identity proof got Caddy's empty 404 (`Pool identity check not
+  accepted (HTTP 404: empty reply)`). It now runs `caddy reload` (restarting the task if
+  that is refused) and checks through the local Caddy that `/identity`, `/proof` and
+  `/keepalive` reach the pool server.
 - **Leftovers of an uninstalled IPFS Desktop no longer count as an install.** An
   uninstall can leave `IPFS Desktop.exe` behind; setup saw the file, said "already
   installed", and the copy never opened. On the test box the exe, `resourcespp.asar`
