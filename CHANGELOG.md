@@ -20,7 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix (setup 2.47.2, install-digibyte 1.12.0)
+## Unreleased — Smart App Control, seeding fix (setup 2.47.3, install-digibyte 1.12.1)
+
+- **Setup refreshes all five node tools again.** In `Update-NodeTools` (since setup
+  2.28.0), `$tmp = Join-Path $Tmp $tool` assigned the script's `$Tmp` download folder
+  itself, because PowerShell variable names ignore case. After `monitor-node.ps1`,
+  every download went to `tmp\monitor-node.ps1\stop-node.ps1\...` and failed. So
+  `stop-node`, `update-node`, `update-binaries` and `memwatch` were never refreshed by
+  setup or by the maintenance task. Not fatal: the install carried on. The same
+  `$tmp` / `$Tmp` pattern in `Get-ReleaseChecksums`, `Update-SelfScript`,
+  `Install-DigiAsset` and `Get-Snapshot` is renamed to `$dlFile` too. Those functions
+  each assign it once, but PowerShell scoping is dynamic: anything they call that reads
+  `$Tmp` saw the file path instead.
 
 - **Snapshot seeding no longer loses a race with DigiByte.** Installing again on a PC
   that already had a DigiAsset node left that node's supervisor (the `DigiStampNode`

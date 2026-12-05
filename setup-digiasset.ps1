@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.47.2'
+$SCRIPT_VERSION = '2.47.3'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -2135,18 +2135,18 @@ function Get-ReleaseChecksums([string]$tag = '') {
     if (-not $tag) { $script:ReleaseTrustError = 'could not read the latest release tag from GitHub'; return $null }
     if ($script:ReleaseSums -and $script:ReleaseSums.Tag -eq $tag) { return $script:ReleaseSums }
     $base = "https://github.com/$Repo/releases/download/$tag"
-    $tmp = Join-Path $Tmp 'SHA256SUMS'
-    $sig = "$tmp.sig"
-    Remove-Item $tmp, $sig -Force -ErrorAction SilentlyContinue
-    if (-not (Get-File "$base/SHA256SUMS" $tmp)) { $script:ReleaseTrustError = "release $tag has no SHA256SUMS"; return $null }
+    $dlFile = Join-Path $Tmp 'SHA256SUMS'
+    $sig = "$dlFile.sig"
+    Remove-Item $dlFile, $sig -Force -ErrorAction SilentlyContinue
+    if (-not (Get-File "$base/SHA256SUMS" $dlFile)) { $script:ReleaseTrustError = "release $tag has no SHA256SUMS"; return $null }
     if (-not (Get-File "$base/SHA256SUMS.sig" $sig)) { $script:ReleaseTrustError = "release $tag is not signed (no SHA256SUMS.sig)"; return $null }
-    if (-not (Test-ReleaseSignature $tmp $sig)) {
+    if (-not (Test-ReleaseSignature $dlFile $sig)) {
         $script:ReleaseTrustError = "release $tag has a signature that does NOT match the release key - it may have been tampered with"
         Log "  SIGNATURE CHECK FAILED for release $tag - nothing from it will be installed" 'ERROR'
         return $null
     }
     $map = @{}
-    foreach ($line in (Get-Content -LiteralPath $tmp -ErrorAction SilentlyContinue)) {
+    foreach ($line in (Get-Content -LiteralPath $dlFile -ErrorAction SilentlyContinue)) {
         # "<64 hex>  <filename>" - the sha256sum format, with one or two spaces.
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$') {
             $map[$Matches[2]] = $Matches[1].ToLower()
@@ -2262,16 +2262,16 @@ function Update-NodeTools {
     foreach ($tool in $NodeTools) {
         try {
             $dest = Join-Path $DigiAssetDir $tool
-            $tmp = Join-Path $Tmp $tool
+            $dlFile = Join-Path $Tmp $tool
             # Already the signed release's copy: nothing to download.
             if (Test-MatchesRelease $dest $tool) { continue }
-            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) $tool $tmp)) { continue }
+            if (-not (Get-VerifiedReleaseFile (Get-ReleaseChecksums) $tool $dlFile)) { continue }
             $perr = $null
-            $null = [System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$perr)
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($dlFile, [ref]$null, [ref]$perr)
             if ($perr -and $perr.Count -gt 0) { Log "  ($tool download did not parse - keeping the current copy)" 'WARN'; continue }
-            if (Test-OlderScript $tmp $dest) { continue }   # a newer copy (canary) stays
-            if ((Test-Path $dest) -and ((Get-Sha512Hex $tmp) -eq (Get-Sha512Hex $dest))) { continue }
-            Copy-Item $tmp $dest -Force
+            if (Test-OlderScript $dlFile $dest) { continue }   # a newer copy (canary) stays
+            if ((Test-Path $dest) -and ((Get-Sha512Hex $dlFile) -eq (Get-Sha512Hex $dest))) { continue }
+            Copy-Item $dlFile $dest -Force
             Log "  + $tool updated" 'OK'
         } catch { Log "  ($tool refresh skipped: $($_.Exception.Message))" 'WARN' }
     }
@@ -2282,29 +2282,29 @@ function Install-DigiAsset([string]$tag = '') {
     if (-not $sums) { throw "not installing DigiAsset: $script:ReleaseTrustError. The existing binaries are untouched." }
     foreach ($f in 'DigiAssetWindows.exe','DigiAssetWindows-cli.exe') {
         $out = Join-Path $DigiAssetDir $f
-        $tmp = "$out.new"
+        $dlFile = "$out.new"
         $wasRunning = ($f -eq 'DigiAssetWindows.exe') -and (Test-ProcRunning 'DigiAssetWindows')
         # Download to a SIDE file first and validate it BEFORE touching the live
         # exe, so a truncated/failed download can never leave a corrupt binary in
         # place (the old exe keeps running). Only then stop + atomically swap. (B-INST2)
-        if (-not (Get-File "$($sums.Base)/$f" $tmp)) {
-            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        if (-not (Get-File "$($sums.Base)/$f" $dlFile)) {
+            Remove-Item $dlFile -Force -ErrorAction SilentlyContinue
             throw "could not download $f"
         }
-        if (-not (Test-PeImage $tmp)) {
-            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        if (-not (Test-PeImage $dlFile)) {
+            Remove-Item $dlFile -Force -ErrorAction SilentlyContinue
             throw "downloaded $f is not a valid Windows executable (corrupt or partial download) - keeping the existing binary"
         }
         # Checked BEFORE the live exe is touched, so a bad download can never replace
         # a working binary - the running one keeps going and the install stops here.
-        if (-not (Test-ReleaseChecksum $sums $f $tmp)) {
-            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        if (-not (Test-ReleaseChecksum $sums $f $dlFile)) {
+            Remove-Item $dlFile -Force -ErrorAction SilentlyContinue
             throw "$f failed its signed SHA256 check - refusing to install it. The existing binary is untouched. Re-run to download again; if it keeps failing, report it."
         }
         if ($wasRunning) { Stop-NodeGracefully; Start-Sleep 2 }
         if (Test-Path $out) { Copy-Item $out "$out.bak" -Force -ErrorAction SilentlyContinue }  # roll-back copy
-        try { Move-Item $tmp $out -Force }
-        catch { Start-Sleep 2; Move-Item $tmp $out -Force }   # exe may still be releasing its lock
+        try { Move-Item $dlFile $out -Force }
+        catch { Start-Sleep 2; Move-Item $dlFile $out -Force }   # exe may still be releasing its lock
         Log "  + $f" 'OK'
     }
     Install-WebAssets $sums
@@ -2722,18 +2722,18 @@ function Write-NodeConfig($rpc) {
 function Update-SelfScript {
     try {
         if (Test-MatchesRelease $InstalledScript 'setup-digiasset.ps1') { return $false }
-        $tmp = Join-Path $Tmp 'setup-latest.ps1'
-        if (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $tmp) {
+        $dlFile = Join-Path $Tmp 'setup-latest.ps1'
+        if (Get-VerifiedReleaseFile (Get-ReleaseChecksums) 'setup-digiasset.ps1' $dlFile) {
             # Only adopt the new copy if it actually PARSES - never overwrite a
             # working maintenance script with a truncated or corrupt download.
             $perr = $null
-            $null = [System.Management.Automation.Language.Parser]::ParseFile($tmp, [ref]$null, [ref]$perr)
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($dlFile, [ref]$null, [ref]$perr)
             if ($perr -and $perr.Count -gt 0) { Log '  (self-update skipped: downloaded script did not parse)' 'WARN'; return $false }
-            if (Test-OlderScript $tmp $InstalledScript) { Log '  (self-update skipped: the release carries an older setup script than this one)' 'OK'; return $false }
-            $new = Get-Sha512Hex $tmp
+            if (Test-OlderScript $dlFile $InstalledScript) { Log '  (self-update skipped: the release carries an older setup script than this one)' 'OK'; return $false }
+            $new = Get-Sha512Hex $dlFile
             $cur = ''
             if (Test-Path $InstalledScript) { $cur = Get-Sha512Hex $InstalledScript }
-            if ($new -ne $cur) { Copy-Item $tmp $InstalledScript -Force; Log '  maintenance script self-updated.' 'OK'; return $true }
+            if ($new -ne $cur) { Copy-Item $dlFile $InstalledScript -Force; Log '  maintenance script self-updated.' 'OK'; return $true }
         }
     } catch { Log "  (self-update skipped: $($_.Exception.Message))" 'WARN' }
     return $false
@@ -2858,18 +2858,18 @@ function Get-Snapshot($url, $sha, $destDir, $label, [int64]$sizeBytes = 0) {
         return $false
     }
     if ($sizeBytes -gt 0) { Log ("  $label snapshot is {0:N1} GB - disk space checked, OK." -f ($sizeBytes / 1GB)) }
-    $tmp = Join-Path $Tmp (Split-Path $url -Leaf)
-    if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    $dlFile = Join-Path $Tmp (Split-Path $url -Leaf)
+    if (Test-Path $dlFile) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue }
     Log "  downloading $label snapshot (large; resumable - safe to leave running)..." 'STEP'
-    if (-not (Get-DownloadWithProgress $url $tmp $label)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
+    if (-not (Get-DownloadWithProgress $url $dlFile $label)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
     Log "  verifying $label checksum (reads the whole file, ~a minute)..."
-    $h = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
-    if ($h -ne ("$sha").ToLower()) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
+    $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower()
+    if ($h -ne ("$sha").ToLower()) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log "  checksum OK." 'OK'
-    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return $false }
+    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; return $false }
     Ensure-Dir $destDir
-    $ok = Expand-WithProgress $tmp $destDir $label
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    $ok = Expand-WithProgress $dlFile $destDir $label
+    Remove-Item $dlFile -Force -ErrorAction SilentlyContinue
     if (-not $ok) { Log "  $label snapshot extract failed - will sync normally." 'WARN'; return $false }
     return $true
 }

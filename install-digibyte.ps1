@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.12.0'
+$SCRIPT_VERSION = '1.12.1'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -841,18 +841,18 @@ function Expand-WithProgress($archive, $destDir, $label) {
 }
 
 function Get-Snapshot($url, $sha, $destDir, $label) {
-    $tmp = Join-Path $Tmp (Split-Path $url -Leaf)
-    if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    $dlFile = Join-Path $Tmp (Split-Path $url -Leaf)
+    if (Test-Path $dlFile) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue }
     Log "  downloading $label snapshot (large; resumable - safe to leave running)..." 'STEP'
-    if (-not (Get-DownloadWithProgress $url $tmp $label)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
+    if (-not (Get-DownloadWithProgress $url $dlFile $label)) { Log "  $label download failed - will sync normally." 'WARN'; return $false }
     Log "  verifying $label checksum (reads the whole file, ~a minute)..."
-    $h = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
-    if ($h -ne ("$sha").ToLower()) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
+    $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower()
+    if ($h -ne ("$sha").ToLower()) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log '  checksum OK.' 'OK'
-    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; return $false }
+    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; return $false }
     Ensure-Dir $destDir
-    $ok = Expand-WithProgress $tmp $destDir $label
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    $ok = Expand-WithProgress $dlFile $destDir $label
+    Remove-Item $dlFile -Force -ErrorAction SilentlyContinue
     if (-not $ok) { Log "  $label snapshot extract failed - will sync normally." 'WARN'; return $false }
     return $true
 }
