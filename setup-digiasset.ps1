@@ -144,7 +144,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.48.0'
+$SCRIPT_VERSION = '2.48.1'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -753,8 +753,8 @@ function Confirm-NodeStack([int]$dgbWaitMin = 30) {
     Set-SupervisorPause 'starting DigiByte, IPFS and the node'
     try {
         if (-not (Test-ProcRunning 'digibyte-qt') -and -not (Test-ProcRunning 'digibyted')) { Log '  starting DigiByte...'; Start-DigiByteWallet | Out-Null }
-        if (-not (Test-ProcRunning 'IPFS Desktop')) { Log '  starting IPFS Desktop...'; Start-IpfsDesktop | Out-Null }
-        if (-not (Wait-ForIpfs 300)) { Log '  IPFS did not answer within 5 minutes.' 'WARN' }
+        if (-not (Test-ProcRunning 'IPFS Desktop') -and -not (Test-IpfsUp)) { Log '  starting IPFS Desktop...' }
+        if (-not (Start-IpfsDesktopAndWait 300)) { Log '  IPFS did not answer within 5 minutes.' 'WARN' }
 
         $t0 = Get-Date; $stepStart = $t0; $last = ''; $restarted = $false; $nextNote = 2
         $state = Get-DigiByteState
@@ -1442,7 +1442,7 @@ function Ensure-DigiByteWallet {
     if ($onDisk.Count -gt 1) { Log "  DigiByte has several wallets ($($onDisk -join ', ')) and none is loaded - open the one for payouts in DigiByte-Qt (File > Open Wallet)." 'WARN'; return }
     try {
         Invoke-DgbRpc 'createwallet' '{"wallet_name":"digiasset","load_on_startup":true}' | Out-Null
-        Log '  created a DigiByte wallet ("digiasset"). ENCRYPT it + back up wallet.dat (see the notes at the end).' 'OK'
+        Log '  created a DigiByte wallet ("digiasset") - back it up (see the notes at the end).' 'OK'
     } catch { Log "  could not create a DigiByte wallet yet (will retry): $($_.Exception.Message)" 'WARN' }
 }
 
@@ -2046,7 +2046,10 @@ function Test-IpfsDesktopInstaller($asset, $inst) {
 function Install-IpfsDesktop {
     $want = $IpfsDesktopVersion.TrimStart('v')
     $have = ''
-    if (Test-IpfsDesktopInstalled) {
+    # IPFS Desktop installs per user. Run as a user, a copy in ANOTHER profile is not
+    # this user's install - put one here. (SYSTEM can't install per-user, so it accepts any.)
+    $mine = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or (Test-Path $IpfsDesktopExe) -or (Test-ProcRunning 'IPFS Desktop')
+    if ($mine -and (Test-IpfsDesktopInstalled)) {
         $have = Get-IpfsDesktopInstalledVersion
         if (-not $have) { Log '  IPFS Desktop already installed (version unknown - leaving it).' 'OK'; return 'installed' }
         if (-not (Test-Newer $want $have)) { Log "  IPFS Desktop $have already installed." 'OK'; return $have }
@@ -2081,10 +2084,33 @@ function Install-IpfsDesktop {
 }
 function Start-IpfsDesktop {
     if (Test-ExternalKuboMode) { return $false }   # the PC's own kubo is used instead
-    if (-not (Test-Path $IpfsDesktopExe)) { return $false }
+    # This user's copy, else one installed in another profile (the detection that
+    # said "already installed" accepts either, so the launch must too).
+    $exe = Get-IpfsDesktopExe
+    if (-not $exe) { return $false }
     # Launch detached (separate console) so its logs don't spam our window.
-    if (-not (Test-ProcRunning 'IPFS Desktop')) { Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" `"$IpfsDesktopExe`"" -WindowStyle Hidden }
+    if (-not (Test-ProcRunning 'IPFS Desktop')) { Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" `"$exe`"" -WindowStyle Hidden }
     return $true
+}
+# Start IPFS Desktop and wait for its engine to answer, starting it once more if
+# the app closed while starting. Logs what happened; returns $true when the API is up.
+function Start-IpfsDesktopAndWait([int]$timeoutSec = 300) {
+    if (Test-IpfsUp) { return $true }
+    if (-not (Start-IpfsDesktop)) {
+        $why = if (Test-ExternalKuboMode) { 'this PC is set to use its own IPFS (not IPFS Desktop)' } else { 'IPFS Desktop.exe was not found' }
+        Log "  could not start IPFS Desktop: $why." 'WARN'
+        return $false
+    }
+    $t0 = Get-Date; $retried = $false
+    while (((Get-Date) - $t0).TotalSeconds -lt $timeoutSec) {
+        if (Test-IpfsUp) { Log ("  IPFS is answering ({0:N0}s)." -f ((Get-Date) - $t0).TotalSeconds) 'OK'; return $true }
+        if (-not $retried -and ((Get-Date) - $t0).TotalSeconds -ge 20 -and -not (Test-ProcRunning 'IPFS Desktop')) {
+            Log '  IPFS Desktop closed while starting - starting it again.' 'WARN'
+            Start-IpfsDesktop | Out-Null; $retried = $true
+        }
+        Start-Sleep -Seconds 3
+    }
+    return (Test-IpfsUp)
 }
 # IPFS Desktop is a PER-USER install. The SYSTEM maintenance task's $env:LOCALAPPDATA
 # points at SYSTEM's own profile, so $IpfsDesktopExe (built from it) can't see the
@@ -2796,7 +2822,7 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                 $secs = ($now - $lastTime).TotalSeconds
                 $spd = if ($secs -ge 1) { ($bt - $lastBytes) / $secs } else { $null }
                 if ($spd -ne $null) { $lastBytes = $bt; $lastTime = $now }
-                if ($tot -gt 0) {
+                if ($tot -gt 0 -and $tot -lt [uint64]::MaxValue) {   # MaxValue = size not known yet
                     $pct = [int](($bt / $tot) * 100)
                     $eta = if ($spd -and $spd -gt 0) { [TimeSpan]::FromSeconds([int](($tot - $bt) / $spd)).ToString() } else { '--:--:--' }
                     Write-Progress -Activity "Downloading $label snapshot" -PercentComplete $pct `
@@ -3474,8 +3500,8 @@ function Invoke-Install {
     Write-Host "  * 'Allow this app through the firewall?' (DigiByte / IPFS / node)  -> ALLOW (both networks)" -ForegroundColor Yellow
     Write-Host "  They're expected and safe - the install can't finish without them." -ForegroundColor Yellow
     Write-Host ""
-    Write-Host "Heads up: DigiByte's first sync can take many HOURS - sometimes a DAY or two." -ForegroundColor Yellow
-    Write-Host "It's a big blockchain :)  Just leave the PC on and logged in while it catches up." -ForegroundColor Yellow
+    Write-Host "Heads up: the installer fast-syncs DigiByte from a recent snapshot (a ~35 GB download)," -ForegroundColor Yellow
+    Write-Host "then DigiByte catches up the last few days itself. Leave the PC on and logged in." -ForegroundColor Yellow
     Write-Host ""
     Write-Host "Nothing here spends your coins." -ForegroundColor Green -NoNewline
     Write-Host "  (These router steps are shown again at the end.)" -ForegroundColor DarkGray
@@ -3649,14 +3675,21 @@ function Invoke-Install {
             Log "  kubo $($kubo.Version) can't sign the pool's identity check (0.25 or newer can). Update it, or the pool stops paying this node once its grace period ends." 'WARN'
         }
     } else {
+        # IPFS Desktop is the IPFS used from here on. A state file left by an earlier
+        # install that used the PC's own kubo would otherwise stop it ever being started.
+        if (Test-ExternalKuboMode) {
+            $state = Read-State; $state.ipfsMode = ''; Write-State $state
+            Log '  an earlier install used a separate IPFS on this PC - IPFS Desktop is used from now on.' 'OK'
+        }
         # A re-run: the supervisor must not relaunch IPFS Desktop half way through its upgrade.
         Set-SupervisorPause 'installer: updating IPFS Desktop'
         try { $ipfsVer = Install-IpfsDesktop } finally { Clear-SupervisorPause }
         # Pre-authorize BEFORE the first launch. Step 4's Ensure-Firewall runs too late:
         # by then kubo has already bound 4001 and Windows has already shown its prompt.
         Add-IpfsFirewallRules
-        Start-IpfsDesktop | Out-Null
-        Log '  IPFS Desktop running (tray icon) + auto-starts at logon.' 'OK'
+        if (-not (Test-ProcRunning 'IPFS Desktop') -and -not (Test-IpfsUp)) { Log '  starting IPFS Desktop...' }
+        if (Start-IpfsDesktopAndWait 180) { Log '  IPFS Desktop running (tray icon) + auto-starts at logon.' 'OK' }
+        else { Log "  IPFS is not answering yet - $(Get-IpfsDownReason). The install carries on; it is checked again at the end." 'WARN' }
     }
     Log '  what this does: IPFS stores the DigiAsset files; your node PINS them so they stay online for everyone.'
 
@@ -3866,7 +3899,10 @@ function Invoke-Install {
     }
     Write-Host ''
     Write-Host 'WHAT HAPPENS NOW:' -ForegroundColor Cyan
-    Write-Host '  * DigiByte is syncing the blockchain (hours the first time) - watch it in the wallet.' -ForegroundColor White
+    $syncPct = Get-DigiByteProgress
+    if ($null -ne $syncPct -and $syncPct -ge 0.9999) { Write-Host '  * DigiByte is synced with the network.' -ForegroundColor White }
+    elseif ($null -ne $syncPct -and $syncPct -ge 0.99) { Write-Host '  * DigiByte is catching up the last few days of blocks (usually minutes) - watch it in the wallet.' -ForegroundColor White }
+    else { Write-Host '  * DigiByte is syncing the blockchain (can take hours) - watch it in the wallet.' -ForegroundColor White }
     Write-Host '  * The node waits for IPFS + DigiByte to be ready before it starts (a short delay is normal).' -ForegroundColor White
     Write-Host '  * Once synced, the node registers with the pool automatically.' -ForegroundColor White
     Write-Host "  * Update + health checks run on every boot and every 6 hours." -ForegroundColor White
@@ -3890,7 +3926,7 @@ function Invoke-Install {
     Write-Host ''
     Write-Host 'STATUS RIGHT NOW:' -ForegroundColor Cyan
     Start-Sleep -Seconds 3
-    if (Test-ProcRunning 'digibyte-qt') { Write-Host '  [OK]   DigiByte wallet    - running (a window is open; it will sync for hours/days)' -ForegroundColor Green }
+    if (Test-ProcRunning 'digibyte-qt') { Write-Host '  [OK]   DigiByte wallet    - running (its window shows the sync progress)' -ForegroundColor Green }
     else { Write-Host '  [WARN] DigiByte wallet    - not detected (look for its window / re-open it)' -ForegroundColor Yellow }
     if (Test-IpfsUp) { Write-Host '  [OK]   IPFS Desktop       - API responding on :5001' -ForegroundColor Green }
     elseif (Test-ProcRunning 'IPFS Desktop') { Write-Host '  [WARN] IPFS Desktop       - running, API still starting (give it a minute)' -ForegroundColor Yellow }
@@ -3917,9 +3953,16 @@ function Invoke-Install {
     Write-Host '   1. Open the DigiByte wallet (it is starting now / on your taskbar).' -ForegroundColor White
     Write-Host '   2. File > Backup Wallet... -> save wallet.dat somewhere safe/offline.' -ForegroundColor White
     Write-Host '      Without a backup, a dead disk or a Windows reinstall loses the earnings.' -ForegroundColor Red
-    Write-Host '   3. OPTIONAL - Settings > Encrypt Wallet -> set a passphrase and WRITE IT DOWN.' -ForegroundColor White
-    Write-Host '      Only do this if you will not lose the passphrase: lose it and the coins are' -ForegroundColor Red
-    Write-Host '      GONE, and nobody can recover them. Receiving payouts works either way.' -ForegroundColor Red
+    $walletEnc = $false
+    try { $walletEnc = ($null -ne (Invoke-DgbRpc 'getwalletinfo').unlocked_until) } catch {}
+    if ($walletEnc) {
+        Write-Host '   3. The wallet is ENCRYPTED. Keep the passphrase written down somewhere safe:' -ForegroundColor White
+        Write-Host '      lose it and the coins are GONE, and nobody can recover them.' -ForegroundColor Red
+    } else {
+        Write-Host '   3. OPTIONAL - Settings > Encrypt Wallet -> set a passphrase and WRITE IT DOWN.' -ForegroundColor White
+        Write-Host '      Only do this if you will not lose the passphrase: lose it and the coins are' -ForegroundColor Red
+        Write-Host '      GONE, and nobody can recover them. Receiving payouts works either way.' -ForegroundColor Red
+    }
     Write-Host '============================================================' -ForegroundColor Yellow
 
     # VERY LAST on screen (most visible) - the one manual action to get hosting + paid.

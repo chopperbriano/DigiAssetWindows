@@ -20,8 +20,20 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.0, install-digibyte 1.14.0)
+## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.1, install-digibyte 1.14.1)
 
+- **IPFS Desktop is really started, and the log says so honestly.** Setup counted a
+  copy of IPFS Desktop in any user profile as installed, but only launched the one in
+  the current profile, and printed "IPFS Desktop running" either way. A state file
+  left by an install that used a separate kubo also stopped it being started. Setup
+  now installs a copy for the current user when the only one is in another profile,
+  launches whichever copy it found, clears a stale external-IPFS setting, waits for
+  the IPFS API to answer (starting the app again once if it closed while starting),
+  and logs the real result.
+- Download progress no longer shows "0.0/17,179,869,184.0 GB" before the size is known.
+- The end-of-install wallet notes say the wallet is encrypted when it is, instead of
+  offering to encrypt it; the sync messages reflect the snapshot fast-sync and how far
+  DigiByte actually is.
 - **A full install on top of `install-digibyte.ps1` keeps that DigiByte.** Setup only
   recognised a DigiByte that its own state file recorded, so it reinstalled DigiByte
   over the one `install-digibyte.ps1` had just set up, stopping it to do so. Setup now

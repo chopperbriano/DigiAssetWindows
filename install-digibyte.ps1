@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.14.0'
+$SCRIPT_VERSION = '1.14.1'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -796,7 +796,7 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                 $secs = ($now - $lastTime).TotalSeconds
                 $spd = if ($secs -ge 1) { ($bt - $lastBytes) / $secs } else { $null }
                 if ($spd -ne $null) { $lastBytes = $bt; $lastTime = $now }
-                if ($tot -gt 0) {
+                if ($tot -gt 0 -and $tot -lt [uint64]::MaxValue) {   # MaxValue = size not known yet
                     $pct = [int](($bt / $tot) * 100)
                     $eta = if ($spd -and $spd -gt 0) { [TimeSpan]::FromSeconds([int](($tot - $bt) / $spd)).ToString() } else { '--:--:--' }
                     Write-Progress -Activity "Downloading $label snapshot" -PercentComplete $pct `
