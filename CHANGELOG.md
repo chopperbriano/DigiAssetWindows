@@ -20,7 +20,27 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix (setup 2.47.3, install-digibyte 1.12.1)
+## Unreleased — Smart App Control, seeding fix (setup 2.47.4, install-digibyte 1.13.0)
+
+- **Nothing can run DigiByte on the folder being seeded.** The pause-file fix below
+  wasn't enough. A node supervisor still running from an earlier full install
+  relaunched DigiByte every minute, even during the extract. It can't be paused once
+  `C:\DigiAssetWindows` is gone, and the DigiByte-only installer then had nowhere to
+  put the pause. Now, throughout the download and extract, both installers check
+  every 10 seconds. A DigiByte running on the folder being seeded is closed, first
+  with an RPC `stop`, then a window close, and forced after a minute. The log names
+  the program that started it. If that was the node supervisor (`-Mode LaunchNode`),
+  it is stopped too; it starts again at the next logon. A DigiByte on another data
+  folder is left alone. To tell which folder a DigiByte uses, the installers read
+  `-datadir`, falling back to DigiByte-Qt's saved `strDataDir` and then
+  `%APPDATA%\DigiByte`. The same check runs once more just before the unpacked chain
+  is moved into place, and a failed move no longer leaves the 50 GB staging folder
+  behind.
+- **`install-digibyte.ps1` no longer quietly syncs from scratch.** When seeding was
+  wanted but didn't happen, because of disk space, the download or the checksum, it
+  now asks before starting a sync from genesis that takes days. It stops by default,
+  so the problem can be fixed and the one-liner run again. `-Force` runs sync as
+  before.
 
 - **Setup refreshes all five node tools again.** In `Update-NodeTools` (since setup
   2.28.0), `$tmp = Join-Path $Tmp $tool` assigned the script's `$Tmp` download folder

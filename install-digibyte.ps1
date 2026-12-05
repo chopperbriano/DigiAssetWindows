@@ -79,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.12.1'
+$SCRIPT_VERSION = '1.13.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -789,6 +789,7 @@ function Get-DownloadWithProgress($url, $dest, $label) {
                     if ($pct -ge $lastLogPct + 10) { Log ("  ...download {0}% ({1:N1}/{2:N1} GB)" -f $pct,($bt/1GB),($tot/1GB)); $lastLogPct = $pct }
                 }
                 Update-SupervisorPause
+                Stop-DigiByteDuringSeed
                 Start-Sleep -Seconds 2
             }
             Write-Progress -Activity "Downloading $label snapshot" -Completed
@@ -822,11 +823,16 @@ function Expand-WithProgress($archive, $destDir, $label) {
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
         Update-SupervisorPause
+        Stop-DigiByteDuringSeed
         $written = 0; if ($di) { try { $written = [math]::Max(0, $freeBefore - $di.AvailableFreeSpace) } catch {} }
         Write-Progress -Activity "Extracting $label snapshot" -Status ("~{0:N1} GB written   elapsed {1}   (working, please wait...)" -f ($written/1GB), (((Get-Date)-$t0).ToString('hh\:mm\:ss')))
     }
     Write-Progress -Activity "Extracting $label snapshot" -Completed
     if ($p.ExitCode -ne 0) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue; return $false }
+    # Once more right before the swap: a DigiByte started during the extract would
+    # have recreated blocks\ under us.
+    Stop-DigiByteDuringSeed -Now
+    if (-not (Clear-SeedTarget $destDir)) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue; return $false }
     try {
         Ensure-Dir $destDir
         foreach ($item in @(Get-ChildItem -LiteralPath $stage -Force)) {
@@ -836,6 +842,7 @@ function Expand-WithProgress($archive, $destDir, $label) {
         return $true
     } catch {
         Log "  could not move the extracted $label into place: $($_.Exception.Message)" 'WARN'
+        Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
         return $false
     }
 }
@@ -849,6 +856,7 @@ function Get-Snapshot($url, $sha, $destDir, $label) {
     $h = (Get-FileHash $dlFile -Algorithm SHA256).Hash.ToLower()
     if ($h -ne ("$sha").ToLower()) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; Log "  $label checksum MISMATCH - discarding (will sync normally)." 'WARN'; return $false }
     Log '  checksum OK.' 'OK'
+    Stop-DigiByteDuringSeed -Now
     if (-not (Clear-SeedTarget $destDir)) { Remove-Item $dlFile -Force -ErrorAction SilentlyContinue; return $false }
     Ensure-Dir $destDir
     $ok = Expand-WithProgress $dlFile $destDir $label
@@ -869,6 +877,51 @@ function Update-SupervisorPause {
     if ($script:OwnSupervisorPause -and (Test-Path $SupervisorPause)) { try { (Get-Item $SupervisorPause).LastWriteTime = Get-Date } catch {} }
 }
 
+# Seeding guard. Nothing may run DigiByte on the data folder being seeded, yet
+# something on the PC can start it during the hours the download and extract take -
+# above all the supervisor of an earlier DigiAsset node install (DigiStampNode task),
+# which relaunches DigiByte every minute and can't be paused once its folder is gone
+# while it keeps running. So while seeding, a DigiByte on this data folder is closed
+# as soon as it appears, and the log names what started it. When that was the node
+# supervisor, the supervisor is stopped too; it comes back at the next logon. A
+# DigiByte running on a different -datadir is left alone. Checked every 10 seconds.
+# DigiByte processes running on the data folder being seeded. Which folder: -datadir=
+# when given; otherwise DigiByte-Qt's saved choice (strDataDir), else the stock
+# %APPDATA%\DigiByte.
+function Get-SeedTargetDigiByte {
+    $ours = @()
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='digibyte-qt.exe' OR Name='digibyted.exe'" -ErrorAction SilentlyContinue)) {
+        $cl = "$($p.CommandLine)"
+        $dir = ''
+        if ($cl -match '-datadir=("([^"]+)"|(\S+))') { $dir = if ($Matches[2]) { $Matches[2] } else { $Matches[3] } }
+        elseif ($p.Name -eq 'digibyte-qt.exe') { try { $dir = (Get-ItemProperty 'HKCU:\Software\DigiByte\DigiByte-Qt' -Name strDataDir -ErrorAction Stop).strDataDir } catch {} }
+        if (-not $dir) { $dir = Join-Path $env:APPDATA 'DigiByte' }
+        if ($dir.TrimEnd('\') -ieq $DgbData.TrimEnd('\')) { $ours += $p }
+    }
+    return $ours
+}
+$script:SeedGuardNext = [datetime]::MinValue
+function Stop-DigiByteDuringSeed([switch]$Now) {
+    if (-not $Now -and (Get-Date) -lt $script:SeedGuardNext) { return }
+    $script:SeedGuardNext = (Get-Date).AddSeconds(10)
+    $ours = @(Get-SeedTargetDigiByte)
+    if (-not $ours.Count) { return }
+    foreach ($p in $ours) {
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
+        $by = if ($parent) { "$($parent.Name) (PID $($parent.ProcessId)) $($parent.CommandLine)" } else { "PID $($p.ParentProcessId), no longer running" }
+        Log "  DigiByte was started during seeding - closing it until the snapshot is in place. Started by: $by" 'WARN'
+        if ($parent -and "$($parent.CommandLine)" -match '-Mode\s+LaunchNode') {
+            Log '  that is the DigiAsset node supervisor (DigiStampNode task): stopping it too. It starts again at the next logon.' 'WARN'
+            Stop-Process -Id $parent.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+    try { Invoke-DgbRpc 'stop' | Out-Null } catch {}
+    foreach ($p in $ours) { try { (Get-Process -Id $p.ProcessId -ErrorAction Stop).CloseMainWindow() | Out-Null } catch {} }
+    $ids = @($ours | ForEach-Object { $_.ProcessId })
+    for ($w = 0; $w -lt 60 -and @(Get-Process -Id $ids -ErrorAction SilentlyContinue).Count; $w++) { Start-Sleep -Seconds 1 }
+    Get-Process -Id $ids -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
 # Last check before unpacking. Restore-Snapshot only seeds a data folder that had no
 # blocks\, but the download takes hours, and meanwhile DigiByte can be started
 # anyway: by hand, at logon, or by a DigiAsset node's supervisor. It then began a
@@ -876,19 +929,10 @@ function Update-SupervisorPause {
 # drop the blocks\ + chainstate\ it began meanwhile; the snapshot replaces them.
 # wallets\ is never touched. False = don't unpack.
 function Clear-SeedTarget($destDir) {
-    if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
-        Log '  DigiByte was started during the download - stopping it before unpacking (up to 5 min).' 'WARN'
-        try { Invoke-DgbRpc 'stop' | Out-Null } catch {}
-        for ($w = 0; $w -lt 300 -and ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')); $w++) { Start-Sleep -Seconds 1 }
-        if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
-            Log '  DigiByte did not exit within 5 min - forcing it.' 'WARN'
-            Get-Process digibyted, digibyte-qt -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 3
-        }
-        if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
-            Log '  DigiByte is still running - not unpacking the snapshot under it (syncing normally).' 'WARN'
-            return $false
-        }
+    Stop-DigiByteDuringSeed -Now
+    if (@(Get-SeedTargetDigiByte).Count) {
+        Log '  DigiByte is still running on this data folder - not unpacking the snapshot under it.' 'WARN'
+        return $false
     }
     foreach ($d in 'blocks', 'chainstate') {
         $p = Join-Path $destDir $d
@@ -1240,7 +1284,18 @@ if ($SkipSeed) {
     Step 3 'Skipping the snapshot (-SkipSeed) - DigiByte will sync from genesis.'
 } else {
     Step 3 'Seeding the blockchain from a snapshot (skips days of syncing)...'
+    $hadChain = Test-Path (Join-Path $DataDir 'blocks')
     $seedHeight = Restore-Snapshot
+    # Seeding was wanted and didn't happen (disk, download, checksum - the reason is
+    # logged above): don't quietly start a sync from genesis that takes days. Ask;
+    # unattended (-Force) runs keep the old behaviour and sync normally.
+    if (-not $hadChain -and -not $seedHeight -and [Environment]::UserInteractive -and -not $Force) {
+        Write-Host ''
+        Log '  The snapshot could NOT be used (the reason is in the lines above).' 'WARN'
+        if (-not (Confirm-Step '  Start DigiByte anyway and sync from scratch? That takes days.' $false)) {
+            throw "Stopped before starting DigiByte, so nothing was synced from scratch. Fix what the log above says, then run the same one-liner again - it skips what is already done. Log: $LogFile"
+        }
+    }
 }
 
 # --- 4. Network -------------------------------------------------------------
