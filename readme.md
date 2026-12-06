@@ -31,6 +31,15 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
   from the published snapshot, and keeps itself updated.
 - The three apps go in **Start > DigiAsset for Windows**. On Windows 11 they are also
   pinned to the taskbar from your next sign-in.
+- The wallet is set to open every time DigiByte starts, and a **backup is saved to
+  Documents\DigiByte Wallet Backup** (it offers to copy it to a USB stick). Copy it
+  off the PC.
+- **Settings:** Start > DigiAsset for Windows > *Edit node settings (config.cfg)* or
+  *Edit DigiByte settings (digibyte.conf)*, then *Restart node (apply settings)*.
+- **Uninstall:** Settings > Apps (or Programs and Features) > **DigiAsset Node for
+  Windows**. The DigiByte wallet and blockchain are always kept; it asks whether to
+  keep the node's settings (pool identity + payout address) and whether to remove IPFS
+  Desktop and DigiByte Core too.
 - Another node behind the same router already uses 4001? Add `-IpfsPort 4002
   -DigiBytePort 12025` (any free ports) to the end of the line, and forward those instead.
 
@@ -164,8 +173,15 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/inst
 Re-running is safe: an existing `digibyte.conf` is topped up and an existing
 blockchain is left alone. Switches (`-DataDir`, `-Headless`, `-Lean`, `-SkipSeed`,
 `-Force`) are listed in [CHEATSHEET.md](CHEATSHEET.md#0-one-liners-no-repo-checkout-needed).
-**Back up `wallet.dat` off the machine**; there is no recovery if the disk dies or
-you lose the passphrase.
+
+It sets the wallet to open at every start, shows a receive address, and saves a backup
+to **Documents\DigiByte Wallet Backup** (offering a USB copy). **Copy that backup off
+the machine**; there is no recovery if the disk dies or you lose the passphrase.
+Start > **DigiByte Wallet Tools** has *Edit DigiByte settings*, *Back up wallet* and
+*Uninstall*. It is listed in Settings > Apps as **DigiByte Wallet Setup (fast-sync +
+auto-start)**; uninstalling always keeps the wallet and asks about the DigiByte Core
+program and the blockchain. (Install the full node on top later and the node's entry
+takes over.)
 
 ### Already have DigiByte Core installed?
 

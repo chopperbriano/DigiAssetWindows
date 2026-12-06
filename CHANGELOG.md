@@ -20,7 +20,29 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.3, install-digibyte 1.14.1)
+## Unreleased — installs like a Windows program: uninstall, settings, wallet setup (setup 2.49.0, install-digibyte 1.15.0)
+
+- **Listed in Programs and Features, with a working Uninstall.** The full install adds
+  "DigiAsset Node for Windows"; `install-digibyte.ps1` adds "DigiByte Wallet Setup
+  (fast-sync + auto-start)" (replaced by the node's entry when the full node is installed
+  on top). The node's uninstall removes its tasks, firewall rules, UPnP mappings,
+  shortcuts, taskbar pins and files. It **always keeps the DigiByte wallet and
+  blockchain**, keeps `config.cfg` (pool identity + payout address) and `chain.db` unless
+  asked, and asks separately about IPFS Desktop and DigiByte Core. DigiByte Core's own
+  uninstaller runs with the wallet, blockchain and settings moved out of its folder first
+  (tested against an uninstaller that wipes its whole folder). Refused on the pool box.
+  Existing nodes get the entry on their next maintenance run.
+- **Start-menu tools.** Start > DigiAsset for Windows gains *Edit node settings
+  (config.cfg)*, *Edit DigiByte settings (digibyte.conf)*, *Restart node (apply
+  settings)*, *Node status*, *Back up wallet* and *Uninstall*. Start > DigiByte Wallet
+  Tools (DigiByte-only installs) has the settings, backup and uninstall tools.
+- **Wallet setup finished in both installers.** After the wallet is created/loaded and
+  encrypted: it is checked to be in DigiByte's start-up list (`settings.json`) and put
+  there if not; a backup is saved to Documents\DigiByte Wallet Backup (and offered to
+  any USB drive plugged in); `install-digibyte.ps1` shows a receive address. The final
+  status shows wallet, encryption, start-up, backup and the Programs and Features entry.
+
+## Earlier unreleased fixes — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.3, install-digibyte 1.14.1)
 
 - **Pool box: `setup-caddy.ps1` 1.1.0 applies a new Caddyfile to a running Caddy.** A
   re-run wrote the new Caddyfile but `Start-ScheduledTask` does nothing while Caddy is

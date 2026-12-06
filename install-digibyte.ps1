@@ -73,13 +73,18 @@ param(
     [switch]$NoStartOnLogon,
     [switch]$NoUpnp,
     [switch]$NoEncryptPrompt,
-    [switch]$Force
+    [switch]$Force,
+    # Run by Programs and Features ("DigiByte Wallet Setup" > Uninstall): removes what
+    # this script added. The wallet and blockchain are always kept unless asked.
+    [switch]$Uninstall,
+    # Run by Start > DigiByte Wallet Tools > Back up wallet.
+    [switch]$BackupWallet
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$SCRIPT_VERSION = '1.14.1'
+$SCRIPT_VERSION = '1.15.0'
 
 # Did the caller pick a data directory, or are we defaulting? Captured BEFORE we
 # elevate so the answer survives the UAC relaunch (we only forward -DataDir when
@@ -1219,6 +1224,305 @@ function Protect-Wallet {
     }
 }
 
+# Same as Invoke-DgbRpc but aimed at a NAMED wallet (needed once several are open).
+function Invoke-DgbWalletRpc([string]$wallet, [string]$method, [string]$paramsJson = '[]') {
+    $cfg = Read-Conf $DgbConf
+    $port = $RpcPort; if ($cfg['rpcport']) { try { $port = [int]$cfg['rpcport'] } catch {} }
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($cfg['rpcuser']):$($cfg['rpcpassword'])"))
+    $body = '{"jsonrpc":"1.0","id":"setup","method":"' + $method + '","params":' + $paramsJson + '}'
+    $r = Invoke-RestMethod -Uri ("http://127.0.0.1:$port/wallet/" + [uri]::EscapeDataString($wallet)) -Method Post -ContentType 'text/plain' `
+            -Headers @{ Authorization = "Basic $b64" } -TimeoutSec 60 -Body $body
+    return $r.result
+}
+
+# ---------------------------------------------------------------------------
+#  Wallet setup: backup to Documents, USB copy, reopen at start-up, address
+#  (the same steps as setup-digiasset.ps1)
+# ---------------------------------------------------------------------------
+function Get-WalletBackupDir {
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    if (-not $docs) { $docs = $DigiByteDir }
+    return (Join-Path $docs 'DigiByte Wallet Backup')
+}
+# Every open wallet, copied with backupwallet: consistent while DigiByte runs, and an
+# encrypted wallet's copy stays encrypted. Returns the files written.
+function Backup-WalletToDocuments {
+    $dir = Get-WalletBackupDir
+    $wallets = @()
+    try { $wallets = @(Invoke-DgbRpc 'listwallets') } catch { Log "  wallet backup skipped - DigiByte is not answering: $($_.Exception.Message)" 'WARN'; return @() }
+    if ($wallets.Count -eq 0) { Log '  wallet backup skipped - no wallet is open in DigiByte.' 'WARN'; return @() }
+    Ensure-Dir $dir
+    $made = @()
+    foreach ($w in $wallets) {
+        $name = if ("$w") { "$w" } else { 'wallet' }
+        $dest = Join-Path $dir ("{0}-{1:yyyy-MM-dd-HHmmss}.dat" -f ($name -replace '[^A-Za-z0-9_.-]', '_'), (Get-Date))
+        try {
+            Invoke-DgbWalletRpc "$w" 'backupwallet' ('[' + (ConvertTo-Json $dest) + ']') | Out-Null
+            if (Test-Path $dest) { $made += $dest; Log "  wallet '$name' backed up -> $dest" 'OK' }
+            else { Log "  wallet '$name' backup did not appear at $dest" 'WARN' }
+        } catch { Log "  wallet '$name' backup FAILED: $($_.Exception.Message)" 'WARN' }
+    }
+    return $made
+}
+# DigiByte stopped: its wallet files are consistent, so a plain copy is a backup.
+function Copy-WalletFilesToDocuments {
+    $made = @()
+    $dest = Join-Path (Get-WalletBackupDir) ("wallet-files-{0:yyyy-MM-dd-HHmmss}" -f (Get-Date))
+    foreach ($src in @((Join-Path $DataDir 'wallets'), (Join-Path $DataDir 'wallet.dat'))) {
+        if (-not (Test-Path $src)) { continue }
+        try { Ensure-Dir $dest; Copy-Item $src $dest -Recurse -Force; $made += $dest; Log "  copied $src -> $dest" 'OK' }
+        catch { Log "  could not copy $src : $($_.Exception.Message)" 'WARN' }
+    }
+    return @($made | Select-Object -Unique)
+}
+# A backup on the same disk does not survive the disk. Offer every removable drive.
+function Copy-WalletBackupToUsb($files) {
+    if (-not $files -or @($files).Count -eq 0) { return }
+    $usb = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' -ErrorAction SilentlyContinue | Where-Object { $_.Size -gt 0 })
+    if ($usb.Count -eq 0 -or $Force -or -not [Environment]::UserInteractive) {
+        Log "  tip: copy $(Get-WalletBackupDir) to a USB stick too - a backup on this disk is lost with the disk."
+        return
+    }
+    foreach ($d in $usb) {
+        $label = if ($d.VolumeName) { "$($d.DeviceID) ($($d.VolumeName))" } else { $d.DeviceID }
+        if (-not (Confirm-Step "  Copy the wallet backup to the USB drive $label as well?" $true)) { continue }
+        try {
+            $t = Join-Path "$($d.DeviceID)\" 'DigiByte Wallet Backup'
+            Ensure-Dir $t
+            foreach ($f in $files) { Copy-Item $f $t -Recurse -Force }
+            Log "  wallet backup copied to $t" 'OK'
+            return
+        } catch { Log "  could not copy to $label : $($_.Exception.Message)" 'WARN' }
+    }
+}
+# DigiByte reopens at start-up only the wallets listed in <datadir>\settings.json.
+function Test-WalletAutoLoad([string]$name) {
+    try { return (@((Get-Content (Join-Path $DataDir 'settings.json') -Raw | ConvertFrom-Json).wallet) -contains $name) } catch { return $false }
+}
+# Every open wallet in that list - unload + load, both with load_on_startup, puts a
+# missing one there. $true when all are listed, $null when DigiByte is not answering.
+function Confirm-WalletAutoLoad {
+    $wallets = @()
+    try { $wallets = @(Invoke-DgbRpc 'listwallets') } catch { return $null }
+    if ($wallets.Count -eq 0) { return $false }
+    $ok = $true
+    foreach ($w in $wallets) {
+        if (Test-WalletAutoLoad "$w") { continue }
+        $j = ConvertTo-Json "$w"
+        try {
+            Invoke-DgbRpc 'unloadwallet' ('{"wallet_name":' + $j + ',"load_on_startup":true}') | Out-Null
+            Invoke-DgbRpc 'loadwallet' ('{"filename":' + $j + ',"load_on_startup":true}') | Out-Null
+        } catch { Log "  (could not re-open wallet '$w': $($_.Exception.Message))" 'WARN' }
+        if (Test-WalletAutoLoad "$w") { Log "  wallet '$w' now opens whenever DigiByte starts." 'OK' }
+        else { $ok = $false; Log "  wallet '$w' may not open after a restart - if it is missing, use File > Open Wallet in DigiByte-Qt." 'WARN' }
+    }
+    return $ok
+}
+# An address to receive DGB: the one labelled "receive" if this script made one
+# before, else a new one (so a re-run does not keep adding addresses).
+function Get-ReceiveAddress {
+    try {
+        $w = @(Invoke-DgbRpc 'listwallets')
+        if ($w.Count -eq 0) { return '' }
+        $name = "$($w[0])"
+        try {
+            $have = Invoke-DgbWalletRpc $name 'getaddressesbylabel' '["receive"]'
+            $first = @($have.PSObject.Properties.Name) | Select-Object -First 1
+            if ($first) { return $first }
+        } catch {}   # no such label yet
+        return "$(Invoke-DgbWalletRpc $name 'getnewaddress' '["receive","bech32"]')"
+    } catch { Log "  (could not get a receive address: $($_.Exception.Message))" 'WARN'; return '' }
+}
+
+# ---------------------------------------------------------------------------
+#  Programs and Features + Start-menu tools
+# ---------------------------------------------------------------------------
+$UninstallKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\DigiByteFastSync'
+$NodeUninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\DigiAssetWindows'
+$ToolsFolder    = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\DigiByte Wallet Tools'
+$InstalledScript = Join-Path $DigiByteDir 'install-digibyte.ps1'
+$PowerShellExe  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# A DigiAsset node on this PC owns DigiByte's start-up, entry and tools.
+function Test-NodeInstalled { return ((Test-Path $NodeUninstallKey) -or [bool](Get-ScheduledTask -TaskName 'DigiStampWallet' -ErrorAction SilentlyContinue)) }
+
+# The folders this install used, for the tools and the uninstaller to find them again
+# (both are space-free - checked at install).
+function Get-ToolArgs {
+    $a = "-DigiByteDir `"$DigiByteDir`""
+    if ($DataDir -ne (Join-Path $DigiByteDir 'Data')) { $a += " -DataDir `"$DataDir`"" }
+    if ($Headless) { $a += ' -Headless' }
+    return $a
+}
+# Keep a copy of this script beside DigiByte: the Uninstall and Back up wallet tools run it.
+function Save-InstalledScript {
+    try {
+        if ($PSCommandPath -and (Test-Path $PSCommandPath) -and ((Resolve-Path -LiteralPath $PSCommandPath).Path -ne $InstalledScript)) {
+            Copy-Item -LiteralPath $PSCommandPath -Destination $InstalledScript -Force
+        }
+    } catch { Log "  (could not keep a copy of this script in $DigiByteDir : $($_.Exception.Message))" 'WARN' }
+    return (Test-Path $InstalledScript)
+}
+function Register-UninstallEntry {
+    try {
+        $qt = Get-DigiByteQt
+        $ver = ''
+        try { $ver = [regex]::Match("$((Get-Item (Get-Digibyted)).VersionInfo.ProductVersion)", '\d+\.\d+\.\d+').Value } catch {}
+        if (-not (Test-Path $UninstallKey)) { New-Item $UninstallKey -Force | Out-Null }
+        $str = [ordered]@{
+            DisplayName     = 'DigiByte Wallet Setup (fast-sync + auto-start)'
+            DisplayVersion  = $(if ($ver) { "$ver (setup $SCRIPT_VERSION)" } else { $SCRIPT_VERSION })
+            Publisher       = 'DigiAsset for Windows'
+            InstallLocation = $DigiByteDir
+            DisplayIcon     = "$qt,0"
+            UninstallString = "`"$PowerShellExe`" -NoProfile -ExecutionPolicy Bypass -File `"$InstalledScript`" $(Get-ToolArgs) -Uninstall"
+            URLInfoAbout    = 'https://github.com/chopperbriano/DigiAssetWindows'
+            Comments        = "DigiByte Core set up and seeded by install-digibyte.ps1. Settings: $DgbConf"
+        }
+        foreach ($k in $str.Keys) { New-ItemProperty $UninstallKey -Name $k -Value $str[$k] -PropertyType String -Force | Out-Null }
+        foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty $UninstallKey -Name $k -Value 1 -PropertyType DWord -Force | Out-Null }
+        if (-not (Get-ItemProperty $UninstallKey -Name InstallDate -ErrorAction SilentlyContinue)) {
+            New-ItemProperty $UninstallKey -Name InstallDate -Value (Get-Date -Format 'yyyyMMdd') -PropertyType String -Force | Out-Null
+        }
+        return $true
+    } catch { Log "  (could not add the Programs and Features entry: $($_.Exception.Message))" 'WARN'; return $false }
+}
+function Set-ToolShortcuts {
+    try {
+        Ensure-Dir $ToolsFolder
+        $shell = New-Object -ComObject WScript.Shell
+        $np = Join-Path $env:SystemRoot 'System32\notepad.exe'
+        $tools = @(
+            @{ name = 'Edit DigiByte settings (digibyte.conf)'; exe = $np;            args = "`"$DgbConf`"";                                                                  icon = "$np,0" },
+            @{ name = 'Back up wallet';                         exe = $PowerShellExe; args = "-NoProfile -ExecutionPolicy Bypass -File `"$InstalledScript`" $(Get-ToolArgs) -BackupWallet"; icon = "$(Get-DigiByteQt),0" },
+            @{ name = 'Uninstall DigiByte Wallet Setup';        exe = $PowerShellExe; args = "-NoProfile -ExecutionPolicy Bypass -File `"$InstalledScript`" $(Get-ToolArgs) -Uninstall";    icon = "$env:SystemRoot\System32\shell32.dll,31" })
+        foreach ($t in $tools) {
+            $lnk = $shell.CreateShortcut((Join-Path $ToolsFolder ($t.name + '.lnk')))
+            $lnk.TargetPath = $t.exe; $lnk.Arguments = $t.args; $lnk.WorkingDirectory = $DigiByteDir; $lnk.IconLocation = $t.icon
+            $lnk.Save()
+        }
+        Log '  + Start menu: DigiByte Wallet Tools > edit settings, back up wallet, uninstall.' 'OK'
+    } catch { Log "  (could not create the Start-menu tools: $($_.Exception.Message))" 'WARN' }
+}
+
+# Stop DigiByte over RPC and wait (a hard kill can mean a long chainstate rebuild).
+function Stop-DigiByteClean {
+    if (-not ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt'))) { return }
+    Log '  stopping DigiByte cleanly (up to 5 min)...'
+    try { Invoke-DgbRpc 'stop' | Out-Null } catch {}
+    for ($w = 0; $w -lt 300 -and ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')); $w++) { Start-Sleep -Seconds 1 }
+    if ((Test-ProcRunning 'digibyted') -or (Test-ProcRunning 'digibyte-qt')) {
+        Log '  DigiByte did not exit within 5 min - forcing it.' 'WARN'
+        Get-Process digibyted, digibyte-qt -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+    }
+}
+
+# DigiByte Core's own uninstaller, with everything that is not the program (wallet,
+# blockchain, settings, logs) moved out of its way first - same-disk moves, instant -
+# and put back after. However that uninstaller treats its folder, they are untouched.
+function Remove-DigiByteProgram {
+    $entry = @(foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        Get-ItemProperty $root -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^DigiByte' -and $_.UninstallString -and $_.PSChildName -ne 'DigiByteFastSync' }
+    }) | Where-Object { "$($_.InstallLocation)$($_.UninstallString)" -like "*$DigiByteDir*" } | Select-Object -First 1
+    if (-not $entry) { Log "  DigiByte Core's own uninstall entry was not found - remove it from Settings > Apps if it is still there." 'WARN'; return }
+    $cmd = "$($entry.UninstallString)"
+    $m = [regex]::Match($cmd, '^\s*"([^"]+)"')
+    $exe = if ($m.Success) { $m.Groups[1].Value } else { ($cmd.Trim() -split '\s+')[0] }
+    if (-not (Test-Path $exe)) { Log "  DigiByte Core's uninstaller is missing ($exe) - remove it from Settings > Apps." 'WARN'; return }
+    $instDir = Split-Path $exe -Parent
+    $aside = "$($instDir.TrimEnd('\'))-kept-$(Get-Date -Format 'yyyyMMddHHmmss')"
+    $moved = @()
+    try {
+        Ensure-Dir $aside
+        foreach ($item in @(Get-ChildItem $instDir -Force -ErrorAction SilentlyContinue)) {
+            if ($item.Name -in 'daemon', 'doc', 'share', 'uninstall.exe', 'digibyte-qt.exe', 'COPYING.txt', 'readme.txt', 'install-digibyte.ps1') { continue }
+            Move-Item $item.FullName (Join-Path $aside $item.Name) -Force -ErrorAction Stop
+            $moved += $item.Name
+        }
+    } catch {
+        Log "  could not move the DigiByte data aside ($($_.Exception.Message)) - DigiByte Core is NOT uninstalled, to keep the wallet safe." 'ERROR'
+        foreach ($n in $moved) { Move-Item (Join-Path $aside $n) (Join-Path $instDir $n) -Force -ErrorAction SilentlyContinue }
+        Remove-Item $aside -Force -ErrorAction SilentlyContinue
+        return
+    }
+    Log '  uninstalling DigiByte Core (program only)...'
+    # _?= keeps an NSIS uninstaller in place, so -Wait really waits for it.
+    try { Start-Process -FilePath $exe -ArgumentList "/S _?=$instDir" -Wait -ErrorAction Stop } catch { Log "  DigiByte Core's uninstaller failed: $($_.Exception.Message)" 'WARN' }
+    Remove-Item (Join-Path $instDir 'uninstall.exe') -Force -ErrorAction SilentlyContinue
+    Ensure-Dir $instDir
+    foreach ($n in $moved) { Move-Item (Join-Path $aside $n) (Join-Path $instDir $n) -Force -ErrorAction SilentlyContinue }
+    if (-not @(Get-ChildItem $aside -Force -ErrorAction SilentlyContinue).Count) { Remove-Item $aside -Force -ErrorAction SilentlyContinue }
+    else { Log "  some DigiByte files could not be moved back - they are in $aside" 'WARN' }
+    Remove-DefenderExclusion $instDir
+    Remove-Item "$env:PUBLIC\Desktop\DigiByte Core.lnk" -Force -ErrorAction SilentlyContinue
+    $gone = -not (Test-Path (Join-Path $instDir 'digibyte-qt.exe'))
+    Log "  DigiByte Core $(if ($gone) { 'uninstalled' } else { 'uninstall did not finish - remove it from Settings > Apps' }); wallet + blockchain kept." $(if ($gone) { 'OK' } else { 'WARN' })
+}
+
+function Invoke-Uninstall {
+    Log "===== DigiByte Wallet Setup - uninstall (script v$SCRIPT_VERSION) =====" 'STEP'
+    if (Test-NodeInstalled) {
+        Log 'The DigiAsset node on this PC uses this DigiByte. Uninstall the node instead: Settings > Apps > DigiAsset Node for Windows (it asks about DigiByte too). Nothing was changed.' 'ERROR'
+        return
+    }
+    Write-Host ''
+    Write-Host "Your DigiByte WALLET is always kept ($DataDir)." -ForegroundColor Green
+    Write-Host ''
+    $removeProgram = Confirm-Step '1) Uninstall the DigiByte Core program too?' $true
+    $chainBytes = 0; try { $chainBytes = [int64](Get-ChildItem (Join-Path $DataDir 'blocks'), (Join-Path $DataDir 'chainstate') -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum } catch {}
+    $removeChain = $false
+    if ($chainBytes -gt 0) { $removeChain = Confirm-Step ("2) Delete the blockchain ({0:N1} GB)? Keeping it saves the download if you reinstall. Wallet files are kept either way." -f ($chainBytes / 1GB)) $false }
+    if (-not (Confirm-Step 'Uninstall now?' $true)) { Log 'Cancelled - nothing was changed.' 'WARN'; return }
+
+    $backups = @()
+    if ($null -ne (Get-DigiByteProgress)) { $backups = @(Backup-WalletToDocuments) }
+    if ($removeProgram -or $removeChain) {
+        Stop-DigiByteClean
+        if ($backups.Count -eq 0) { $backups = @(Copy-WalletFilesToDocuments) }
+    }
+    if (Get-ScheduledTask -TaskName $TaskWallet -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $TaskWallet -Confirm:$false -ErrorAction SilentlyContinue; Log "  removed start-up task $TaskWallet" 'OK' }
+    foreach ($r in @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'DigiByte P2P (TCP *)' -or ($removeProgram -and $_.DisplayName -like 'DigiStamp allow DigiByte*') })) {
+        Remove-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue; Log "  removed firewall rule: $($r.DisplayName)" 'OK'
+    }
+    try {
+        $col = (New-Object -ComObject HNetCfg.NATUPnP).StaticPortMappingCollection
+        $ip = Get-LocalIPv4
+        if ($col -and $ip) { $cur = $col.Item(12024, 'TCP'); if ($cur -and $cur.InternalClient -eq $ip) { $col.Remove(12024, 'TCP'); Log '  removed the UPnP router mapping for TCP 12024' 'OK' } }
+    } catch {}
+    if (Test-Path $ToolsFolder) { Remove-Item $ToolsFolder -Recurse -Force -ErrorAction SilentlyContinue; Log '  removed Start > DigiByte Wallet Tools' 'OK' }
+    if ($removeProgram) { Remove-DigiByteProgram }
+    if ($removeChain) {
+        foreach ($d in 'blocks', 'chainstate', 'indexes') {
+            $p = Join-Path $DataDir $d
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue; Log "  deleted $p" 'OK' }
+        }
+    }
+    Remove-Item $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $InstalledScript -Force -ErrorAction SilentlyContinue
+
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Green
+    Write-Host ' DigiByte Wallet Setup has been uninstalled' -ForegroundColor Green
+    Write-Host '============================================================' -ForegroundColor Green
+    Write-Host "  Wallet        : KEPT in $DataDir" -ForegroundColor White
+    if ($backups.Count) { Write-Host "  Wallet backup : $(Get-WalletBackupDir)" -ForegroundColor White }
+    Write-Host "  Blockchain    : $(if ($removeChain) { 'deleted' } else { "kept in $DataDir" })" -ForegroundColor White
+    Write-Host "  DigiByte Core : $(if ($removeProgram) { 'program uninstalled' } else { 'still installed (it no longer starts by itself at logon)' })" -ForegroundColor White
+    Write-Host "  Settings      : $DgbConf (kept)" -ForegroundColor Gray
+    Write-Host "  Log           : $LogFile" -ForegroundColor Gray
+}
+
+function Invoke-BackupWallet {
+    Log "----- wallet backup (script v$SCRIPT_VERSION) -----" 'STEP'
+    if (-not (Wait-ForDigiByteRpc 60)) { Log '  DigiByte is not running or still starting - open it, wait for its window, then try again.' 'ERROR'; return }
+    $files = @(Backup-WalletToDocuments)
+    if ($files.Count -eq 0) { return }
+    Copy-WalletBackupToUsb $files
+    Write-Host ''
+    Write-Host "Saved in $(Get-WalletBackupDir). Keep a copy OFF this PC as well." -ForegroundColor Green
+    try { Start-Process explorer.exe (Get-WalletBackupDir) } catch {}
+}
+
 # ---------------------------------------------------------------------------
 #  Main
 # ---------------------------------------------------------------------------
@@ -1231,7 +1535,7 @@ if (-not (Test-Admin)) {
         # Only forward -DataDir when it was actually set, so the elevated instance
         # still derives it from -DigiByteDir when the user didn't pick one.
         if ($DataDirExplicit) { $fwd += " -DataDir `"$DataDir`"" }
-        foreach ($s in 'SkipSeed','Lean','Headless','NoStartOnLogon','NoUpnp','NoEncryptPrompt','Force') {
+        foreach ($s in 'SkipSeed','Lean','Headless','NoStartOnLogon','NoUpnp','NoEncryptPrompt','Force','Uninstall','BackupWallet') {
             if ((Get-Variable $s -ValueOnly)) { $fwd += " -$s" }
         }
         Write-Host 'Requesting Administrator privileges...' -ForegroundColor Cyan
@@ -1240,6 +1544,14 @@ if (-not (Test-Admin)) {
     }
     throw 'Run this in an elevated (Administrator) PowerShell.'
 }
+
+if ($Uninstall) {
+    # C:\DigiByte\logs is moved aside while DigiByte's uninstaller runs; log to %TEMP%.
+    $LogDir = $env:TEMP; $LogFile = Join-Path $env:TEMP 'digibyte-uninstall.log'
+    Invoke-Uninstall
+    return
+}
+if ($BackupWallet) { Ensure-Dir $LogDir; Invoke-BackupWallet; return }
 
 Ensure-Dir $Tmp
 Ensure-Dir $LogDir
@@ -1382,6 +1694,7 @@ if (Get-ScheduledTask -TaskName 'DigiStampWallet' -ErrorAction SilentlyContinue)
 }
 $started = Start-DigiByteWallet
 $rpcUp = $false
+$backups = @(); $receive = ''
 if ($started) {
     Log '  DigiByte launched; waiting for its RPC to answer (up to 5 minutes)...'
     if (Wait-ForDigiByteRpc 300) {
@@ -1389,6 +1702,10 @@ if ($started) {
         Log '  RPC is up.' 'OK'
         Ensure-DigiByteWallet
         Protect-Wallet
+        Log '  wallet: checking it opens at start-up and saving a backup...' 'STEP'
+        Confirm-WalletAutoLoad | Out-Null
+        $receive = Get-ReceiveAddress
+        $backups = @(Backup-WalletToDocuments)
     } else {
         Log '  RPC did not answer yet. On a seeded node the first start verifies the' 'WARN'
         Log '  snapshot, which can take a while - this is normal. It will come up.' 'WARN'
@@ -1397,7 +1714,18 @@ if ($started) {
     Log '  could not find the DigiByte executable to start - launch it manually.' 'ERROR'
 }
 
-# --- 6. Summary -------------------------------------------------------------
+# --- 6. Programs and Features + Start menu ----------------------------------
+Step 6 'Adding DigiByte Wallet Setup to Programs and Features + the Start menu...'
+$listed = $false
+if (Test-NodeInstalled) {
+    Log "  the DigiAsset node on this PC lists and uninstalls DigiByte with itself - nothing to add." 'OK'
+} elseif (Save-InstalledScript) {
+    $listed = Register-UninstallEntry
+    Set-ToolShortcuts
+    if ($listed) { Log "  listed in Programs and Features as 'DigiByte Wallet Setup (fast-sync + auto-start)'." 'OK' }
+}
+
+# --- 7. Summary -------------------------------------------------------------
 $prog = Get-DigiByteProgress
 $blocks = $null
 try { $blocks = (Invoke-DgbRpc 'getblockchaininfo').blocks } catch {}
@@ -1421,6 +1749,27 @@ if ($null -ne $blocks){ Write-Host "  Current block: $('{0:N0}' -f [int]$blocks)
 if ($null -ne $prog)  { Write-Host ("  Sync         : {0:P2} complete" -f $prog) }
 Write-Host "  P2P 12024    : local firewall open$(if ($upnpOk) { '; router forwarded via UPnP' } else { '; forward TCP 12024 on your router to accept inbound peers' })"
 Write-Host ''
+Write-Host '  Your wallet:' -ForegroundColor Cyan
+$wl = @(); try { $wl = @(Invoke-DgbRpc 'listwallets') } catch {}
+$enc = $false; try { $enc = ($null -ne (Invoke-DgbRpc 'getwalletinfo').unlocked_until) } catch {}
+if ($wl.Count -gt 0) {
+    Write-Host ("   [OK]   '{0}' is open{1}" -f $(if ("$($wl[0])") { "$($wl[0])" } else { 'default' }), $(if ($enc) { ', ENCRYPTED' } else { ', not encrypted' })) -ForegroundColor Green
+    if (Test-WalletAutoLoad "$($wl[0])") { Write-Host '   [OK]   it opens every time DigiByte starts' -ForegroundColor Green }
+    else { Write-Host '   [WARN] it may not open by itself after a restart - File > Open Wallet if it is missing' -ForegroundColor Yellow }
+} else { Write-Host '   [WARN] no wallet open yet - DigiByte is still starting; run this one-liner again once its window is up' -ForegroundColor Yellow }
+if ($receive) { Write-Host "   Receive DGB at: $receive" -ForegroundColor Cyan }
+if ($backups.Count) { Write-Host "   [OK]   backed up to $(Get-WalletBackupDir)" -ForegroundColor Green }
+else { Write-Host '   [WARN] not backed up yet - Start > DigiByte Wallet Tools > Back up wallet' -ForegroundColor Yellow }
+Write-Host ''
+Write-Host '  Settings + uninstall:' -ForegroundColor Cyan
+if (Test-NodeInstalled) {
+    Write-Host '   * Managed by the DigiAsset node: Start > DigiAsset for Windows (settings, backup, uninstall).'
+} else {
+    Write-Host "   * Edit $DgbConf : Start > DigiByte Wallet Tools > Edit DigiByte settings,"
+    Write-Host '     then close and reopen DigiByte to apply it.'
+    Write-Host "   * Uninstall: Settings > Apps > 'DigiByte Wallet Setup (fast-sync + auto-start)'. Your wallet is always kept."
+}
+Write-Host ''
 Write-Host '  What happens now:' -ForegroundColor Cyan
 if (-not $started) {
     Write-Host '   * Start DigiByte from the Start menu, or run this one-liner again. The log says what went wrong.' -ForegroundColor Yellow
@@ -1441,14 +1790,16 @@ elseif (-not $NoStartOnLogon) { Write-Host "   * It starts automatically at ever
 if (-not $Headless) { Write-Host '   * Sync progress: the bar at the bottom of the DigiByte window (Window > Information).' }
 Write-Host ''
 Write-Host '  IMPORTANT:' -ForegroundColor Yellow
-if ($Headless) { Write-Host "   * Back up your wallet: copy $(Join-Path $DataDir 'wallets') off this PC, and keep a copy" }
-else { Write-Host '   * Back up your wallet: File > Backup Wallet in DigiByte-Qt, and keep a copy' }
-Write-Host '     of the backup OFF this PC. A dead disk with no backup means lost coins.'
-Write-Host '   * Encrypt the wallet if you skipped it: Settings > Encrypt Wallet.'
+if ($backups.Count) { Write-Host "   * Copy $(Get-WalletBackupDir) OFF this PC (USB stick, another computer)." }
+else { Write-Host '   * Back up your wallet (Start > DigiByte Wallet Tools > Back up wallet) and keep a copy' }
+Write-Host '     A backup only on this disk is lost with the disk - and so are the coins.'
+if ($enc) { Write-Host '   * The wallet is ENCRYPTED: keep the passphrase written down. Lose it and the coins are gone.' }
+else { Write-Host '   * Encrypt the wallet if you skipped it: Settings > Encrypt Wallet.' }
 Write-Host "   * Do NOT set txindex=0 or prune=1 in $DgbConf - either one throws away the"
 Write-Host '     seeded data and forces a full resync.'
 Write-Host ''
 Write-Host "  Log: $LogFile"
 Write-Host ''
 
+Copy-WalletBackupToUsb $backups   # asks only when a USB drive is plugged in
 Log "Done (script v$SCRIPT_VERSION)." 'OK'
