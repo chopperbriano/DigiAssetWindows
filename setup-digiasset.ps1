@@ -39,7 +39,8 @@
 
         Downloads and installs DigiByte Core (pinned to 9.26.7 by
         -DigiByteVersion; never downgrades a newer one), IPFS Desktop (at least
-        0.50.1 by -IpfsDesktopVersion; IPFS Desktop updates itself after that)
+        0.50.1 by -IpfsDesktopVersion, for all users, listed in Settings > Apps;
+        IPFS Desktop updates itself after that)
         and the latest DigiAsset for Windows release. On a fresh install it
         fast-syncs from the published snapshot when there is room for it. Then
         writes every config file, opens the local firewall, registers the logon
@@ -144,7 +145,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.49.0'
+$SCRIPT_VERSION = '2.50.0'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -203,7 +204,8 @@ $script:WalletPassphrase = $null
 # GUI apps. IPFS Desktop (Electron) installs per-user and registers its own
 # login auto-start; it exposes the same :5001 API the node uses.
 $IpfsDesktopRepo = 'ipfs/ipfs-desktop'
-$IpfsDesktopExe  = Join-Path $env:LOCALAPPDATA 'Programs\IPFS Desktop\IPFS Desktop.exe'
+$IpfsDesktopExe  = Join-Path $env:LOCALAPPDATA 'Programs\IPFS Desktop\IPFS Desktop.exe'   # per-user copy (setups before 2.50)
+$IpfsDesktopMachineExe = Join-Path $env:ProgramFiles 'IPFS Desktop\IPFS Desktop.exe'   # all-users copy (2.50+)
 
 # Ports we open on the LOCAL firewall (the router forward is 4001 only).
 $RpcPort        = 14022
@@ -1998,9 +2000,8 @@ function Get-IpfsDesktopAsset {
     return @{ url = "https://github.com/$IpfsDesktopRepo/releases/download/$tag/ipfs-desktop-setup-$v-win-x64.exe"; name = "ipfs-desktop-setup-$v-win-x64.exe"; ver = $v }
 }
 # Version of the installed IPFS Desktop ('' if unknown): the exe's file version
-# (electron-builder stamps the app version there), else its per-user uninstall entry.
-function Get-IpfsDesktopInstalledVersion {
-    $exe = Get-IpfsDesktopExe
+# (electron-builder stamps the app version there), else its uninstall entry.
+function Get-IpfsDesktopInstalledVersion([string]$exe = (Get-IpfsDesktopExe)) {
     if ($exe) {
         try {
             $vi = (Get-Item -LiteralPath $exe).VersionInfo
@@ -2010,12 +2011,42 @@ function Get-IpfsDesktopInstalledVersion {
             }
         } catch {}
     }
-    try {
-        $u = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-             Where-Object { $_.DisplayName -match '^IPFS Desktop' } | Select-Object -First 1
-        if ($u -and $u.DisplayVersion) { return [string]$u.DisplayVersion }
-    } catch {}
+    $u = @(Get-IpfsDesktopUninstallEntries) | Select-Object -First 1
+    if ($u -and $u.DisplayVersion) { return [string]$u.DisplayVersion }
     return ''
+}
+# IPFS Desktop's own Settings > Apps entries: the all-users one (HKLM) first, then
+# this user's per-user one (HKCU).
+function Get-IpfsDesktopUninstallEntries {
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        try { Get-ItemProperty $root -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^IPFS Desktop' -and $_.UninstallString } } catch {}
+    }
+}
+# Close IPFS Desktop so an installer can replace or remove its files: ask kubo to
+# shut down cleanly first (flushes its datastore), then close what is left.
+function Stop-IpfsDesktopForInstall {
+    if (-not (Test-ProcRunning 'IPFS Desktop') -and -not (Test-ProcRunning 'ipfs')) { return }
+    try { Invoke-RestMethod -Uri 'http://127.0.0.1:5001/api/v0/shutdown' -Method Post -TimeoutSec 15 | Out-Null } catch {}
+    for ($i = 0; $i -lt 30 -and (Get-Process 'ipfs' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+    Get-Process 'IPFS Desktop','ipfs' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+}
+# Remove this user's per-user copy (AppData\Local\Programs) - whole, or the pieces
+# an uninstall left - and its HKCU entry. The IPFS data (.ipfs) is not touched.
+function Remove-IpfsDesktopPerUser {
+    $dir = Split-Path $IpfsDesktopExe -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    $un = Join-Path $dir 'Uninstall IPFS Desktop.exe'
+    if (Test-Path -LiteralPath $un) {
+        # _?= keeps the NSIS uninstaller in place, so -Wait really waits for it.
+        try { Start-Process -FilePath $un -ArgumentList "/currentuser /S _?=$dir" -WindowStyle Hidden -Wait -ErrorAction Stop } catch {}
+    }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | Where-Object {
+        $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+        $p.DisplayName -match '^IPFS Desktop' -and "$($p.UninstallString)" -like "*$dir*"
+    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Log "  removed the per-user IPFS Desktop from $dir$(if (Test-Path -LiteralPath $dir) { ' (a few files in use go at the next restart)' })." 'OK'
 }
 # electron-builder publishes latest.yml next to the installer with its base64
 # SHA-512. Verify against it; a MISMATCH aborts, an unavailable latest.yml is a
@@ -2046,20 +2077,50 @@ function Test-IpfsDesktopInstaller($asset, $inst) {
 }
 # Installs IPFS Desktop, or upgrades an install older than -IpfsDesktopVersion.
 # Returns the version now installed.
+#
+# It goes in for ALL USERS (Program Files), like any installed program: its entry is
+# in Settings > Apps for everyone, so it can be removed on its own, and the SYSTEM
+# maintenance task can find and update it. Setups before 2.50 installed it per user
+# (AppData\Local\Programs), where test PCs never listed it in Settings > Apps; an
+# elevated run moves this user's per-user copy to Program Files.
 function Install-IpfsDesktop {
     $want = $IpfsDesktopVersion.TrimStart('v')
     $have = ''
-    # IPFS Desktop installs per user. Run as a user, a copy in ANOTHER profile is not
-    # this user's install - put one here. (SYSTEM can't install per-user, so it accepts any.)
-    $mine = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -or (Test-IpfsDesktopComplete $IpfsDesktopExe) -or (Test-ProcRunning 'IPFS Desktop')
-    if (-not (Test-ProcRunning 'IPFS Desktop') -and (Test-Path $IpfsDesktopExe) -and -not (Test-IpfsDesktopComplete $IpfsDesktopExe)) {
-        Log '  found pieces of an uninstalled IPFS Desktop (the program is gone) - installing it fresh.' 'WARN'
-    }
-    if ($mine -and (Test-IpfsDesktopInstalled)) {
-        $have = Get-IpfsDesktopInstalledVersion
-        if (-not $have) { Log '  IPFS Desktop already installed (version unknown - leaving it).' 'OK'; return 'installed' }
-        if (-not (Test-Newer $want $have)) { Log "  IPFS Desktop $have already installed." 'OK'; return $have }
+    $isSystem = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
+    $elevated = $isSystem -or (Test-Admin)
+    $userDir  = Split-Path $IpfsDesktopExe -Parent
+    $userCopy = (-not $isSystem) -and (Test-Path -LiteralPath $userDir)   # whole, or uninstall leftovers
+    $mode = '/allusers'
+    if (Test-IpfsDesktopComplete $IpfsDesktopMachineExe) {
+        $have = Get-IpfsDesktopInstalledVersion $IpfsDesktopMachineExe
+        $current = (-not $have) -or -not (Test-Newer $want $have)
+        if ($current -or -not $elevated) {
+            # Not elevated (the logon task): an all-users upgrade would pop up a UAC
+            # prompt - the elevated maintenance run does it instead.
+            if ($elevated -and $userCopy) {
+                # A second copy in AppData (or its leftovers): close it only if it is the one running.
+                if (Get-Process 'IPFS Desktop' -ErrorAction SilentlyContinue | Where-Object { "$($_.Path)" -like "$userDir\*" }) { Stop-IpfsDesktopForInstall }
+                Remove-IpfsDesktopPerUser
+            }
+            if (-not $have) { Log '  IPFS Desktop already installed (version unknown - leaving it).' 'OK'; return 'installed' }
+            Log "  IPFS Desktop $have already installed$(if (-not $current) { " (the maintenance run updates it to $want)" })." 'OK'
+            return $have
+        }
         Log "  IPFS Desktop $have is older than $want - upgrading..."
+    } elseif (-not $elevated -or $isSystem) {
+        # Can't move a per-user copy from here (the logon task is not elevated; SYSTEM
+        # can't reach a user's profile) - keep it working; the next setup run moves it.
+        $exe = Get-IpfsDesktopExe
+        if ($exe) {
+            $have = Get-IpfsDesktopInstalledVersion $exe
+            if (-not $have) { Log '  IPFS Desktop already installed (version unknown - leaving it).' 'OK'; return 'installed' }
+            if ($isSystem -or -not (Test-Newer $want $have) -or $exe -ne $IpfsDesktopExe) { Log "  IPFS Desktop $have already installed." 'OK'; return $have }
+            Log "  IPFS Desktop $have is older than $want - upgrading..."
+        }
+        if (-not $isSystem) { $mode = '/currentuser' }   # no admin rights: per user is all that can install here
+    } elseif ($userCopy) {
+        if (Test-IpfsDesktopComplete $IpfsDesktopExe) { $have = Get-IpfsDesktopInstalledVersion $IpfsDesktopExe; Log "  moving IPFS Desktop $have from this user's AppData to Program Files, so it is listed in Settings > Apps..." }
+        else { Log '  found pieces of an uninstalled IPFS Desktop (the program is gone) - installing it fresh.' 'WARN' }
     }
     $asset = Get-IpfsDesktopAsset
     $inst = Join-Path $Tmp $asset.name
@@ -2068,30 +2129,33 @@ function Install-IpfsDesktop {
         throw "could not download IPFS Desktop from $($asset.url)"
     }
     Test-IpfsDesktopInstaller $asset $inst
-    if ($have) {
-        # Close the running app so the installer can replace its files; the caller
-        # starts it again afterwards. Ask kubo to shut down cleanly first (flushes
-        # its datastore), then close IPFS Desktop and anything left over.
-        try { Invoke-RestMethod -Uri 'http://127.0.0.1:5001/api/v0/shutdown' -Method Post -TimeoutSec 15 | Out-Null } catch {}
-        for ($i = 0; $i -lt 30 -and (Get-Process 'ipfs' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
-        Get-Process 'IPFS Desktop','ipfs' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 3
-    }
-    Log "  installing IPFS Desktop $($asset.ver) silently (this can take a minute)..."
-    # electron-builder NSIS: /S = silent. It installs per-user, registers its own
-    # login auto-start, launches the app, and runs kubo internally on :5001.
-    # Run it via `start` in a SEPARATE console so the app it auto-launches doesn't
-    # dump its Electron logs into OUR installer window.
-    Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" /wait `"$inst`" /S" -WindowStyle Hidden -Wait
+    # Close the running app so the installer can replace its files; the caller
+    # starts it again afterwards.
+    Stop-IpfsDesktopForInstall
+    if ($mode -eq '/allusers' -and $userCopy) { Remove-IpfsDesktopPerUser }
+    Log "  installing IPFS Desktop $($asset.ver) $(if ($mode -eq '/allusers') { 'for all users' } else { 'for this user' }) silently (this can take a minute)..."
+    # electron-builder NSIS: /S = silent; /allusers = Program Files + an HKLM entry in
+    # Settings > Apps. It runs kubo internally on :5001. Run it via `start` in a
+    # SEPARATE console so the app it may launch doesn't dump its Electron logs into
+    # OUR installer window.
+    Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" /wait `"$inst`" $mode /S" -WindowStyle Hidden -Wait
     Start-Sleep -Seconds 3
-    if (Test-IpfsDesktopComplete $IpfsDesktopExe) { Log "  + IPFS Desktop $($asset.ver) -> $IpfsDesktopExe" 'OK' }
-    else { Log "  + IPFS Desktop $($asset.ver) installed (tray icon appears at login)." 'OK' }
+    # Run as SYSTEM (maintenance), an app the installer launched would be SYSTEM's,
+    # with SYSTEM's IPFS repo, in no one's desktop. The user's logon launcher starts the real one.
+    if ($isSystem) { Get-Process 'IPFS Desktop', 'ipfs' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq 0 } | Stop-Process -Force -ErrorAction SilentlyContinue }
+    $exe = if ($mode -eq '/allusers') { $IpfsDesktopMachineExe } else { $IpfsDesktopExe }
+    if (Test-IpfsDesktopComplete $exe) { Log "  + IPFS Desktop $($asset.ver) -> $exe" 'OK' }
+    else { Log "  IPFS Desktop $($asset.ver): the installer finished but $exe is not complete." 'WARN' }
+    if ($mode -eq '/allusers') {
+        if (@(Get-IpfsDesktopUninstallEntries | Where-Object { "$($_.UninstallString)" -like "*$(Split-Path $exe -Parent)*" }).Count) { Log "  listed in Settings > Apps as 'IPFS Desktop' (remove it from there on its own if you want)." 'OK' }
+        else { Log '  IPFS Desktop did not add itself to Settings > Apps.' 'WARN' }
+    }
     return $asset.ver
 }
 function Start-IpfsDesktop {
     if (Test-ExternalKuboMode) { return $false }   # the PC's own kubo is used instead
-    # This user's copy, else one installed in another profile (the detection that
-    # said "already installed" accepts either, so the launch must too).
+    # The all-users copy, else this user's, else one in another profile (the detection
+    # that said "already installed" accepts any, so the launch must too).
     $exe = Get-IpfsDesktopExe
     if (-not $exe) { return $false }
     # Launch detached (separate console) so its logs don't spam our window.
@@ -2118,10 +2182,11 @@ function Start-IpfsDesktopAndWait([int]$timeoutSec = 300) {
     }
     return (Test-IpfsUp)
 }
-# IPFS Desktop is a PER-USER install. The SYSTEM maintenance task's $env:LOCALAPPDATA
-# points at SYSTEM's own profile, so $IpfsDesktopExe (built from it) can't see the
-# user's copy. Search every user profile, and treat a running process as installed.
+# The all-users copy in Program Files first. Setups before 2.50 installed it PER USER,
+# and the SYSTEM maintenance task's $env:LOCALAPPDATA points at SYSTEM's own profile,
+# so $IpfsDesktopExe (built from it) can't see that copy - search every user profile.
 function Get-IpfsDesktopExe {
+    if (Test-IpfsDesktopComplete $IpfsDesktopMachineExe) { return $IpfsDesktopMachineExe }
     if (Test-IpfsDesktopComplete $IpfsDesktopExe) { return $IpfsDesktopExe }
     try {
         $hit = Get-ChildItem 'C:\Users\*\AppData\Local\Programs\IPFS Desktop\IPFS Desktop.exe' -ErrorAction SilentlyContinue |
@@ -2145,6 +2210,12 @@ function Test-IpfsDesktopComplete([string]$exe) {
 function Test-IpfsDesktopInstalled {
     if (Test-ProcRunning 'IPFS Desktop') { return $true }
     return [bool](Get-IpfsDesktopExe)
+}
+# Uninstalled on purpose (Settings > Apps): no working copy AND no uninstall entry
+# left. A copy that broke or went missing still has its entry, and is repaired.
+function Test-IpfsDesktopRemoved {
+    if (Test-IpfsDesktopInstalled) { return $false }
+    return (@(Get-IpfsDesktopUninstallEntries).Count -eq 0)
 }
 
 # Asked once per run: the self-update, five node tools and the binary update all
@@ -3975,6 +4046,10 @@ function Invoke-Install {
     else { Write-Host "  [WARN] Wallet backup      - not made yet: Start > DigiAsset for Windows > Back up wallet" -ForegroundColor Yellow }
     if (Test-UninstallEntry) { Write-Host "  [OK]   Programs and Features - 'DigiAsset Node for Windows' (uninstall + settings in the Start menu)" -ForegroundColor Green }
     else { Write-Host '  [WARN] Programs and Features - entry missing (re-run the installer)' -ForegroundColor Yellow }
+    if (-not (Test-ExternalKuboMode)) {
+        if (Test-IpfsDesktopComplete $IpfsDesktopMachineExe) { Write-Host "  [OK]   Programs and Features - 'IPFS Desktop' (all users; can be removed on its own)" -ForegroundColor Green }
+        elseif (Test-IpfsDesktopInstalled) { Write-Host '  [WARN] Programs and Features - IPFS Desktop is a per-user copy (re-run the installer to list it)' -ForegroundColor Yellow }
+    }
     Write-Host ''
     Write-Host 'Re-check any time:  powershell -ExecutionPolicy Bypass -File ' -ForegroundColor Gray -NoNewline
     Write-Host "$DigiAssetDir\monitor-node.ps1" -ForegroundColor Green
@@ -4305,7 +4380,8 @@ function Invoke-Uninstall {
         return
     }
     $removeData = Ask "1) Also delete the node's settings and database? (config.cfg holds this node's pool identity and payout address; kept, a reinstall picks up where it left off)" $false
-    $ipfsEntry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^IPFS Desktop' } | Select-Object -First 1
+    $ipfsEntries = @(Get-IpfsDesktopUninstallEntries)
+    $ipfsEntry = $ipfsEntries | Select-Object -First 1
     $removeIpfs = $false
     if ($ipfsEntry -or (Get-IpfsDesktopExe)) { $removeIpfs = Ask '2) Also uninstall IPFS Desktop? (the files it hosts stay in your user folder, .ipfs)' $true }
     $dgbEntry = @(foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
@@ -4359,16 +4435,22 @@ function Invoke-Uninstall {
 
     # 5. IPFS Desktop -------------------------------------------------------------
     if ($removeIpfs) {
-        $cmd = if ($ipfsEntry.QuietUninstallString) { "$($ipfsEntry.QuietUninstallString)" } elseif ($ipfsEntry.UninstallString) { "$($ipfsEntry.UninstallString) /S" } else { '' }
-        if ($cmd) {
-            Log '  uninstalling IPFS Desktop...'
+        # The all-users copy (2.50+) and/or this user's copy (older setups).
+        $exes = @($IpfsDesktopMachineExe, $IpfsDesktopExe)
+        foreach ($e in $ipfsEntries) {
+            $cmd = if ($e.QuietUninstallString) { "$($e.QuietUninstallString)" } else { "$($e.UninstallString) /S" }
+            Log "  uninstalling $($e.DisplayName)..."
             Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$cmd`"" -WindowStyle Hidden -Wait
-            for ($i = 0; $i -lt 30 -and (Test-Path $IpfsDesktopExe); $i++) { Start-Sleep -Seconds 2 }
         }
+        for ($i = 0; $i -lt 30 -and @($exes | Where-Object { Test-Path -LiteralPath $_ }).Count; $i++) { Start-Sleep -Seconds 2 }
         # Its uninstaller can leave the exe and a few files behind; nothing can run them.
-        $dir = Split-Path $IpfsDesktopExe -Parent
-        if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
-        Log "  IPFS Desktop $(if (Test-Path $dir) { 'uninstalled (some files are still in use - they go at the next restart)' } else { 'uninstalled' })." 'OK'
+        $left = $false
+        foreach ($e in $exes) {
+            $dir = Split-Path $e -Parent
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $dir) { $left = $true }
+        }
+        Log "  IPFS Desktop $(if ($left) { 'uninstalled (some files are still in use - they go at the next restart)' } else { 'uninstalled' })." 'OK'
     }
 
     # 6. DigiByte Core (program only) ---------------------------------------------
@@ -4500,7 +4582,7 @@ function Confirm-DependencyApps {
         Log 'launch-node: DigiByte is running headless (after an update) - switching to the wallet window.'
         Start-DigiByteWallet | Out-Null
     }
-    if (-not (Test-ProcRunning 'IPFS Desktop')) {
+    if (-not (Test-ProcRunning 'IPFS Desktop') -and -not (Test-ExternalKuboMode) -and (Get-IpfsDesktopExe)) {
         Log 'launch-node: IPFS Desktop is not running - starting it.' 'WARN'
         Start-IpfsDesktop | Out-Null
     }
@@ -4514,10 +4596,13 @@ function Invoke-LaunchNode {
 
     # This task runs AS THE USER, so per-user paths + installs land in the right
     # profile. Ensure IPFS Desktop is installed and at least -IpfsDesktopVersion
-    # (repairs a genuine loss and upgrades an old copy correctly, unlike the SYSTEM
-    # maintenance task), then start it. A current install is a no-op here.
-    if (-not (Test-IpfsDesktopInstalled)) { Log 'launch-node: IPFS Desktop not installed - installing now...' 'WARN' }
-    if (-not (Test-ExternalKuboMode)) {
+    # (repairs a genuine loss and upgrades an old per-user copy), then start it. A
+    # current install is a no-op here. One the user uninstalled from Settings > Apps
+    # stays uninstalled - that was their choice; setup puts it back if they re-run it.
+    if (Test-ExternalKuboMode) { }
+    elseif (Test-IpfsDesktopRemoved) { Log 'launch-node: IPFS Desktop was uninstalled from Settings > Apps - not putting it back (re-run setup to reinstall it). The node cannot serve DigiAsset files without it.' 'WARN' }
+    else {
+        if (-not (Test-IpfsDesktopInstalled)) { Log 'launch-node: IPFS Desktop not installed - installing now...' 'WARN' }
         try { Install-IpfsDesktop | Out-Null } catch { Log "launch-node: IPFS Desktop install/upgrade failed: $($_.Exception.Message)" 'WARN' }
     }
     # Again before launching, to catch a rule lost to an IPFS Desktop auto-update.
@@ -4738,13 +4823,21 @@ function Invoke-Service {
         }
     } catch { $problems += "DigiAsset update failed: $($_.Exception.Message)"; Log $problems[-1] 'ERROR' }
 
-    # IPFS Desktop self-updates (Electron autoupdater). It's a PER-USER install, so
-    # a running process or a copy in ANY user profile counts as present. This SYSTEM
-    # task must NOT reinstall from its own (SYSTEM) profile path - that churns a
-    # useless reinstall every cycle. Genuine repair happens in the user's logon
-    # launcher (Invoke-LaunchNode), which runs in the correct profile.
-    if (Test-IpfsDesktopInstalled) { Log 'IPFS Desktop present.' 'OK' }
-    else { Log 'IPFS Desktop not found in any user profile - will be restored at next logon.' 'WARN' }
+    # IPFS Desktop self-updates (Electron autoupdater). An all-users copy (2.50+) older
+    # than -IpfsDesktopVersion is raised here. A per-user copy (older setups) counts as
+    # present from any profile; this SYSTEM task must NOT install one from its own
+    # profile path - the user's logon launcher and the next setup run handle those.
+    if (Test-IpfsDesktopComplete $IpfsDesktopMachineExe) {
+        $have = Get-IpfsDesktopInstalledVersion $IpfsDesktopMachineExe
+        if ($have -and (Test-Newer $IpfsDesktopVersion $have) -and -not (Test-ExternalKuboMode)) {
+            Log "IPFS Desktop update: $have -> $($IpfsDesktopVersion.TrimStart('v'))" 'STEP'
+            Set-SupervisorPause 'maintenance: updating IPFS Desktop'
+            try { Install-IpfsDesktop | Out-Null } catch { $problems += "IPFS Desktop update failed: $($_.Exception.Message)"; Log $problems[-1] 'ERROR' } finally { Clear-SupervisorPause }
+        } else { Log "IPFS Desktop $have present (all users)." 'OK' }
+    }
+    elseif (Test-IpfsDesktopInstalled) { Log 'IPFS Desktop present (per-user copy - the next setup run moves it to Program Files).' 'OK' }
+    elseif (Test-IpfsDesktopRemoved) { Log 'IPFS Desktop was uninstalled from Settings > Apps - not putting it back. The node needs it to serve DigiAsset files; re-run setup to reinstall it.' 'WARN' }
+    else { Log 'IPFS Desktop not found - will be restored at next logon.' 'WARN' }
 
     # --- 4. Reinstall missing binaries (the GUI apps relaunch at next login) -
     if (-not (Test-Path (Get-Digibyted))) {

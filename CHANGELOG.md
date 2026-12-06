@@ -20,6 +20,23 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased — IPFS Desktop in Settings > Apps (setup 2.50.0)
+
+- **IPFS Desktop is installed for all users** (Program Files, `/allusers`), so it has
+  its own entry in Settings > Apps / Programs and Features and can be removed on its
+  own. The per-user install used before never showed up there on the test PCs.
+- **Existing nodes move over on the next setup run**: this user's per-user copy (or the
+  pieces an uninstall left) is removed quietly and the all-users copy installed. The
+  IPFS data in `.ipfs` is not touched.
+- **A removal from Settings > Apps sticks.** With no copy and no entry left, the logon
+  task and the maintenance run log a warning instead of reinstalling it. A copy that
+  broke but still has its entry is repaired as before.
+- The maintenance run (SYSTEM) now raises an all-users copy older than
+  `-IpfsDesktopVersion`; the unelevated logon task never starts an all-users install
+  (it would need a UAC prompt) and only installs per user when nothing is there.
+- Uninstall removes both the all-users and any per-user copy. The status block shows
+  an IPFS Desktop row for Settings > Apps.
+
 ## Unreleased — installs like a Windows program: uninstall, settings, wallet setup (setup 2.49.0, install-digibyte 1.15.0)
 
 - **Listed in Programs and Features, with a working Uninstall.** The full install adds

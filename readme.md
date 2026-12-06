@@ -39,7 +39,10 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
 - **Uninstall:** Settings > Apps (or Programs and Features) > **DigiAsset Node for
   Windows**. The DigiByte wallet and blockchain are always kept; it asks whether to
   keep the node's settings (pool identity + payout address) and whether to remove IPFS
-  Desktop and DigiByte Core too.
+  Desktop and DigiByte Core too. IPFS Desktop is installed for all users and has its
+  own Settings > Apps entry, so it can also be removed on its own; the node then
+  leaves it uninstalled (re-run setup to put it back - the node needs it to serve
+  DigiAsset files).
 - Another node behind the same router already uses 4001? Add `-IpfsPort 4002
   -DigiBytePort 12025` (any free ports) to the end of the line, and forward those instead.
 
