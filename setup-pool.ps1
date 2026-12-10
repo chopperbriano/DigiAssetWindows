@@ -10,7 +10,9 @@
       2. Downloads DigiAssetPoolServer.exe into C:\DigiAssetWindows.
       3. Writes pool.cfg (reusing the DigiByte RPC creds), payouts OFF by default.
       4. Stands up the Caddy HTTPS website for your domain.
-      5. Installs start/backup helpers and an auto-start-at-logon task.
+      5. Installs start/backup helpers and the pool watchdog (pool-autostart.ps1):
+         after every sign-in it starts DigiByte -> IPFS -> node -> pool -> website
+         in order and keeps the pool running.
       6. Starts the stack.
 
     Node data lives in C:\DigiAssetWindows; DigiByte lives in C:\DigiByte.
@@ -38,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 $PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
 $PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$SCRIPT_VERSION = '1.2.0'
+$SCRIPT_VERSION = '1.3.0'
 $Repo = 'https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master'
 $Rel  = 'https://github.com/chopperbriano/DigiAssetWindows/releases/latest/download'
 
@@ -190,19 +192,17 @@ if ($Domain) {
 
 # --- 5. Operational helpers + auto-start -----------------------------------
 Step 5 'Start/backup helpers + auto-start at logon'
-foreach ($f in 'start-digistamp.ps1','backup-digistamp.ps1') {
+foreach ($f in 'start-digistamp.ps1','backup-digistamp.ps1','pool-autostart.ps1') {
     try { Get-File "$Repo/pool/deploy/$f" (Join-Path $Root $f); Say "  + $f" 'Green' } catch { Say "  (could not fetch $f)" 'Yellow' }
 }
 $startPs = Join-Path $Root 'start-digistamp.ps1'
-try {
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$startPs`" -Root `"$Root`""
-    $t = New-ScheduledTaskTrigger -AtLogOn
-    $u = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-    Register-ScheduledTask -TaskName 'DigiStampPool' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
-    Say '  auto-start task "DigiStampPool" registered (runs start-digistamp at logon).' 'Green'
-} catch { Say "  could not register auto-start task: $($_.Exception.Message)" 'Yellow' }
+# The "DigiStampPool" watchdog: after every sign-in it starts the pool once DigiByte,
+# IPFS and the node are up (however long DigiByte takes), keeps it and the website up,
+# and checks auto-login. It asks before each change.
+$autoPs = Join-Path $Root 'pool-autostart.ps1'
+if (Test-Path $autoPs) {
+    try { & $autoPs -Root $Root } catch { Say "  pool-autostart reported: $($_.Exception.Message)" 'Yellow' }
+} else { Say '  could not set up auto-start - run pool\deploy\pool-autostart.ps1 later.' 'Yellow' }
 
 # --- 6. Start now ----------------------------------------------------------
 Step 6 'Starting the pool stack'

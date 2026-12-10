@@ -7,7 +7,8 @@
 .DESCRIPTION
     Run this on the pool machine. It:
       1. downloads the current deploy scripts (start-digistamp, verify-pool-stack,
-         setup-caddy, backup-digistamp) and update-binaries.ps1 from master,
+         setup-caddy, backup-digistamp, pool-autostart) and update-binaries.ps1
+         from master (and says so if the auto-start watchdog is not installed),
       2. runs update-binaries.ps1 -Force -IncludePool to swap in the latest
          DigiAssetWindows.exe + DigiAssetPoolServer.exe (+ cli) from the release, and
       3. runs start-digistamp.ps1 to bring the stack up and heal the website
@@ -80,6 +81,16 @@ Get-Raw 'pool/deploy/Caddyfile'             (Join-Path $deploy 'Caddyfile')
 # live refresh below the next time it runs.
 Get-Raw 'pool/deploy/site/index.html'       (Join-Path $deploy 'site\index.html')
 Get-Raw 'pool/deploy/backup-digistamp.ps1'  (Join-Path $deploy 'backup-digistamp.ps1')
+Get-Raw 'pool/deploy/pool-autostart.ps1'    (Join-Path $deploy 'pool-autostart.ps1')
+# The watchdog task runs <Root>\pool-autostart.ps1; keep that copy current too (the
+# running watchdog picks the new one up at the next sign-in).
+$autoTask = Get-ScheduledTask -TaskName 'DigiStampPool' -ErrorAction SilentlyContinue
+if ($autoTask -and "$($autoTask.Actions[0].Arguments)" -match 'pool-autostart') {
+    Get-Raw 'pool/deploy/pool-autostart.ps1' (Join-Path $Root 'pool-autostart.ps1')
+} else {
+    Say "  NOTE: this pool does not have the auto-start watchdog yet, so a reboot can leave it down." 'Yellow'
+    Say "  Install it (asks before each change):  powershell -ExecutionPolicy Bypass -File `"$deploy\pool-autostart.ps1`"" 'Yellow'
+}
 
 # Caddyfile DRIFT CHECK.
 #

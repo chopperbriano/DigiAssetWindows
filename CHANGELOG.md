@@ -20,6 +20,20 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased — pool comes back by itself after a reboot (pool-autostart 1.0.0, setup-pool 1.3.0)
+
+- **New `pool/deploy/pool-autostart.ps1`.** It checks Windows auto-login, offering to
+  open Sysinternals Autologon, and checks the node's and website's start-up tasks. It
+  then installs a `DigiStampPool` watchdog that, after every sign-in, starts DigiByte,
+  IPFS, the node, the pool server and the website in order. It keeps the pool server
+  and the website running, checking every 30 s. `-Mode Status` shows boot time against
+  sign-in time and what is up.
+- **Fixes a 4-hour outage after a reboot.** The old `DigiStampPool` task ran
+  `start-digistamp.ps1`, which gave DigiByte 5 minutes to answer and then quit without
+  starting the pool. The watchdog waits for DigiByte for as long as it takes.
+- `setup-pool.ps1` installs the watchdog instead of the old task. `update-pool.ps1`
+  keeps it current, and says so when a pool does not have it yet.
+
 ## Unreleased — IPFS Desktop in Settings > Apps (setup 2.50.0)
 
 - **IPFS Desktop is installed for all users** (Program Files, `/allusers`), so it has

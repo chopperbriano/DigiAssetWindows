@@ -177,7 +177,46 @@ refreshes the **live landing page** into `<CaddyDir>\site\index.html` (default
 runs `start-digistamp.ps1`. `-NoStart` updates files only; `-CaddyDir` points at
 a non-default Caddy folder.
 
-### `start-digistamp.ps1` — start everything after a reboot
+### `pool-autostart.ps1` — come back by itself after every reboot
+
+Run once on the pool box (an Administrator PowerShell; it asks before each change):
+
+```powershell
+iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/pool/deploy/pool-autostart.ps1 -OutFile "$env:TEMP\pool-autostart.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\pool-autostart.ps1"
+```
+
+- **Checks Windows auto-login** and offers to open Microsoft's Sysinternals
+  Autologon. DigiByte Core, IPFS Desktop, the node and the pool are desktop apps
+  that start when the pool's user signs in. Without auto-login, a reboot
+  (Windows Update does them by itself) leaves the pool down until someone signs in.
+- **Checks the start-up tasks** for DigiByte, IPFS and the node (`DigiStampWallet`,
+  `DigiStampNode`, from `setup-digiasset.ps1`) and for the website
+  (`DigiStampCaddy`, from `setup-caddy.ps1`), and enables any that are disabled.
+- **Installs the `DigiStampPool` watchdog**, replacing the old logon task that ran
+  `start-digistamp.ps1`. That task gave DigiByte 5 minutes to answer and then quit
+  without starting the pool, but a wallet verifying its blocks after a reboot can
+  take longer. After every sign-in, the watchdog:
+  1. waits, however long it takes, for DigiByte's RPC;
+  2. waits for IPFS and the node, up to 10 minutes after DigiByte answers;
+  3. starts `DigiAssetPoolServer.exe` in its own window;
+  4. checks that the website (Caddy on 443) is listening and restarts it if not;
+  5. keeps checking every 30 s, restarting a pool server that exits and the
+     website if it stops listening.
+
+  If the node's own start-up task didn't run, the watchdog starts it once. It
+  stands aside while an update holds `supervisor.pause`, and backs off if the
+  pool server crashes 5 times in 30 minutes.
+
+Check it at any time, and especially after a reboot. The status shows when the
+box booted versus when someone signed in, and whether each piece is up:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\pool-autostart.ps1 -Mode Status
+```
+
+Log: `C:\DigiAssetWindows\logs\pool-autostart.log`.
+
+### `start-digistamp.ps1` — start everything by hand
 
 You start the **DigiByte Core Windows client (wallet) yourself**. Then run:
 
@@ -204,20 +243,10 @@ Copies the small, precious data (`pool.db` ledger/registrations, `config.cfg`,
 DigiByte wallet via the `backupwallet` RPC, and keeps the newest 7 (`-Keep N`).
 The big re-syncable `chain.db` is excluded unless you pass `-IncludeChain`.
 
-**Best run while the apps are stopped** (SQLite snapshot is cleanest then) — so
-the natural pattern is: **on boot, back up first, then start.** Register a
-"backup then start" at logon with Task Scheduler:
-
-```powershell
-$backup = 'powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\backup-digistamp.ps1'
-$start  = 'powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\start-digistamp.ps1'
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-Command `"& {$backup; $start}`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-Register-ScheduledTask -TaskName DigiStampBoot -Action $action -Trigger $trigger -RunLevel Highest -Force
-```
-
-(You still launch the DigiByte Core wallet manually; `start-digistamp.ps1` waits
-for it, so ordering is fine either way.)
+**Best run while the apps are stopped** (SQLite snapshot is cleanest then). Starting
+after a reboot is the `pool-autostart.ps1` watchdog's job (above). An older
+"backup then start" logon task (`DigiStampBoot`) still works beside it, because
+`start-digistamp.ps1` skips anything already running.
 
 ## Adapting to Linux
 
