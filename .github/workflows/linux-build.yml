@@ -40,8 +40,15 @@ jobs:
         working-directory: build-linux
         run: ./Unit_Tests_run
 
-      - name: CLI starts
-        run: ./build-linux/digiasset_core-cli --help || true
+      # No node is running here, so the CLI must say so. That exercises the real
+      # libcurl error path, which Windows replaces with its WinHTTP stand-in: a
+      # wrong CURLcode mapping would print a generic error instead.
+      - name: CLI reports an offline node
+        working-directory: build-linux
+        run: |
+          out="$(./digiasset_core-cli getblockcount)"
+          echo "$out"
+          echo "$out" | grep -q "RPC Service is down"
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
