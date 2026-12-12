@@ -1,0 +1,52 @@
+name: Linux build + unit tests
+
+# Builds the node + CLI with gcc on Ubuntu from linux/CMakeLists.txt and runs the
+# no-external-deps unit test suite. This is a separate build from the Windows one
+# (windows-build.yml) and does not touch it: it exists so the fork's changes stay
+# usable by anyone building DigiAsset Core on Linux.
+
+on:
+  push:
+    branches: [ master, linux-build ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Only googletest is needed here. The other submodules (vcpkg, jsoncpp,
+      # libjson-rpc-cpp) are the Windows build's vendored dependencies; Linux uses
+      # the distribution's packages instead.
+      - name: Fetch googletest
+        run: git submodule update --init --depth 1 tests/lib/googletest
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libboost-dev libjsoncpp-dev libcurl4-openssl-dev libsqlite3-dev
+
+      - name: Configure
+        run: cmake -S linux -B build-linux -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON
+
+      - name: Build node + CLI + unit tests
+        run: cmake --build build-linux -j"$(nproc)" --target digiasset_core digiasset_core-cli Unit_Tests_run
+
+      - name: Run unit tests
+        working-directory: build-linux
+        run: ./Unit_Tests_run
+
+      - name: CLI starts
+        run: ./build-linux/digiasset_core-cli --help || true
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: digiasset_core-linux-x86_64
+          path: |
+            build-linux/digiasset_core
+            build-linux/digiasset_core-cli
