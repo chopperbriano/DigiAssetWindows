@@ -113,8 +113,18 @@ void HttpClient::SendRPCMessage(const std::string &message, std::string &result)
     //this build links the WinHTTP curl stub (src/curl/curl.h), whose CURLcode numbering
     //differs from real libcurl (7 = connect failed, 28 = timeout there; 6 and 22 here),
     //so compare names, not numbers - "libcurl error: 22" read like an HTTP error
-    if (res == CURLE_COULDNT_CONNECT)
-      str << " -> Could not connect to " << this->url;
+    if (res == CURLE_COULDNT_CONNECT) {
+      //the url is http://user:password@host:port/ - name the host, never the credentials:
+      //this text is returned to RPC callers and can end up in logs
+      std::string where = this->url;
+      size_t scheme = where.find("://");
+      size_t start = (scheme == std::string::npos) ? 0 : scheme + 3;
+      size_t at = where.find('@', start);
+      size_t pathStart = where.find('/', start);
+      if (at != std::string::npos && (pathStart == std::string::npos || at < pathStart))
+        where.erase(start, at + 1 - start);
+      str << " -> Could not connect to " << where;
+    }
     else if (res == CURLE_OPERATION_TIMEDOUT)
       str << " -> Operation timed out";
     throw JsonRpcException(Errors::ERROR_CLIENT_CONNECTOR, str.str());
