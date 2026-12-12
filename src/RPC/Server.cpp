@@ -157,12 +157,24 @@ namespace RPC {
 
             // Bind LOOPBACK by default (the documented localhost-only design).
             // This RPC forwards wallet money-movement calls to Core, so it must
-            // not be LAN/internet-reachable. rpcbind can override; a bad value
+            // not be LAN/internet-reachable. rpcassetbind can override; a bad value
             // falls back to 127.0.0.1. (audit MUST-FIX #7)
-            std::string bindAddr = config.getString("rpcbind", "127.0.0.1");
+            //
+            // NOT rpcbind: that is DigiByte Core's address, the host this node CONNECTS
+            // to (DigiByteCore.cpp). Reading it here meant a node pointed at a Core on
+            // another machine tried to listen on that machine's address - failing to
+            // start its RPC, or, with a LAN address of this PC, listening on the LAN
+            // with Core's own credentials.
+            std::string bindAddr = config.getString("rpcassetbind", "127.0.0.1");
             boost::system::error_code bindEc;
             boost::asio::ip::address bindIp = boost::asio::ip::make_address(bindAddr, bindEc);
             if (bindEc) bindIp = boost::asio::ip::make_address("127.0.0.1");
+            if (!bindIp.is_loopback()) {
+                log->addMessage("RPC server is listening on " + bindIp.to_string() +
+                                        " (rpcassetbind), not just this PC. Anyone who can reach it and has the"
+                                        " RPC password can move this wallet's funds.",
+                                Log::WARNING);
+            }
             tcp::endpoint endpoint(bindIp, _port);
             // Play-by-play trace of the acceptor setup. These were INFO while we
             // were diagnosing the boost::asio stub silently no-op'ing socket ops;

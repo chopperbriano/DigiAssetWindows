@@ -25,6 +25,7 @@ project(digiasset_core_linux C CXX)
 
 option(BUILD_CLI  "Build the CLI" ON)
 option(BUILD_TEST "Build the unit tests (needs the googletest submodule)" OFF)
+option(SANITIZE   "Build with AddressSanitizer + UndefinedBehaviorSanitizer (memory-error checking)" OFF)
 
 get_filename_component(REPO "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(SRC "${REPO}/src")
@@ -40,6 +41,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-char8_t> -Wall)
+
+# Memory-error checking: out-of-bounds access, use-after-free, leaks and undefined
+# behaviour (signed overflow, bad shifts, misaligned loads) abort with a report
+# instead of passing silently. For test runs only; much slower, never ship it.
+if(SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 find_package(Threads REQUIRED)
 find_package(Boost CONFIG REQUIRED)     # header-only use: asio + beast
@@ -164,10 +173,14 @@ if(BUILD_TEST)
     add_subdirectory("${REPO}/tests/lib/googletest" googletest EXCLUDE_FROM_ALL)
 
     # Read the list from tests/CMakeLists.txt so the two builds run the same suite.
+    # Comments go first: one containing ")" would otherwise end the match early and silently
+    # drop every test file listed after it.
     file(READ "${REPO}/tests/CMakeLists.txt" _tests)
+    string(REGEX REPLACE "#[^\n]*" "" _tests "${_tests}")
     string(REGEX MATCH "set\\(UNIT_TESTS([^)]*)\\)" _m "${_tests}")
-    string(REGEX REPLACE "#[^\n]*" "" _list "${CMAKE_MATCH_1}")
-    string(REGEX MATCHALL "[A-Za-z0-9_]+\\.cpp" _list "${_list}")
+    string(REGEX MATCHALL "[A-Za-z0-9_]+\\.cpp" _list "${CMAKE_MATCH_1}")
+    list(LENGTH _list _n)
+    message(STATUS "Unit test files: ${_n}")
     set(UNIT_TEST_SOURCES "")
     foreach(_t ${_list})
         list(APPEND UNIT_TEST_SOURCES "${REPO}/tests/${_t}")

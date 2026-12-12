@@ -8,7 +8,7 @@ name: Linux build + unit tests
 on:
   push:
     # chopperbriano-tweaks: this tree published to the DigiAsset_Core fork for Linux users
-    branches: [ master, linux-build, chopperbriano-tweaks ]
+    branches: [ master, linux-build, chopperbriano-tweaks, audit-sanitizers ]
   pull_request:
   workflow_dispatch:
 
@@ -63,3 +63,42 @@ jobs:
           path: |
             build-linux/digiasset_core
             build-linux/digiasset_core-cli
+
+  # The same unit tests, built with AddressSanitizer + UndefinedBehaviorSanitizer.
+  # A buffer overrun, use-after-free, leak or undefined behaviour anywhere the tests
+  # reach fails this job with a stack trace, instead of passing silently as it can
+  # in a normal build.
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch googletest
+        run: git submodule update --init --depth 1 tests/lib/googletest
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libboost-dev libjsoncpp-dev libcurl4-openssl-dev libsqlite3-dev
+
+      - name: Configure (ASan + UBSan)
+        run: cmake -S linux -B build-asan -DCMAKE_BUILD_TYPE=Debug -DBUILD_TEST=ON -DSANITIZE=ON
+
+      - name: Build unit tests
+        run: cmake --build build-asan -j"$(nproc)" --target Unit_Tests_run digiasset_core-cli
+
+      - name: Run unit tests under the sanitizers
+        working-directory: build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./Unit_Tests_run
+
+      - name: CLI under the sanitizers
+        working-directory: build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./digiasset_core-cli getblockcount | grep -q "RPC Service is down"

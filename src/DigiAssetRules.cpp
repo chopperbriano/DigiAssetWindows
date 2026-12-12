@@ -204,8 +204,13 @@ void DigiAssetRules::decodeRoyaltyUnits(const getrawtransaction_t& txData, BitIO
 void DigiAssetRules::decodeRoyalties(const getrawtransaction_t& txData, BitIO& dataStream) {
     unsigned int start = dataStream.getFixedPrecision();
     unsigned int length = dataStream.getFixedPrecision();
-    if (start+length>txData.vout.size()) throw out_of_range("start plus length greater then total");
+    //64 bit sum: start + length can wrap an unsigned int and slip past the bound
+    if ((uint64_t) start + length > txData.vout.size()) throw out_of_range("start plus length greater then total");
     for (unsigned int outputNum = start; outputNum < start + length; outputNum++) {
+        //An OP_RETURN or nonstandard output has no address.  addresses[0] on it is undefined
+        //behaviour that no catch can stop - the node crashed on this block on every restart.  The
+        //approval, vote and units rules already refused it the same way (an invalid issuance).
+        if (txData.vout[outputNum].scriptPubKey.addresses.empty()) throw out_of_range("royalty output has no address");
         Royalty r;
         r.address = txData.vout[outputNum].scriptPubKey.addresses[0];
         r.amount = txData.vout[outputNum].valueS;
