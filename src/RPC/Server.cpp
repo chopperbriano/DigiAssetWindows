@@ -42,6 +42,9 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 
 
@@ -112,6 +115,29 @@ namespace RPC {
     private:
         tcp::socket& socket;
     };
+
+    /**
+     * Waits until the socket can be read(or written), or throws once the deadline has passed.
+     * SO_RCVTIMEO/SO_SNDTIMEO are no substitute: asio's blocking read and write on Linux just
+     * wait again when they expire, so a client that sends nothing would still hold the thread.
+     */
+    static void waitForSocket(tcp::socket& socket, bool forWrite, std::chrono::steady_clock::time_point deadline,
+                              const char* whyTimedOut) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) throw DigiByteException(HTTP_BAD_REQUEST, whyTimedOut);
+#ifdef _WIN32
+        WSAPOLLFD p{};
+        p.fd = socket.native_handle();
+        p.events = forWrite ? POLLWRNORM : POLLRDNORM;
+        int ready = WSAPoll(&p, 1, static_cast<INT>(left));
+#else
+        pollfd p{};
+        p.fd = socket.native_handle();
+        p.events = forWrite ? POLLOUT : POLLIN;
+        int ready = ::poll(&p, 1, static_cast<int>(left));
+#endif
+        if (ready <= 0) throw DigiByteException(HTTP_BAD_REQUEST, whyTimedOut);
+    }
 
     /*
     ███████╗███████╗████████╗██╗   ██╗██████╗
@@ -432,13 +458,9 @@ namespace RPC {
      * @return the parsed JSON-RPC request document
      */
     Value Server::parseRequest(tcp::socket& socket) {
-        // Bound how long any single read may block, so a slowloris client that
-        // opens a socket and dribbles bytes (or none) can't park this worker
-        // thread forever. On timeout read_some throws and the connection is
-        // dropped by the caller's catch. (audit low)
-        // Also set a SEND timeout: a client that sends a valid request but never
-        // reads the reply would otherwise pin this worker thread forever in the
-        // blocking write (N such clients = the whole RPC wedged). (B-NET3)
+        // Socket timeouts as a backstop only: on Linux asio's blocking read and write
+        // ignore them (they just wait again), so the deadlines below are enforced by
+        // waitForSocket before every read and in sendResponse.
 #ifdef _WIN32
         DWORD sockTimeout = 10000; // ms
         setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&sockTimeout), sizeof(sockTimeout));
@@ -465,11 +487,16 @@ namespace RPC {
         //RPC answering anyone, the operator scripts' clean shutdown included.  Bound the whole
         //request instead: headers within 10 s, the body within 60 s.
         const auto requestStart = std::chrono::steady_clock::now();
-        auto overDeadline = [&](int seconds) {
-            return std::chrono::steady_clock::now() - requestStart > std::chrono::seconds(seconds);
-        };
+        const auto headerDeadline = requestStart + std::chrono::seconds(10);
+        const auto bodyDeadline = requestStart + std::chrono::seconds(60);
         while (true) {
-            if (overDeadline(10)) throw DigiByteException(HTTP_BAD_REQUEST, "Request headers too slow");
+            try {
+                waitForSocket(socket, false, headerDeadline, "Request headers too slow");
+            } catch (const DigiByteException&) {
+                //connected and never sent a byte: drop it quietly, like a closed probe
+                if (requestStr.empty()) throw DigiByteException(HTTP_BAD_REQUEST, "empty");
+                throw;
+            }
             size_t length = 0;
             try {
                 length = socket.read_some(boost::asio::buffer(data, sizeof(data)));
@@ -517,11 +544,11 @@ namespace RPC {
 
         // Read the rest of the body if not all content was received
         while (remainingContent > 0) {
-            if (overDeadline(60)) throw DigiByteException(HTTP_BAD_REQUEST, "Request body too slow");
+            waitForSocket(socket, false, bodyDeadline, "Request body too slow");
             char buffer[1024];
             std::size_t bytesRead = socket.read_some(boost::asio::buffer(buffer, std::min(remainingContent, static_cast<int>(sizeof(buffer)))));
             jsonContent.append(buffer, bytesRead);
-            remainingContent -= bytesRead;
+            remainingContent -= static_cast<int>(bytesRead);
         }
 
         // Parse the JSON content
@@ -710,8 +737,15 @@ namespace RPC {
         httpResponse += "Content-Type: application/json\r\n\r\n";
         httpResponse += jsonResponse;
 
-        // Write the HTTP response to the socket.
-        boost::asio::write(socket, boost::asio::buffer(httpResponse.c_str(), httpResponse.length()));
+        // Write the HTTP response to the socket.  A client that never reads its reply held the
+        // worker in a blocking write - forever on Linux, where asio ignores SO_SNDTIMEO - so the
+        // reply gets 60 s.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        size_t sent = 0;
+        while (sent < httpResponse.length()) {
+            waitForSocket(socket, true, deadline, "Reply not read");
+            sent += socket.write_some(boost::asio::buffer(httpResponse.data() + sent, httpResponse.length() - sent));
+        }
     }
 
 

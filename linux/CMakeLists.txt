@@ -185,6 +185,10 @@ if(BUILD_TEST)
     foreach(_t ${_list})
         list(APPEND UNIT_TEST_SOURCES "${REPO}/tests/${_t}")
     endforeach()
+    # Linux only: the RPC server's socket tests need no services (they call "version"), and
+    # they cover the Linux-specific part of the request deadlines - asio's blocking read
+    # ignores SO_RCVTIMEO there, so an idle client is only cut off by Server's own polling.
+    list(APPEND UNIT_TEST_SOURCES "${REPO}/tests/RPC_ServerTest.cpp")
 
     add_executable(Unit_Tests_run ${UNIT_TEST_SOURCES})
     digiasset_includes(Unit_Tests_run)
