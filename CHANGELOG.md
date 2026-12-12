@@ -20,9 +20,25 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.158 — payout balance fix, RPC deadlines on Linux (setup 2.50.0)
+
+Replaces the win.157 pre-release, which was never promoted. Includes everything in
+win.157 below.
+
+- **Dashboard payout balance.** It was fetched from the explorer over http, which now
+  redirects to https. With win.157 no longer following redirects, the redirect page
+  itself (Cloudflare HTML) was printed across the top of the dashboard. The balance is
+  fetched over https, and only a plain number is ever shown: anything else reads
+  "unavailable" and is retried in 10 minutes, instead of being printed raw. The
+  open-port checks use https too.
+- **RPC request deadlines also hold on Linux.** They relied on socket timeouts that
+  asio ignores on Linux, so an idle client could still hold a worker there. The server
+  now waits for data itself with the time left. Windows behaved correctly before.
+
 ## 0.3.3-win.157 — security review: crash and stall fixes, wallet safety, resource limits (setup 2.50.0)
 
-Also includes every change listed below it, down to win.156.
+Pre-release only (superseded by win.158). Also includes every change listed below it,
+down to win.156.
 
 **Check before updating:**
 - The node's RPC now listens on `rpcassetbind` (default `127.0.0.1`), not on
