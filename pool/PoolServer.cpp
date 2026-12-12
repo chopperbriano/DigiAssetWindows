@@ -1541,10 +1541,14 @@ std::string PoolServer::doOnchainAnnounce(bool force) {
     if (_rpcUser.empty()) return "error: no DigiByte Core RPC configured (rpcuser)";
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t last = 0;
+    try { last = std::stoll(_db.getConfig("lastOnchainAnnounce", "0")); } catch (...) {}
     if (!force) {
-        int64_t last = 0;
-        try { last = std::stoll(_db.getConfig("lastOnchainAnnounce", "0")); } catch (...) {}
         if (now - last < 7 * 24 * 3600) return "skipped: already announced within the last week";
+    } else if (now - last < 3600) {
+        //force (/peer/testannounce) skips the weekly limit, and every pool holding the shared
+        //peer token can call it: unlimited, each call spent a fee from this pool's treasury
+        return "skipped: announced less than an hour ago";
     }
     std::string data = "DGSP1" + _publicUrl;
     if (data.size() > 78) return "error: url too long for an OP_RETURN (max ~73 chars)";

@@ -58,7 +58,8 @@ static bool fileExistsLocal(const std::string& fileName) {
 }
 
 // Maps a file path's extension to an HTTP Content-Type. Recognises the handful
-// of types the web UI serves; anything unknown falls back to text/html.
+// of types the web UI serves; anything unknown is served as an opaque download,
+// never as HTML a browser would run.
 static std::string getMimeType(const std::string& path) {
     if (path.size() >= 5 && path.substr(path.size() - 5) == ".html") return "text/html";
     if (path.size() >= 4 && path.substr(path.size() - 4) == ".css") return "text/css";
@@ -66,7 +67,7 @@ static std::string getMimeType(const std::string& path) {
     if (path.size() >= 5 && path.substr(path.size() - 5) == ".json") return "application/json";
     if (path.size() >= 4 && path.substr(path.size() - 4) == ".png") return "image/png";
     if (path.size() >= 4 && path.substr(path.size() - 4) == ".svg") return "image/svg+xml";
-    return "text/html";
+    return "application/octet-stream";
 }
 
 // True for a Host header naming this machine's loopback: localhost (or a
@@ -701,11 +702,15 @@ void WebServer::serverLoop() {
                     path += "index.html";
                 }
 
-                // Read file
-                std::ifstream is(path, std::ifstream::binary);
-                if (!is) {
+                // Read file.  Only a regular file: on Windows a name like /CON or /COM1 opens a
+                // device, and reading the console blocked this single server thread for good.
+                std::error_code fsErr;
+                bool regularFile = std::filesystem::is_regular_file(std::filesystem::path(path), fsErr);
+                std::ifstream is;
+                if (regularFile) is.open(path, std::ifstream::binary);
+                if (!regularFile || !is) {
                     res.result(http::status::not_found);
-                    res.set(http::field::content_type, "text/html");
+                    res.set(http::field::content_type, "text/plain"); //the path is echoed: never as HTML
                     res.body() = "The resource '" + target + "' was not found.";
                     res.prepare_payload();
                     http::write(socket, res, ec);

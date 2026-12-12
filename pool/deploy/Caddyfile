@@ -51,7 +51,13 @@
 		request_body {
 			max_size 64KB
 		}
-		reverse_proxy 127.0.0.1:{$POOLPORT}
+		# request_buffers: Caddy reads the (at most 64 KB) body before passing the request
+		# on. Streamed, a client sending its body a byte at a time held one of the pool's
+		# 8 workers for the whole 15 s deadline, and 8 such clients stopped every node's
+		# keepalive getting through.
+		reverse_proxy 127.0.0.1:{$POOLPORT} {
+			request_buffers 64KB
+		}
 	}
 
 	# DigiDollar figures for the landing page -> the NODE on this box, not the

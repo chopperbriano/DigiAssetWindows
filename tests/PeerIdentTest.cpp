@@ -99,6 +99,19 @@ TEST(PeerIdentTest, SafePoolUrls) {
     EXPECT_FALSE(isSafePoolUrl("file:///C:/x"));
 }
 
+// Other spellings of a loopback/private address that resolvers accept.
+TEST(PeerIdentTest, SafePoolUrlsRefuseAddressSpellings) {
+    EXPECT_FALSE(isSafePoolUrl("http://127.1:2019/"));          //short form
+    EXPECT_FALSE(isSafePoolUrl("http://0x7f.0.0.1/"));          //hex part
+    EXPECT_FALSE(isSafePoolUrl("http://0177.0.0.1/"));          //octal part
+    EXPECT_FALSE(isSafePoolUrl("http://127.0.0.1./"));          //trailing dot
+    EXPECT_FALSE(isSafePoolUrl("http://pool.example.org./"));   //trailing dot on a name
+    EXPECT_FALSE(isSafePoolUrl("http://10.0.0.01/"));           //leading zero
+    EXPECT_FALSE(isSafePoolUrl("http://1.2.3.4.5/"));           //five parts
+    EXPECT_TRUE(isSafePoolUrl("https://pool2.example.org"));    //digits inside a name are fine
+    EXPECT_TRUE(isSafePoolUrl("https://8.8.8.8"));              //canonical public address
+}
+
 TEST(PeerIdentTest, OneNodeIsPaidOnceAfterAnIpChange) {
     // Router restart: same node, same secret, new address, new row.
     std::vector<Row> rows = {
