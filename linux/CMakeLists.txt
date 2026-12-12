@@ -120,7 +120,8 @@ file(GLOB CORE_SOURCES CONFIGURE_DEPENDS
     "${SRC}/RPC/*.cpp"
     "${SRC}/PermanentStoragePool/*.cpp" "${SRC}/PermanentStoragePool/pools/*.cpp")
 list(REMOVE_ITEM CORE_SOURCES ${LINUX_EXCLUDED})
-# The same subset of the vendored libjson-rpc-cpp the Windows build compiles.
+# The vendored libjson-rpc-cpp client: the files the Windows build compiles, plus the
+# ones it links from its prebuilt library.
 list(APPEND CORE_SOURCES
     "${SRC}/jsonrpccpp/common/exception.cpp"
     "${SRC}/jsonrpccpp/common/errors.cpp"
@@ -130,6 +131,10 @@ list(APPEND CORE_SOURCES
     "${SRC}/jsonrpccpp/common/streamreader.cpp"
     "${SRC}/jsonrpccpp/common/streamwriter.cpp"
     "${SRC}/jsonrpccpp/client/client.cpp"
+    # On Windows these three come from the separately built jsonrpccpp-client.lib.
+    "${SRC}/jsonrpccpp/client/rpcprotocolclient.cpp"
+    "${SRC}/jsonrpccpp/client/batchcall.cpp"
+    "${SRC}/jsonrpccpp/client/batchresponse.cpp"
     "${SRC}/jsonrpccpp/client/connectors/httpclient.cpp")
 
 add_library(digiasset_core_lib STATIC ${CORE_SOURCES} ${RPC_METHOD_SOURCES})
