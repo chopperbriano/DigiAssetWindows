@@ -271,14 +271,14 @@ namespace CurlHandler {
     // A non-2xx status is NOT an error here - only transport/network failures
     // throw (exceptionTimeout on timeout, runtime_error otherwise). The
     // temporary header list is always freed before returning/throwing.
-    long postJson(const string& url, const string& body, string& responseBody, unsigned int timeout) {
+    long postJson(const string& url, const string& body, string& responseBody, unsigned int timeout, size_t maxBytes) {
         CURL* curl = acquireHandle();
         if (!curl) {
             throw runtime_error("Failed to initialize CURL");
         }
 
         responseBody.clear();
-        BodyBuffer response{&responseBody, 0, false};
+        BodyBuffer response{&responseBody, maxBytes, false};
         struct curl_slist* headers = nullptr;
         headers = curl_slist_append(headers, "Content-Type: application/json");
 
@@ -301,6 +301,10 @@ namespace CurlHandler {
         // the handle, but we still own the list here and must free it explicitly.
         curl_slist_free_all(headers);
 
+        if (response.exceeded) {
+            discardHandle();
+            throw exceptionTooLarge(maxBytes);
+        }
         if (res != CURLE_OK) {
             discardHandle(); // don't reuse a connection whose request errored/timed out (B-NET5)
             if (res == CURLE_OPERATION_TIMEDOUT) throw exceptionTimeout();
@@ -394,6 +398,13 @@ namespace CurlHandler {
             remove(fileName.c_str()); // don't leave a partial download as if complete (B-NET5)
             if ((res == CURLE_OPERATION_TIMEDOUT) || (res == CURLE_ABORTED_BY_CALLBACK)) throw exceptionTimeout();
             throw runtime_error(curl_easy_strerror(res));
+        }
+        //an HTTP error's body is an error message, not the file asked for
+        tl_lastStatus = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &tl_lastStatus);
+        if (tl_lastStatus >= 400) {
+            remove(fileName.c_str());
+            throw runtime_error("HTTP " + to_string(tl_lastStatus));
         }
     }
 

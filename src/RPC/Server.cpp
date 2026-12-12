@@ -39,6 +39,7 @@
 #include <jsonrpccpp/client.h>
 #include <jsonrpccpp/client/connectors/httpclient.h>
 #include <memory>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -316,14 +317,31 @@ namespace RPC {
             try {
                 auto socket = std::make_shared<tcp::socket>(_io);
                 _acceptor.accept(*socket);
+                //Every accepted connection used to queue for a worker with no limit, so a flood
+                //of connections held handles and memory without end.  Past the cap, close at once.
+                if (_openConnections.load() >= MAX_OPEN_CONNECTIONS) {
+                    boost::system::error_code ignored;
+                    socket->close(ignored);
+                    continue;
+                }
+                _openConnections++;
                 log->addMessage("RPC call #" + std::to_string(callNumber) + " received", Log::DEBUG);
-                boost::asio::post(_io, [this, socket, callNumber]() { this->handleConnection(socket, callNumber); });
+                boost::asio::post(_io, [this, socket, callNumber]() {
+                    struct Release {
+                        std::atomic<int>& n;
+                        ~Release() { n--; }
+                    } release{_openConnections};
+                    this->handleConnection(socket, callNumber);
+                });
             } catch (const std::exception& e) {
                 if (_stopRequested) break; //acceptor closed by stop()
                 log->addMessage("Unexpected exception in RPC call #" + std::to_string(callNumber) + ": " + e.what(), Log::DEBUG);
+                //e.g. out of handles: without a pause this loop spun at 100% CPU
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             } catch (...) {
                 if (_stopRequested) break;
                 log->addMessage("Unknown exception in RPC call #" + std::to_string(callNumber), Log::DEBUG);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
     }
@@ -442,7 +460,16 @@ namespace RPC {
         size_t bodyStart = string::npos;
         const size_t MAX_HEADERS = 64 * 1024;
         char data[1024];
+        //The socket timeouts above apply per read, so a client sending one byte every 9 s kept a
+        //worker for hours (64 KB of headers), and 16 such clients - with no login - stopped the
+        //RPC answering anyone, the operator scripts' clean shutdown included.  Bound the whole
+        //request instead: headers within 10 s, the body within 60 s.
+        const auto requestStart = std::chrono::steady_clock::now();
+        auto overDeadline = [&](int seconds) {
+            return std::chrono::steady_clock::now() - requestStart > std::chrono::seconds(seconds);
+        };
         while (true) {
+            if (overDeadline(10)) throw DigiByteException(HTTP_BAD_REQUEST, "Request headers too slow");
             size_t length = 0;
             try {
                 length = socket.read_some(boost::asio::buffer(data, sizeof(data)));
@@ -490,6 +517,7 @@ namespace RPC {
 
         // Read the rest of the body if not all content was received
         while (remainingContent > 0) {
+            if (overDeadline(60)) throw DigiByteException(HTTP_BAD_REQUEST, "Request body too slow");
             char buffer[1024];
             std::size_t bytesRead = socket.read_some(boost::asio::buffer(buffer, std::min(remainingContent, static_cast<int>(sizeof(buffer)))));
             jsonContent.append(buffer, bytesRead);

@@ -78,6 +78,8 @@ namespace RPC {
         std::atomic<int8_t> _allowRPCDefault{-1}; //unknown; atomic - lazily resolved from concurrent worker threads
         bool _showParamsOnError = false;
 
+        std::atomic<int> _openConnections{0};      //accepted, not yet finished (see accept)
+        static constexpr int MAX_OPEN_CONNECTIONS = 64;
         std::atomic<bool> _stopRequested{false};
         std::thread _acceptThread;
 

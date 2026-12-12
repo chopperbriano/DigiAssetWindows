@@ -130,6 +130,18 @@ namespace {
     ///and every byte of it would be held in memory
     const size_t PSP_SERVER_MAX_BYTES = 64 * 1024 * 1024;
 
+    ///A pool's reply as it may appear in the log: at most 300 characters, control characters
+    ///(newlines, terminal escape codes) replaced.  The whole reply - up to 64 MB - went in as-is,
+    ///and the console dashboard prints the log.
+    std::string forLog(const std::string& reply) {
+        std::string out = reply.substr(0, 300);
+        for (char& c: out) {
+            if ((static_cast<unsigned char>(c) < 0x20) || (c == 0x7f)) c = ' ';
+        }
+        if (reply.size() > 300) out += "... (" + std::to_string(reply.size()) + " bytes)";
+        return out;
+    }
+
     // Serializes read-modify-write updates to config.cfg. Config::write() rewrites
     // the whole file, so two pool instances (or the startup path + a fetcher
     // thread) persisting concurrently could clobber each other's change. Shared by
@@ -546,7 +558,7 @@ void mctrivia::proveIdentity(const std::string& response, const std::string& pee
         if (reply.find("\"proven\":true") == std::string::npos) {
             long status = CurlHandler::lastHttpStatus();
             log->addMessage("Pool identity check not accepted (HTTP " + std::to_string(status) + ": " +
-                                    (reply.empty() ? std::string("empty reply") : reply) + ") - tried again at the next check-in",
+                                    (reply.empty() ? std::string("empty reply") : forLog(reply)) + ") - tried again at the next check-in",
                             _identityWarned ? Log::DEBUG : Log::WARNING);
             _identityWarned = true;
             return;
@@ -613,7 +625,7 @@ void mctrivia::answerStorageChallenge(const std::string& response, const std::st
         bool repeat = reply.find("already answered") != std::string::npos;
         //the pool could not read its own copy, so it judged nothing - not this node's failure
         bool unjudged = reply.find("\"passed\":null") != std::string::npos;
-        std::string detail = reply.empty() ? std::string("empty reply") : reply;
+        std::string detail = reply.empty() ? std::string("empty reply") : forLog(reply);
         log->addMessage(std::string("Pool storage check on ") + cid + ": " +
                                 (passed ? std::string("passed")
                                         : "not passed (HTTP " + std::to_string(status) + ": " + detail + ")"),
@@ -808,7 +820,7 @@ void mctrivia::probeListEndpoint() {
     std::string respBody;
     long status = 0;
     try {
-        status = CurlHandler::postJson(url, body.str(), respBody, 15000);
+        status = CurlHandler::postJson(url, body.str(), respBody, 15000, PSP_SERVER_MAX_BYTES); //a pool must not be able to fill memory
     } catch (const std::exception& e) {
         log->addMessage("PSP /list probe transport error: " + std::string(e.what()),
                         Log::DEBUG);
@@ -819,7 +831,7 @@ void mctrivia::probeListEndpoint() {
     }
 
     log->addMessage("PSP /list probe: HTTP " + std::to_string(status) +
-                            " body=" + respBody,
+                            " body=" + forLog(respBody),
                     Log::DEBUG);
 
     // Parse payoutsEnabled out of the response body if present. Our own
@@ -950,7 +962,7 @@ void mctrivia::_callServer(ServerCalls command, const string& extra) {
         const std::string expectedOk = "unsubscribe failed will time out anyways";
         bool responseOk = (response.find(expectedOk) != std::string::npos);
 
-        log->addMessage("PSP keepalive RESPONSE: HTTP " + std::to_string(status) + " " + response, Log::DEBUG);
+        log->addMessage("PSP keepalive RESPONSE: HTTP " + std::to_string(status) + " " + forLog(response), Log::DEBUG);
         if (responseOk) {
             // Use _baseUrl, not the hardcoded ipfs.digiassetx.com, so users
             // running their own DigiAssetPoolServer see it reflected here.

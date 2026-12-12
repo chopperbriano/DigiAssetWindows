@@ -307,6 +307,14 @@ public:
             : exception("IPFS Node Likely Down") {}
     };
 
+    // Thrown when the IPFS node answers with an HTTP error: a definite "no" (bad CID, pin
+    // refused, ...), unlike a timeout or a dropped connection, so retrying gets the same answer.
+    class exceptionRefused : public exception {
+    public:
+        explicit exceptionRefused(long status)
+            : exception("IPFS node refused the request (HTTP " + std::to_string(status) + ")") {}
+    };
+
     // Thrown when a file is larger than the caller allowed (see IPFS_METADATA_MAX_BYTES).
     class exceptionTooLarge : public exception {
     public:

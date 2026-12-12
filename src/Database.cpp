@@ -3676,6 +3676,7 @@ future<string> Database::addIPFSJobPromise(const string& cid, const string& sync
  *  exceptionFailedUpdate
  */
 void Database::revokeDomain(const string& domain) {
+    OutsideWrite writeToken(*this); //IPFS worker thread: not inside the analyzer's transaction, whose rollback would undo it after the job is gone
     LockedStatement revokeDomain{_stmtRevokeDomain};
     revokeDomain.bindText(1, domain);
     int rc = revokeDomain.executeStep();
@@ -3692,6 +3693,7 @@ void Database::revokeDomain(const string& domain) {
  *  exceptionFailedUpdate
  */
 void Database::addDomain(const string& domain, const string& assetId) {
+    OutsideWrite writeToken(*this); //IPFS worker thread: not inside the analyzer's transaction, whose rollback would undo it after the job is gone
     LockedStatement addDomain{_stmtAddDomain};
     addDomain.bindText(1, domain);
     addDomain.bindText(2, assetId);
@@ -3751,6 +3753,7 @@ bool Database::isActiveMasterDomainAssetId(const std::string& assetId) const {
  *  exceptionFailedUpdate, exceptionFailedInsert
  */
 void Database::setMasterDomainAssetId(const string& assetId) {
+    OutsideWrite writeToken(*this); //IPFS worker thread: not inside the analyzer's transaction, whose rollback would undo it after the job is gone
     // Snapshot the current active master under the lock, then do the DB writes
     // with the lock released (leaf lock never held across a DB call). (B-DB4)
     std::string lastDomain;
@@ -3885,15 +3888,27 @@ void Database::unpinPermanent(unsigned int poolIndex) {
 
 
     OutsideWrite writeToken(*this); //not inside the analyzer's transaction (see _txGateMutex)
-    int rc = sqlite3_exec(_db, sql.c_str(), Database::defaultCallback, nullptr, nullptr);
-    // sqlite3_exec returns SQLITE_OK (0) on success, never SQLITE_DONE (101) - the
-    // old "!= SQLITE_DONE" check therefore threw on EVERY success, so unpin/unsub
-    // cleanup always reported a spurious failure.
-    if (rc != SQLITE_OK) {
+    //Prepared and bound: sqlite3_exec cannot bind parameters, so every ? ran as NULL,
+    //"poolIndex" = NULL matched nothing, and nothing was ever unpinned.
+    sqlite3_stmt* stmt = nullptr;
+    int rc = sqlite3_prepare_v2(_db, sql.c_str(), -1, &stmt, nullptr);
+    if (rc == SQLITE_OK) {
+        int param = 1;
+        sqlite3_bind_int64(stmt, param++, poolIndex);
+        if (subscribedToAny) {
+            for (const auto& pool: *pools) {
+                if (pool->subscribed()) sqlite3_bind_int64(stmt, param++, pool->getPoolIndex());
+            }
+        }
+        rc = sqlite3_step(stmt);
+    }
+    if (rc != SQLITE_DONE) {
         std::string sqlErr = sqlite3_errmsg(_db);
+        sqlite3_finalize(stmt);
         handleSpecialErrors(__LINE__);
         throw exceptionFailedInsert(__LINE__, sqlErr);
     }
+    sqlite3_finalize(stmt);
 }
 
 /**
