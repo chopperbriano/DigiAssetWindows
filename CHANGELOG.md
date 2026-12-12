@@ -20,7 +20,60 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — the node and CLI also build on Linux
+## 0.3.3-win.157 — security review: crash and stall fixes, wallet safety, resource limits (setup 2.50.0)
+
+Also includes every change listed below it, down to win.156.
+
+**Check before updating:**
+- The node's RPC now listens on `rpcassetbind` (default `127.0.0.1`), not on
+  `rpcbind`, which is DigiByte Core's setting. If another machine reaches your node's
+  RPC, set `rpcassetbind` to the address it should listen on.
+- `rpcallow*=1` no longer forwards DigiByte Core commands that give away keys, touch
+  files or control the node (`dumpprivkey`, `dumpwallet`, `backupwallet`, `import*`,
+  `walletpassphrase`, `loadwallet`, `stop`, `setban`, ...). Allow one by its own
+  `rpcallow<command>=1` line if you really need it.
+- Pool box: re-run `pool\deploy\setup-caddy.ps1` to apply the new Caddyfile.
+
+**Chain data.** No balance changes: every case below used to stall or crash the node
+at that block, so no node ever recorded a different result.
+- A too-short or reserved-opcode asset header is not an asset. Before, the analyzer
+  hit an uncaught error and retried that block forever.
+- An issuance with a truncated transfer section, and short KYC and exchange-rate
+  headers, get the same guard.
+- A royalty pointing at an output with no address, or an input with neither scriptSig
+  nor witness, is an invalid issuance instead of a crash on every restart.
+
+**Wallet.**
+- `send`, `sendtoaddress` and `sendmany` lock every asset-bearing or unconfirmed
+  wallet coin first, so DigiByte Core can't spend assets as plain DGB and destroy them.
+- Only one wallet spend runs at a time. Two at once could pay one's fee with the
+  other's asset coins.
+- `reissueasset` only spends an issuer coin known to hold no assets.
+
+**Node.**
+- `getrandom` with "out of 0" is refused instead of ending the process.
+- RPC: a whole request must arrive within 10 s (headers) / 60 s (body), with at most
+  64 open connections, so a few slow clients can no longer stop it answering.
+- `algostats`, `addressstats` and `digidollarstats` take whole-hour time frames only
+  (up to a year).
+- IPFS errors are treated as refusals: a refused pin is not cached as pinned, and
+  kubo's error text is never taken for an asset's metadata or saved as a download.
+- Downloads no longer follow redirects. "Could not connect" errors no longer show
+  DigiByte Core's RPC password.
+- Web console: only regular files are served (`/CON` used to hang it), and recent
+  assets are shown as plain text.
+- Fixed a small SQLite memory leak during fast sync, and `unpinPermanent`'s query.
+
+**Pool server.**
+- A "pool" found by discovery that answers with deeply nested JSON no longer crashes
+  the pool. Replies from other pools are size-capped, and every discovery and
+  peer-sync cycle logs errors instead of stopping.
+- Caddy buffers request bodies, so slow uploads can't tie up the pool's workers.
+- A forced announce runs at most once an hour (each one costs a treasury fee).
+- Pool URLs with a numeric host must use a normal dotted address (`127.1`,
+  `0x7f.0.0.1` and `0177.0.0.1` are refused).
+
+## win.157 — the node and CLI also build on Linux
 
 - **New `linux/CMakeLists.txt`, a separate Linux build.** It compiles the same `src/`,
   `cli/` and `tests/` sources with gcc against the distribution's libcurl, SQLite,
@@ -31,7 +84,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   both builds generate the same RPC method list.
 - Not on Linux yet: the pool server, and the dashboard's single-key commands.
 
-## Unreleased — pool comes back by itself after a reboot (pool-autostart 1.0.0, setup-pool 1.3.0)
+## win.157 — pool comes back by itself after a reboot (pool-autostart 1.0.0, setup-pool 1.3.0)
 
 - **New `pool/deploy/pool-autostart.ps1`.** It checks Windows auto-login, offering to
   open Sysinternals Autologon, and checks the node's and website's start-up tasks. It
@@ -45,7 +98,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 - `setup-pool.ps1` installs the watchdog instead of the old task. `update-pool.ps1`
   keeps it current, and says so when a pool does not have it yet.
 
-## Unreleased — IPFS Desktop in Settings > Apps (setup 2.50.0)
+## win.157 — IPFS Desktop in Settings > Apps (setup 2.50.0)
 
 - **IPFS Desktop is installed for all users** (Program Files, `/allusers`), so it has
   its own entry in Settings > Apps / Programs and Features and can be removed on its
@@ -62,7 +115,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 - Uninstall removes both the all-users and any per-user copy. The status block shows
   an IPFS Desktop row for Settings > Apps.
 
-## Unreleased — installs like a Windows program: uninstall, settings, wallet setup (setup 2.49.0, install-digibyte 1.15.0)
+## win.157 — installs like a Windows program: uninstall, settings, wallet setup (setup 2.49.0, install-digibyte 1.15.0)
 
 - **Listed in Programs and Features, with a working Uninstall.** The full install adds
   "DigiAsset Node for Windows"; `install-digibyte.ps1` adds "DigiByte Wallet Setup
@@ -84,7 +137,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   any USB drive plugged in); `install-digibyte.ps1` shows a receive address. The final
   status shows wallet, encryption, start-up, backup and the Programs and Features entry.
 
-## Earlier unreleased fixes — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.3, install-digibyte 1.14.1)
+## win.157 — Smart App Control, seeding fix, DigiByte-only then full install (setup 2.48.3, install-digibyte 1.14.1)
 
 - **Pool box: `setup-caddy.ps1` 1.1.0 applies a new Caddyfile to a running Caddy.** A
   re-run wrote the new Caddyfile but `Start-ScheduledTask` does nothing while Caddy is
