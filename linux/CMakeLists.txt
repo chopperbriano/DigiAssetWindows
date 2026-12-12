@@ -42,7 +42,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-char8_t> -Wall)
 
 find_package(Threads REQUIRED)
-find_package(Boost REQUIRED)            # header-only use: asio + beast
+find_package(Boost CONFIG REQUIRED)     # header-only use: asio + beast
 find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -55,7 +55,7 @@ pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 file(READ "${REPO}/CMakeLists.txt" _root)
 foreach(_v MAJOR_VERSION MINOR_VERSION PATCH_VERSION SO_VERSION WIN_BUILD)
     string(REGEX MATCH "SET\\(${_v}[ \t]+([0-9]+)\\)" _m "${_root}")
-    if(NOT CMAKE_MATCH_1)
+    if(NOT _m)   # (not CMAKE_MATCH_1: a version of 0 reads as false)
         message(FATAL_ERROR "Could not read ${_v} from ${REPO}/CMakeLists.txt")
     endif()
     set(${_v} ${CMAKE_MATCH_1})
