@@ -34,7 +34,7 @@ jobs:
         run: cmake -S linux -B build-linux -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON
 
       - name: Build node + CLI + unit tests
-        run: cmake --build build-linux -j"$(nproc)" --target digiasset_core digiasset_core-cli Unit_Tests_run
+        run: cmake --build build-linux -j"$(nproc)" --target digiasset_core digiasset_core-cli Unit_Tests_run -- -k   # -k: report every error, not just the first
 
       - name: Run unit tests
         working-directory: build-linux

@@ -100,7 +100,8 @@ file(WRITE "${SRC}/RPC/MethodList.cpp" "${_c}")
 file(COPY "${SRC}/jsonrpccpp" DESTINATION "${GEN}/include" FILES_MATCHING PATTERN "*.h")
 
 function(digiasset_includes target)
-    target_compile_options(${target} PRIVATE "-iquote" "${GEN}" "-iquote" "${SRC}")
+    # SHELL: keeps each -iquote with its folder (CMake de-duplicates repeated plain options)
+    target_compile_options(${target} PRIVATE "SHELL:-iquote \"${GEN}\"" "SHELL:-iquote \"${SRC}\"")
     target_include_directories(${target} PRIVATE "${GEN}/include")
     target_link_libraries(${target} PUBLIC
         PkgConfig::JSONCPP CURL::libcurl SQLite::SQLite3 Boost::headers Threads::Threads ${CMAKE_DL_LIBS})
