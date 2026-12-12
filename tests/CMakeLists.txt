@@ -132,7 +132,9 @@ set(UNIT_TESTS
     AssetWalletRulesTest.cpp
     # Needs nothing running either; moved so the release gate covers log-file rotation.
     LogTest.cpp
-    PublicIpTest.cpp)
+    PublicIpTest.cpp
+    # Malformed OP_RETURN data must not stall the indexer (needs nothing running).
+    MalformedChainDataTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)

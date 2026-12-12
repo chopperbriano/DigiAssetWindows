@@ -87,6 +87,10 @@ namespace RPC {
                 throw DigiByteException(RPC_INVALID_PARAMS, "Invalid params");
             }
 
+            //"out of 0" has no answer, and the modulo below would divide by zero - a hardware
+            //fault no catch handles, so one RPC call ended the node.
+            if (outOf == 0) throw DigiByteException(RPC_INVALID_PARAMS, "out of must be at least 1");
+
             //check there are at least 2 confirms
             if (db->getBlockHeight()<height+2) throw DigiByteException(RPC_MISC_ERROR, "Not enough confirms");
 

@@ -173,10 +173,14 @@ if(BUILD_TEST)
     add_subdirectory("${REPO}/tests/lib/googletest" googletest EXCLUDE_FROM_ALL)
 
     # Read the list from tests/CMakeLists.txt so the two builds run the same suite.
+    # Comments go first: one containing ")" would otherwise end the match early and silently
+    # drop every test file listed after it.
     file(READ "${REPO}/tests/CMakeLists.txt" _tests)
+    string(REGEX REPLACE "#[^\n]*" "" _tests "${_tests}")
     string(REGEX MATCH "set\\(UNIT_TESTS([^)]*)\\)" _m "${_tests}")
-    string(REGEX REPLACE "#[^\n]*" "" _list "${CMAKE_MATCH_1}")
-    string(REGEX MATCHALL "[A-Za-z0-9_]+\\.cpp" _list "${_list}")
+    string(REGEX MATCHALL "[A-Za-z0-9_]+\\.cpp" _list "${CMAKE_MATCH_1}")
+    list(LENGTH _list _n)
+    message(STATUS "Unit test files: ${_n}")
     set(UNIT_TEST_SOURCES "")
     foreach(_t ${_list})
         list(APPEND UNIT_TEST_SOURCES "${REPO}/tests/${_t}")

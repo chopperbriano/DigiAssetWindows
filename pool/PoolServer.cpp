@@ -1098,14 +1098,30 @@ namespace {
     // hostile pool could return broken JSON (corrupting the endpoint for everyone)
     // or inject markup that the landing-page map renders (stored XSS). jsoncpp is a
     // hardened parser; anything malformed or off-whitelist yields "[]". (B-POOL2)
+    // Caps on what another pool may send us. stats/status/list/ledger replies are a few KB; the
+    // permanent-asset list is the one big reply. Without a cap a hostile pool could stream
+    // until the timeout into memory, and jsoncpp then builds a tree from all of it.
+    const size_t PEER_REPLY_MAX_BYTES = 2 * 1024 * 1024;
+    const size_t PEER_ASSETS_MAX_BYTES = 64 * 1024 * 1024;
+
     std::string sanitizeNodesArray(const std::string& rawArr, const std::string& poolHost) {
         const size_t MAX_NODES = 500;      // a peer can't bloat our public json
         Json::CharReaderBuilder rb;
+        // jsoncpp THROWS (Json::RuntimeError) past its nesting limit (default 1000) instead of
+        // returning false. This runs on the discovery and peer threads, where an escaped
+        // exception terminates the whole pool, so a hostile "pool" answering with ~1000 '['
+        // took the pool down. A node list is 2 levels deep; cap far below the default and
+        // treat any parser exception as "no nodes".
+        rb["stackLimit"] = 16;
         Json::Value root;
         std::string errs;
         std::unique_ptr<Json::CharReader> reader(rb.newCharReader());
-        if (!reader->parse(rawArr.data(), rawArr.data() + rawArr.size(), &root, &errs) || !root.isArray())
+        try {
+            if (!reader->parse(rawArr.data(), rawArr.data() + rawArr.size(), &root, &errs) || !root.isArray())
+                return "[]";
+        } catch (const std::exception&) {
             return "[]";
+        }
         const std::string tagHost = jsonEscape(poolHost);
         std::string out = "[";
         bool first = true;
@@ -1248,7 +1264,7 @@ bool PoolServer::fetchPeerPaidAddresses(const std::string& peerUrl, int64_t wind
     std::string url = peerUrl + "/peer/ledger";
     if (!_peerToken.empty()) url += "?token=" + _peerToken;
     std::string body;
-    try { body = CurlHandler::get(url, 8000); } catch (...) { return false; }
+    try { body = CurlHandler::get(url, 8000, PEER_REPLY_MAX_BYTES); } catch (...) { return false; }
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
     int64_t cutoff = now - windowSeconds;
@@ -1271,6 +1287,8 @@ bool PoolServer::fetchPeerPaidAddresses(const std::string& peerUrl, int64_t wind
 void PoolServer::peerSyncLoop() {
     const int cycleSec = 900;   // 15 min between full sync cycles
     while (_peerRunning.load()) {
+      // As in discoveryLoop: peer data must never be able to end the process.
+      try {
         for (const auto& peer: _peers) {
             if (!_peerRunning.load()) break;
             PeerState st;
@@ -1280,7 +1298,7 @@ void PoolServer::peerSyncLoop() {
             try {
                 std::string url = peer + "/peer/status";
                 if (!_peerToken.empty()) url += "?token=" + _peerToken;
-                statusBody = CurlHandler::get(url, 8000);
+                statusBody = CurlHandler::get(url, 8000, PEER_REPLY_MAX_BYTES);
                 ok = statusBody.find("\"nodesActive\"") != std::string::npos;
             } catch (...) { ok = false; }
 
@@ -1309,7 +1327,7 @@ void PoolServer::peerSyncLoop() {
                 try {
                     std::string url = peer + "/peer/assets";
                     if (!_peerToken.empty()) url += "?token=" + _peerToken;
-                    std::string assets = CurlHandler::get(url, 15000);
+                    std::string assets = CurlHandler::get(url, 15000, PEER_ASSETS_MAX_BYTES);
                     unsigned int page = _db.getWritablePage();
                     size_t p = 0;
                     while ((p = assets.find('{', p)) != std::string::npos) {
@@ -1323,6 +1341,11 @@ void PoolServer::peerSyncLoop() {
                 } catch (...) {}
             }
         }
+      } catch (const std::exception& e) {
+        PoolLog::line(std::string("WARNING: peer sync cycle failed: ") + e.what());
+      } catch (...) {
+        PoolLog::line("WARNING: peer sync cycle failed");
+      }
         for (int i = 0; i < cycleSec && _peerRunning.load(); i++)
             std::this_thread::sleep_for(std::chrono::seconds(1));
     }
@@ -1346,7 +1369,7 @@ void PoolServer::setDiscovery(const std::string& publicUrl, const std::string& s
 // a directory entry (+ its map nodes, tagged by host). No token - public data.
 bool PoolServer::probePool(const std::string& url, DiscoveredPool& out, std::string& outNodesJson) {
     std::string body;
-    try { body = CurlHandler::get(url + "/pool/stats.json", 8000); } catch (...) { return false; }
+    try { body = CurlHandler::get(url + "/pool/stats.json", 8000, PEER_REPLY_MAX_BYTES); } catch (...) { return false; }
     if (body.find("\"activeNodes\"") == std::string::npos || body.find("\"donationAddress\"") == std::string::npos)
         return false;
     out.url = url;
@@ -1365,6 +1388,9 @@ void PoolServer::discoveryLoop() {
     const int cycleSec = 600;   // 10 min
     const size_t MAX_DIR = 1000;
     while (_discoveryRunning.load()) {
+      // Everything a cycle touches comes from other pools. An exception escaping a std::thread
+      // calls std::terminate and ends the whole pool, so a failed cycle is logged and skipped.
+      try {
         // Gossip sources: seed + trusted peers + everything already discovered.
         std::vector<std::string> sources;
         if (!_seed.empty()) sources.push_back(_seed);
@@ -1388,7 +1414,7 @@ void PoolServer::discoveryLoop() {
         for (const auto& src: sources) {
             if (!_discoveryRunning.load()) break;
             std::string listBody;
-            try { listBody = CurlHandler::get(src + "/peer/list", 8000); } catch (...) { continue; }
+            try { listBody = CurlHandler::get(src + "/peer/list", 8000, PEER_REPLY_MAX_BYTES); } catch (...) { continue; }
             std::string arr = peerJsonArray(listBody, "pools");
             size_t p = 0;
             while ((p = arr.find('"', p)) != std::string::npos) {
@@ -1438,6 +1464,11 @@ void PoolServer::discoveryLoop() {
                 } else { ++it; }
             }
         }
+      } catch (const std::exception& e) {
+        PoolLog::line(std::string("WARNING: pool discovery cycle failed: ") + e.what());
+      } catch (...) {
+        PoolLog::line("WARNING: pool discovery cycle failed");
+      }
         for (int i = 0; i < cycleSec && _discoveryRunning.load(); i++)
             std::this_thread::sleep_for(std::chrono::seconds(1));
     }

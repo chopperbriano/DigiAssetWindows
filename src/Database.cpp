@@ -1196,17 +1196,18 @@ void Database::walCheckpoint() {
  * transaction, and the database will never corrupt.
  */
 void Database::disableWriteVerification() {
-    char* zErrMsg = nullptr;
-    sqlite3_exec(_db, "PRAGMA synchronous = OFF", nullptr, nullptr, &zErrMsg);
+    //Errors are ignored here (see the journal_mode note), so no error text is asked for: the
+    //same pointer reused across calls leaked every message but the last.
+    sqlite3_exec(_db, "PRAGMA synchronous = OFF", nullptr, nullptr, nullptr);
     // NOTE: journal_mode change fails silently (SQLITE_BUSY) while the dedicated
     // _dbCheckpoint connection is open, so the DB stays in WAL mode here.
-    sqlite3_exec(_db, "PRAGMA journal_mode = MEMORY", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA journal_mode = MEMORY", nullptr, nullptr, nullptr);
     // 256MB page cache keeps UTXO index pages in RAM
-    sqlite3_exec(_db, "PRAGMA cache_size = -262144", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA cache_size = -262144", nullptr, nullptr, nullptr);
     // Store temp tables/indexes in memory
-    sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, nullptr);
     // Memory-map up to 1GB of the DB file for fast reads bypassing syscalls
-    sqlite3_exec(_db, "PRAGMA mmap_size = 1073741824", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA mmap_size = 1073741824", nullptr, nullptr, nullptr);
     _bulkSyncMemory = true; //lowered again by useSteadyStateMemory once caught up
 }
 
@@ -1218,11 +1219,10 @@ void Database::disableWriteVerification() {
  * useSteadyStateMemory(), which the analyzer calls at the tip either way.
  */
 void Database::enableWriteVerification() {
-    char* zErrMsg = nullptr;
-    sqlite3_exec(_db, "PRAGMA synchronous = FULL", nullptr, nullptr, &zErrMsg);
-    sqlite3_exec(_db, "PRAGMA journal_mode = WAL", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA synchronous = FULL", nullptr, nullptr, nullptr);
+    sqlite3_exec(_db, "PRAGMA journal_mode = WAL", nullptr, nullptr, nullptr);
     // durability-neutral, and cheap
-    sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, &zErrMsg);
+    sqlite3_exec(_db, "PRAGMA temp_store = MEMORY", nullptr, nullptr, nullptr);
 }
 
 /**
