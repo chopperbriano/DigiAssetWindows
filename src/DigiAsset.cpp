@@ -21,6 +21,8 @@
 #include "crypto/ripemd.h"
 #include "DigiAssetConstants.h"
 #include "DigiDollar.h"
+#include <cmath>
+#include <limits>
 
 using namespace std;
 
@@ -821,7 +823,15 @@ void DigiAsset::checkRulesPass(const vector<AssetUTXO>& inputs, const vector<Ass
     //check royalties rule
     if (_rules.getIfRequiresRoyalty()) {
         //get the exchange rate
-        uint64_t exchangeRate = floor(db->getAcceptedExchangeRate(_rules.getRoyaltyCurrency(), height));
+        double acceptedRate = db->getAcceptedExchangeRate(_rules.getRoyaltyCurrency(), height);
+        //The rate comes from chain data (getDouble filters only NaN).  Converting infinity, a
+        //negative value or anything past 2^64 to uint64_t is undefined behaviour; from the safety
+        //rules on, such a rate means the royalty cannot be priced, so it cannot be paid.
+        if ((height >= DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT) &&
+            (!std::isfinite(acceptedRate) || (acceptedRate < 0) || (acceptedRate >= 18446744073709551615.0))) {
+            throw exceptionRuleFailed("Royalty");
+        }
+        uint64_t exchangeRate = floor(acceptedRate);
 
         //get the number of new recipients(assume 1 is change if more than 1 output)
         //
@@ -856,6 +866,22 @@ void DigiAsset::checkRulesPass(const vector<AssetUTXO>& inputs, const vector<Ass
         for (const Royalty& royalty: royalties) {
             uint64_t minAccepted = (count * royalty.amount * exchangeRate / 100000000) -
                                    1; //in case of rounding error minimum accepted is 1 sat lower
+            if (height >= DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT) {
+                //count * amount * rate can wrap 64 bits, and the sender picks count (the number of
+                //outputs), so a large rate let them shape the product down to almost nothing.  A
+                //product that does not fit cannot be paid, which keeps the complete-burn case above
+                //exactly as it was.  And a product of 0 (a rate that rounds to 0) wrapped the "- 1"
+                //to the maximum, so nobody could ever pay and every transfer destroyed the asset.
+                const uint64_t maxValue = std::numeric_limits<uint64_t>::max();
+                const uint64_t amount = royalty.amount;
+                uint64_t product = count;
+                if ((amount != 0) && (product > maxValue / amount)) throw exceptionRuleFailed("Royalty");
+                product *= amount;
+                if ((exchangeRate != 0) && (product > maxValue / exchangeRate)) throw exceptionRuleFailed("Royalty");
+                product *= exchangeRate;
+                product /= 100000000;
+                minAccepted = (product == 0) ? 0 : product - 1;
+            }
             bool paid = false;
             for (const AssetUTXO& utxo: outputs) {
                 if ((utxo.address == royalty.address) && (utxo.digibyte >= minAccepted)) {

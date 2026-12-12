@@ -35,6 +35,21 @@ namespace DigiAssetConstants {
     const unsigned int THAW_DAY_HEIGHT = 24490000;
 
     /**
+     * Asset transfer safety rules apply from this height (about 30 days after they were written,
+     * at 24,724,594 on 2026-12-12).  Below it every transaction decodes exactly as before, so the
+     * history every node has already indexed cannot change; from it on:
+     *  - a transfer instruction whose amount overflows 64 bits is invalid (it minted assets);
+     *  - a transfer whose instruction data is cut short is invalid (it skipped the asset rules);
+     *  - royalty arithmetic cannot wrap, and a rate that rounds to 0 no longer makes the
+     *    royalty impossible to pay.
+     * An invalid instruction is handled the way every other invalid instruction already is: all
+     * input assets go to the change output and the asset rules are checked on that.
+     * Nodes that do not have these rules can disagree with ones that do about transactions that
+     * hit them, so this height has to be shared with upstream before it is reached.
+     */
+    const unsigned int ASSET_SAFETY_RULES_HEIGHT = 24900000;
+
+    /**
      * DigiDollar transactions are tagged in the low 16 bits of the transaction version so the
      * node can exempt their 0 value outputs from dust checks.  The transaction type lives in
      * the high byte:  version = (type << 24) | DIGIDOLLAR_VERSION_MARKER
