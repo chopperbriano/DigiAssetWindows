@@ -8,7 +8,7 @@ name: Linux build + unit tests
 on:
   push:
     # chopperbriano-tweaks: this tree published to the DigiAsset_Core fork for Linux users
-    branches: [ master, linux-build, chopperbriano-tweaks, audit-sanitizers ]
+    branches: [ master, linux-build, chopperbriano-tweaks ]
   pull_request:
   workflow_dispatch:
 

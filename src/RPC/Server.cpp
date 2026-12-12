@@ -22,6 +22,7 @@
 #include "utils.h"
 #include <algorithm>
 #include <cctype>
+#include <set>
 // Include specific boost::asio sub-headers rather than <boost/asio.hpp>.
 // src/boost/asio.hpp is a no-op stub on this fork's include path — including
 // the top-level header gets the stub, which silently breaks all socket ops.
@@ -385,7 +386,10 @@ namespace RPC {
 
             sendResponse(*socket, response);
             if (error && _showParamsOnError && request.isMember("params")) {
-                log->addMessage("RPC call #" + std::to_string(callNumber) + " params: " + request["params"].toStyledString(), Log::DEBUG);
+                //never the params of a key, passphrase or wallet-file command: they are the secret
+                std::string method = (request.isMember("method") && request["method"].isString()) ? request["method"].asString() : "";
+                std::string shown = isCoreAdminMethod(method) ? "(not logged for " + method + ")" : request["params"].toStyledString();
+                log->addMessage("RPC call #" + std::to_string(callNumber) + " params: " + shown, Log::DEBUG);
             }
         } catch (const std::exception& e) {
             log->addMessage("Unexpected exception trying to reply to RPC call #" + std::to_string(callNumber) + ": " + e.what(), Log::DEBUG);
@@ -736,9 +740,34 @@ namespace RPC {
      * @param method RPC method name
      * @return true if the method is allowed
      */
+    bool Server::isCoreAdminMethod(const string& method) {
+        //DigiByte Core commands that give away keys, read or write files on the Core machine,
+        //swap or reconfigure the wallet, or take the node or its network down.  Forwarded only
+        //when the config names them one by one (rpcallow<method>=1); "allow all"(rpcallow*=1,
+        //which the first-run setup offers) does not reach them.  Nothing this node or its scripts
+        //run needs them through this port: the scripts that back up or load wallets talk to
+        //Core's own RPC.
+        static const std::set<std::string> adminMethods = {
+                //keys and wallet files
+                "dumpprivkey", "dumpwallet", "backupwallet", "importprivkey", "importwallet", "importmulti",
+                "importdescriptors", "importaddress", "importpubkey", "importprunedfunds", "removeprunedfunds",
+                "sethdseed", "signmessage", "signmessagewithprivkey", "dumpmasterprivkey", "listdescriptors",
+                //wallet passphrase and lifecycle
+                "walletpassphrase", "walletpassphrasechange", "encryptwallet", "createwallet", "loadwallet",
+                "unloadwallet", "restorewallet", "migratewallet", "upgradewallet",
+                //files on the Core machine
+                "dumptxoutset", "loadtxoutset", "savemempool", "importmempool",
+                //node and network control
+                "stop", "setban", "clearbanned", "addnode", "disconnectnode", "setnetworkactive",
+                "invalidateblock", "reconsiderblock", "preciousblock", "pruneblockchain", "logging",
+                "setmocktime", "submitblock", "submitheader", "generatetoaddress", "generateblock"};
+        return (methods.find(method) == methods.end()) && (adminMethods.count(method) > 0);
+    }
+
     bool Server::isRPCAllowed(const string& method) {
         auto it = _allowedRPC.find(method);
         if (it == _allowedRPC.end()) {
+            if (isCoreAdminMethod(method)) return false; //see isCoreAdminMethod: "*" never covers these
             //The operator tools - monitor-node.ps1, the snapshot scripts, the updaters - need
             //these to read sync state and to stop the node cleanly.  A config with no rpcallow
             //lines, or rpcallow*=false as example.cfg ships, refused them all, and a node that

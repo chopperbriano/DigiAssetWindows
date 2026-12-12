@@ -57,7 +57,7 @@ namespace RPC {
             }
 
             //send modified params to wallet
-            Json::Value result=AppMain::GetInstance()->getDigiByteCore()->sendcommand("sendmany", newParams);
+            Json::Value result=AssetWallet::sendProtectingAssets("sendmany", newParams); //asset coins locked so they can't pay as DGB
 
             //return response
             Response response;
