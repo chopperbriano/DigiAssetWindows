@@ -33,6 +33,11 @@ jobs:
       - name: Configure
         run: cmake -S linux -B build-linux -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON
 
+      # Both builds regenerate the committed RPC method list from RPC/Methods; they
+      # must agree, or the two platforms would register different commands.
+      - name: RPC method list matches the committed one
+        run: git diff --exit-code -- src/RPC/MethodList.h src/RPC/MethodList.cpp
+
       - name: Build node + CLI + unit tests
         run: cmake --build build-linux -j"$(nproc)" --target digiasset_core digiasset_core-cli Unit_Tests_run -- -k   # -k: report every error, not just the first
 

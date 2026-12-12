@@ -20,6 +20,17 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased — the node and CLI also build on Linux
+
+- **New `linux/CMakeLists.txt`, a separate Linux build.** It compiles the same `src/`,
+  `cli/` and `tests/` sources with gcc against the distribution's libcurl, SQLite,
+  jsoncpp and Boost. The Windows build files are unchanged, so the Windows `.exe`s are
+  built exactly as before. Guide: [linux/README.md](linux/README.md).
+- **CI builds it on Ubuntu 24.04** (`linux-build.yml`): node + CLI, all 134 unit tests,
+  a check that the CLI reports an offline node through real libcurl, and a check that
+  both builds generate the same RPC method list.
+- Not on Linux yet: the pool server, and the dashboard's single-key commands.
+
 ## Unreleased — pool comes back by itself after a reboot (pool-autostart 1.0.0, setup-pool 1.3.0)
 
 - **New `pool/deploy/pool-autostart.ps1`.** It checks Windows auto-login, offering to
