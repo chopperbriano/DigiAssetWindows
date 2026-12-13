@@ -74,6 +74,8 @@ set(TESTS
         RPC_MethodListTest.cpp
         CurlHandlerTest.cpp
         PermanentStoragePoolMetaProcessorTest.cpp
+        CoreAddressCompatTest.cpp
+        TestEnvironmentGuard.cpp
         TestHelpers.cpp TestHelpers.h RPCMethods.cpp RPCMethods.h)
 
 #load RPC tests
@@ -109,6 +111,7 @@ endif()
 
 # ---- Unit Tests (no external services required) ----
 set(UNIT_TESTS
+    TestEnvironmentGuard.cpp
     BlobUnitTests.cpp
     BlobEdgeCaseTests.cpp
     ConfigUnitTests.cpp
@@ -184,7 +187,11 @@ endif()
 # it isn't reachable) and register both suites to run FROM the build dir, so a
 # plain `ctest` in CI invokes them with the correct working directory. Only
 # written if absent, so a real local config.cfg is never clobbered.
-set(_test_config "rpcuser=test\nrpcpassword=test\nrpcport=14022\nrpcassetport=14024\nipfspath=http://localhost:5001/api/v0/\n")
+# Phase 02.1: never default to production endpoints (Core 14022, node RPC 14024, IPFS 5001).
+# Port 1 refuses on loopback, so Core/IPFS dependent tests skip; TestEnvironmentGuard.cpp
+# refuses to run against an unmarked config that names a production port or reaches a live
+# service. A live-Core run needs an explicit isolated config (dstestisolated=1, dstestgenesis).
+set(_test_config "rpcuser=test\nrpcpassword=test\nrpcbind=127.0.0.1\nrpcport=1\nrpcassetport=19999\nipfspath=http://127.0.0.1:1/api/v0/\n")
 if(NOT EXISTS "${CMAKE_BINARY_DIR}/config.cfg")
   file(WRITE "${CMAKE_BINARY_DIR}/config.cfg" "${_test_config}")
 endif()

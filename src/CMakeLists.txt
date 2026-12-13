@@ -154,7 +154,8 @@ endif ()
 if (DSASSET_GIT_DIRTY)
     set(DSASSET_GIT_HEAD "${DSASSET_GIT_HEAD}-dirty")
 endif ()
-add_compile_definitions(DSASSET_DECODER_COMMIT="${DSASSET_GIT_HEAD}")
+# Scoped to the one file that reports it, so a new commit recompiles Api.cpp only.
+set_source_files_properties(DSAsset/Api.cpp PROPERTIES COMPILE_DEFINITIONS "DSASSET_DECODER_COMMIT=\"${DSASSET_GIT_HEAD}\"")
 
 set(SOURCE_FILES
         Threaded.cpp

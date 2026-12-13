@@ -105,6 +105,8 @@ TEST(DigiByteCore, MakeConnection) {
 }
 
 TEST(DigiByteCore, WalletSelection) {
+    //same reachability guard as its siblings (it was the only one without it: baseline failure)
+    if (!coreReachable()) GTEST_SKIP() << "no DigiByte Core reachable";
     DigiByteCore test;
     test.setFileName("config.cfg");
     test.makeConnection();
