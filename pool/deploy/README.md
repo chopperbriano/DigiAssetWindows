@@ -171,7 +171,8 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/pool
 ```
 
 Self-elevates, then: refreshes the deploy scripts + `Caddyfile` from `master`,
-refreshes the **live landing page** into `<CaddyDir>\site\index.html` (default
+refreshes the **live landing page** (every file of `site/`: `index.html`, `favicon.svg`,
+`qrcode.min.js`) into `<CaddyDir>\site\` (default
 `C:\DigiStampPool`; Caddy serves it on the next request — no restart), runs
 `update-binaries.ps1 -Force -IncludePool` for the latest node + pool exes, and
 runs `start-digistamp.ps1`. `-NoStart` updates files only; `-CaddyDir` points at
