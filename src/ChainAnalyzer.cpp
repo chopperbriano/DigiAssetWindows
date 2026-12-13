@@ -527,7 +527,25 @@ void ChainAnalyzer::mainFunction() {
             } else {
                 _nextHash = resumeHash(_height);
             }
-            db->clearBlocksAboveHeight(_height);     // discard the partially-written failed block
+            //P031-D02: a transient Core error is not a reason to discard valid state.  The anchor is
+            //written in the same transaction as a block's data, so if it names exactly the newest
+            //stored block, that block is complete (the failure came while waiting at the tip or after
+            //the commit): keep it and resume after it.  Otherwise the newest block is partial and is
+            //discarded as before.  A real reorganisation is still found by phaseRewind, which compares
+            //the stored hash (_nextHash) with Core and clears from the fork.
+            unsigned int committedHeight = 0;
+            std::string committedHash;
+            bool committed = db->dsGetCommittedAnchor(committedHeight, committedHash) &&
+                             (committedHeight == static_cast<unsigned int>(_height)) &&
+                             (_nextHash != SHORTER_CHAIN_SENTINEL) && (committedHash == _nextHash);
+            if (committed) {
+                _resumeAfterCommitted = true;
+                log->addMessage("Block " + std::to_string(_height) +
+                                " is fully committed - kept; resuming after it (no data discarded)", Log::INFO);
+            } else {
+                _resumeAfterCommitted = false;
+                db->clearBlocksAboveHeight(_height);     // discard the partially-written failed block
+            }
         }
         _lastPassFailed = false;   //a pass that reaches here did not throw
 
@@ -868,16 +886,27 @@ void ChainAnalyzer::phaseSync() {
         }
         if (!fastMode) ss << "(" << setw(8) << (_state + 1) << ") ";
 
+        //P031-D02: the block the recovery kept (committed, and still Core's block at this height,
+        //or phaseRewind would have cleared it) is not processed twice
+        bool alreadyCommitted = false;
+        if (_resumeAfterCommitted) {
+            _resumeAfterCommitted = false;
+            unsigned int ch = 0;
+            std::string chash;
+            alreadyCommitted = db->dsGetCommittedAnchor(ch, chash) && (ch == static_cast<unsigned int>(_height)) &&
+                               (chash == blockData.hash) && (blockData.hash == hash);
+        }
+
         //record the oracle DGB/USD price this block commits to, if any.  (Was called twice in a
         //row: merge 0be3b9a kept both copies of the same change.  Harmless to the data - the
         //epoch guard and INSERT OR IGNORE - but on blocks with no commitment yet the second
         //call fetched the coinbase from DigiByte Core again for nothing.)
-        if (shouldTrackDigiDollar() && !blockData.tx.empty()) {
+        if (shouldTrackDigiDollar() && !blockData.tx.empty() && !alreadyCommitted) {
             captureOracleCommitment(blockData.height, blockData.tx[0]);
         }
 
         //process each tx in block
-        if (needsAssetProcessing) {
+        if (needsAssetProcessing && !alreadyCommitted) {
             _changedAddresses.clear(); //anything left by a block that threw part way
             db->startTransaction();
             for (string& tx: blockData.tx)
@@ -901,7 +930,7 @@ void ChainAnalyzer::phaseSync() {
             }
         }
 
-        if (!fastMode) {
+        if (!fastMode && !alreadyCommitted) {
             //near the tip: let event stream subscribers know a block was processed
             EventBroadcaster::GetInstance()->broadcast(
                     "{\"event\":\"newBlock\",\"height\":" + to_string(_height) +

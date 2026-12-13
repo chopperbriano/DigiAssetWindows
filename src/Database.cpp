@@ -1935,6 +1935,23 @@ void Database::dsSetCommittedAnchor(unsigned int height, const std::string& hash
     if (rc != SQLITE_DONE) throw exceptionFailedUpdate();
 }
 
+bool Database::dsGetCommittedAnchor(unsigned int& height, std::string& hash) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(_db, "SELECT height, hash FROM dsanchor WHERE id=1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        throw exceptionFailedSelect();
+    }
+    bool committed = false;
+    if ((sqlite3_step(stmt) == SQLITE_ROW) && (sqlite3_column_type(stmt, 0) != SQLITE_NULL) &&
+        (sqlite3_column_type(stmt, 1) != SQLITE_NULL)) {
+        height = static_cast<unsigned int>(sqlite3_column_int64(stmt, 0));
+        Blob b(sqlite3_column_blob(stmt, 1), sqlite3_column_bytes(stmt, 1));
+        hash = b.toHex();
+        committed = true;
+    }
+    sqlite3_finalize(stmt);
+    return committed;
+}
+
 std::string Database::dsBindIdentity(const std::string& profile, const std::string& genesis,
                                     const std::string& decoderSemantics, const std::string& decoderCommit) {
     for (char c: profile + genesis) {

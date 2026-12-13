@@ -388,6 +388,22 @@ TEST_F(DSAssetDatabase, startupRepairAboveAnchorKeepsGeneration) {
     EXPECT_EQ(a.rewinds, 0u);
 }
 
+//P031-D02: the sync-error recovery keeps the newest block when the anchor names exactly it
+TEST_F(DSAssetDatabase, committedAnchorIsReadBackForResume) {
+    unsigned int h = 0;
+    string hash;
+    EXPECT_FALSE(db->dsGetCommittedAnchor(h, hash));      //nothing committed: the newest block is partial
+    commitBlock(6);
+    ASSERT_TRUE(db->dsGetCommittedAnchor(h, hash));
+    EXPECT_EQ(h, 6u);
+    EXPECT_EQ(hash, blockHash(6));
+    EXPECT_EQ(db->getBlockHash(6), hash);                  //the comparison the recovery makes
+    db->clearBlocksAboveHeight(6);                         //a partial block 6 would be discarded instead
+    ASSERT_TRUE(db->dsGetCommittedAnchor(h, hash));
+    EXPECT_EQ(h, 5u);
+    EXPECT_EQ(hash, blockHash(5));
+}
+
 TEST_F(DSAssetDatabase, rewindMovesAnchorAndChangesGeneration) {
     commitBlock(6);
     db->clearBlocksAboveHeight(4); //phaseRewind: data at >= 4 deleted, block 4 to be reprocessed

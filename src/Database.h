@@ -665,6 +665,8 @@ public:
     //dsidentity (the network the database is bound to).
     void dsEnsureTables();
     void dsSetCommittedAnchor(unsigned int height, const std::string& hash); //call inside the block's transaction
+    //P031-D02: the committed position, if any (false = nothing committed)
+    bool dsGetCommittedAnchor(unsigned int& height, std::string& hash);
     //"" on success, else why refused.  Records schema, a random instance id, the decoder
     //semantics and every decoder commit that indexed into the database (Phase 02.1, REV-08).
     std::string dsBindIdentity(const std::string& profile, const std::string& genesis,

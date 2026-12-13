@@ -134,6 +134,9 @@ private:
     std::atomic<int> _state{STOPPED}; // atomic: written by the analyzer thread AND the RPC/stats path
     int _height;
     std::string _nextHash;
+    //P031-D02: set by the in-process error recovery when the newest block is already committed
+    //(anchor == that block): phaseSync then resumes after it instead of discarding and replaying it
+    bool _resumeAfterCommitted = false;
 
     //config variables(chain data)
     int _pruneAge; //number of blocks to keep for roll back protection(-1 don't prune, default is 1 day)
