@@ -81,8 +81,10 @@ Get-Raw 'pool/deploy/Caddyfile'             (Join-Path $deploy 'Caddyfile')
 # live refresh below the next time it runs.
 # Every file of the site, not just the page: a page that needs a new file (an icon, the QR script) would
 # otherwise go live without it. Add a file here when site/ gains one.
-$siteFiles = @('index.html', 'favicon.svg', 'qrcode.min.js')
-foreach ($f in $siteFiles) { Get-Raw "pool/deploy/site/$f" (Join-Path $deploy "site\$f") }
+$siteFiles = @('index.html', 'favicon.svg', 'qrcode.min.js',
+               'fonts/archivo.woff2', 'fonts/geist.woff2', 'fonts/geist-mono.woff2',
+               'fonts/OFL-archivo.txt', 'fonts/OFL-geist.txt', 'fonts/OFL-geistmono.txt')
+foreach ($f in $siteFiles) { Get-Raw "pool/deploy/site/$f" (Join-Path $deploy ("site\" + ($f -replace '/', '\'))) }
 Get-Raw 'pool/deploy/backup-digistamp.ps1'  (Join-Path $deploy 'backup-digistamp.ps1')
 Get-Raw 'pool/deploy/pool-autostart.ps1'    (Join-Path $deploy 'pool-autostart.ps1')
 # The watchdog task runs <Root>\pool-autostart.ps1; keep that copy current too (the
@@ -134,7 +136,7 @@ if ((Test-Path $liveCaddyfile) -and (Test-Path $tmplCaddyfile)) {
 # page is live on the next request - no restart needed).
 $liveSite = Join-Path $CaddyDir 'site'
 if (Test-Path $liveSite) {
-    foreach ($f in $siteFiles) { Get-Raw "pool/deploy/site/$f" (Join-Path $liveSite $f) }
+    foreach ($f in $siteFiles) { Get-Raw "pool/deploy/site/$f" (Join-Path $liveSite ($f -replace '/', '\')) }
     Say "  live website refreshed at $liveSite ($($siteFiles -join ', '))" 'Green'
 } else {
     Say "  ($liveSite not found - skipping live site refresh; pass -CaddyDir if it's elsewhere)" 'Yellow'
