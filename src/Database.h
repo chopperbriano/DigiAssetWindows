@@ -736,6 +736,9 @@ public:
     void setBeenPrunedUTXOHistory(int height);     //-1 = never
     void setBeenPrunedVoteHistory(int height);     //-1 = never
     void setBeenPrunedNonAssetUTXOHistory(bool state);
+    //Phase 03.1: DigiScript full-history verification profile binding (permanent; see ChainAnalyzer::phasePrune)
+    bool getFullHistoryBound();
+    void setFullHistoryBound();
 
     //kyc table
     void

@@ -78,6 +78,8 @@ namespace DSAsset {
         //REV-06: true (with the height) if the indexer pruned spent outputs and block rows
         //below that height (flags.wasPrunedUTXOHistory); false if it never pruned
         bool prunedBelow(uint64_t& height);
+        //Phase 03.1: a flags row (wasPruned*History, dsassetFullHistory); defaultValue when absent
+        int64_t flagInt(const std::string& key, int64_t defaultValue);
     };
 
 } // namespace DSAsset

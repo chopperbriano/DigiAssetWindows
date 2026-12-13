@@ -814,3 +814,17 @@ TEST(DSAssetCapabilities, onlyProvenScriptTypesCarryAssets) {
     EXPECT_EQ(m.count("multisig"), 0u);
     EXPECT_EQ(m.count("nonstandard"), 0u);
 }
+
+//Phase 03.1: the verification profile is explicit; unknown names are refused, never defaulted
+TEST(DSAssetCapabilities, verificationProfileExplicitUnknownRefused) {
+    std::string why;
+    EXPECT_TRUE(DSAsset::setVerificationProfile("standard", why));
+    EXPECT_FALSE(DSAsset::fullHistoryProfile());
+    EXPECT_TRUE(DSAsset::setVerificationProfile("fullhistory", why));
+    EXPECT_TRUE(DSAsset::fullHistoryProfile());
+    EXPECT_FALSE(DSAsset::setVerificationProfile("archival", why));
+    EXPECT_NE(why.find("unknown verification profile"), std::string::npos);
+    EXPECT_TRUE(DSAsset::fullHistoryProfile()); //a refused name changes nothing
+    EXPECT_TRUE(DSAsset::setVerificationProfile("", why)); //empty = standard (the default)
+    EXPECT_FALSE(DSAsset::fullHistoryProfile());
+}

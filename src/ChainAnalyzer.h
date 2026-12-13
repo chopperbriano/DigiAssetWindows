@@ -45,6 +45,7 @@ public:
     //trackdigidollar as loaded - public so the web console can say "not tracked"
     //instead of showing a DigiDollar index that will never finish
     bool shouldTrackDigiDollar() const;
+    int getPruneAge() const; //Phase 03.1: -1 = pruning disabled
 
     //load/save config
     void setFileName(const std::string& fileName);
@@ -206,6 +207,7 @@ private:
     static const unsigned int REPEAT_FAILURE_PAUSE_SECONDS = 15;
     unsigned int _lastRewindHeight = 0;   //height the last rewind landed on
     unsigned int _repeatRewindCount = 0;  //number of times in a row we have rewound to it
+    bool _fullHistoryPruneRefused = false; //Phase 03.1: logged once
     void pause(unsigned int seconds); //sleeps but gives up early if a shutdown was requested
     // NOTE: upstream's _lastErrorMessage/_repeatErrorCount/handleSyncError are NOT carried
     // over. This fork already tracks the same thing as _lastError/_errorCount, and does it
@@ -215,7 +217,8 @@ private:
     // the partially-written block, which handleSyncError does not do. See mainFunction().
 
     //phases functions
-    void phaseRewind();//detect a fork at the current height and roll the DB back to the fork point
+    void phaseRewind(); //detect a fork at the current height and roll the DB back to the fork point
+    std::string resumeHash(unsigned int height); //P031-D01: stored hash to compare with Core on resume
     void phaseSync();  //main catch-up/tip-follow loop: fetch, process, and store each block
     void phasePrune(); //drop history older than the prune window when it's time to prune
     void phaseDigiDollarBackfill(); //rewind to DigiDollar activation and re-scan when first enabled

@@ -11,6 +11,7 @@
 //
 
 #include "ChainAnalyzer.h"
+#include "DSAsset/Api.h"
 #include "DSAsset/NetworkProfile.h"
 #include "EventBroadcaster.h"
 #include "AppMain.h"
@@ -166,6 +167,10 @@ void ChainAnalyzer::saveConfig() {
 }
 
 
+int ChainAnalyzer::getPruneAge() const {
+    return _pruneAge;
+}
+
 bool ChainAnalyzer::shouldPruneExchangeHistory() const {
     return _pruneExchangeHistory;
 }
@@ -308,7 +313,11 @@ void ChainAnalyzer::startupFunction() {
     db->disableWriteVerification();
     _writeVerificationRestored = false;
 
-    _nextHash = dgb->getBlockHash(_height);
+    //P031-D01: the hash the index stored for _height, not Core's.  Taking Core's hash here meant a
+    //reorganisation of exactly this block while DigiAssetWindows was stopped was never seen: the
+    //block's data was re-read from Core's new block but its header row kept the abandoned hash.
+    //phaseRewind compares the two and walks back like any other fork.
+    _nextHash = resumeHash(_height);
 
     //clear the block we left off on just in case it was partially processed
     log->addMessage("Repairing database from shutdown");
@@ -512,10 +521,11 @@ void ChainAnalyzer::mainFunction() {
             _height = db->getBlockHeight();          // last fully-committed block (good)
             //P03-D02: after a reorganisation to a chain with FEWER blocks than the index, Core has
             //no block at _height and getblockhash threw here forever. phaseRewind walks it back.
+            //P031-D01: otherwise the stored hash, compared with Core in phaseRewind (see startupFunction)
             if (dgb->getBlockCount() < static_cast<uint>(_height)) {
                 _nextHash = SHORTER_CHAIN_SENTINEL;
             } else {
-                _nextHash = dgb->getBlockHash(_height);
+                _nextHash = resumeHash(_height);
             }
             db->clearBlocksAboveHeight(_height);     // discard the partially-written failed block
         }
@@ -681,6 +691,23 @@ void ChainAnalyzer::watchdogTask() {
  * rewind reaches a height that was already pruned, it calls restart() to resync
  * from block 1. No-op when no fork is detected.
  */
+/**
+ * P031-D01: the hash to resume from at height: the one the index stored, so phaseRewind can compare
+ * it with Core's.  Height 1 is the network seed row and a missing row (headers batched before the
+ * asset era) has nothing to compare; both keep the previous behaviour (Core's hash).
+ */
+string ChainAnalyzer::resumeHash(unsigned int height) {
+    AppMain* main = AppMain::GetInstance();
+    if (height > 1) {
+        try {
+            return main->getDatabase()->getBlockHash(height);
+        } catch (const Database::exceptionDataPruned&) {
+            //no stored row: fall through
+        }
+    }
+    return main->getDigiByteCore()->getBlockHash(height);
+}
+
 void ChainAnalyzer::phaseRewind() {
     Log* log = Log::GetInstance();
     watchdogWorkingOn("rewinding from height " + to_string(_height));
@@ -1141,6 +1168,17 @@ void ChainAnalyzer::phasePrune() {
 
     //prune the data
     Database* db = AppMain::GetInstance()->getDatabase();
+
+    //Phase 03.1: an index bound to the DigiScript full-history verification profile is never
+    //pruned, whatever the configuration says later (startup refuses a pruning configuration;
+    //this is the second line).  Leaving the profile needs a different database.
+    if (db->getFullHistoryBound()) {
+        if (!_fullHistoryPruneRefused) {
+            Log::GetInstance()->addMessage("Pruning refused: this database is bound to the full-history verification profile", Log::CRITICAL);
+            _fullHistoryPruneRefused = true;
+        }
+        return;
+    }
     if (shouldPruneExchangeHistory()) db->pruneExchange(min(pruneHeight, _height - DigiAsset::EXCHANGE_RATE_LENIENCY));
     if (shouldPruneUTXOHistory()) db->pruneUTXO(pruneHeight);
     if (shouldPruneVoteHistory()) db->pruneVote(pruneHeight);

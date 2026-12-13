@@ -53,6 +53,27 @@ namespace DSAsset {
         return DSASSET_DECODER_COMMIT;
     }
 
+    namespace {
+        std::atomic<bool> g_fullHistory{false}; //Phase 03.1 full-history verification profile
+    }
+
+    bool setVerificationProfile(const std::string& name, std::string& why) {
+        if (name.empty() || (name == "standard")) {
+            g_fullHistory.store(false);
+            return true;
+        }
+        if (name == "fullhistory") {
+            g_fullHistory.store(true);
+            return true;
+        }
+        why = "unknown verification profile '" + name + "' (standard or fullhistory)";
+        return false;
+    }
+
+    bool fullHistoryProfile() {
+        return g_fullHistory.load();
+    }
+
     std::string anchorId(const AnchorFields& f) {
         //length-prefixed fields: no separator inside a field can make two anchors collide
         std::string canonical = "dsasset-anchor/2";
@@ -186,7 +207,8 @@ namespace DSAsset {
         //createrawtransaction, also wallet-free, is the only other Core call on this path)
         bool coreMethodAllowed(const std::string& method) {
             static const std::set<std::string> allowed = {"getblockchaininfo", "getblockhash", "getblockheader", "getrawtransaction",
-                                                          "gettxout", "decoderawtransaction", "validateaddress", "getnetworkinfo"};
+                                                          "gettxout", "decoderawtransaction", "validateaddress", "getnetworkinfo",
+                                                          "getindexinfo"}; //Phase 03.1: full-history profile (read only)
             return allowed.count(method) != 0;
         }
 
@@ -470,11 +492,50 @@ namespace DSAsset {
             return c;
         }
 
+        //Phase 03.1 full-history profile: "" when the index is bound to the profile and never
+        //pruned, and Core is unpruned with a synced transaction index; else the reason.  Facts go to
+        //out.  An unreadable answer is a refusal, never an assumption.
+        std::string fullHistoryProblem(Snapshot& s, Json::Value& out) {
+            out["profile"] = "fullhistory";
+            bool bound = s.flagInt(FULL_HISTORY_FLAG, 0) == 1;
+            out["indexBound"] = bound;
+            if (!bound) return "the index database is not bound to the full-history profile";
+            for (const char* f: {"wasPrunedUTXOHistory", "wasPrunedExchangeHistory", "wasPrunedVoteHistory"}) {
+                int64_t v = s.flagInt(f, -1);
+                if (v > 0) {
+                    out["indexPrunedBelow"] = Json::Value(u64s(static_cast<uint64_t>(v)));
+                    return std::string("the index pruned history (") + f + " " + std::to_string(v) + ")";
+                }
+            }
+            out["indexNeverPruned"] = true;
+            try {
+                Json::Value info = coreCall("getblockchaininfo", args());
+                bool pruned = !info["pruned"].isBool() || info["pruned"].asBool();
+                out["corePruned"] = pruned;
+                if (pruned) return "DigiByte Core is pruned (or did not say it is not): historical blocks are not all available";
+                Json::Value p = args();
+                p.append("txindex");
+                Json::Value idx = coreCall("getindexinfo", p);
+                bool synced = idx.isObject() && idx.isMember("txindex") && idx["txindex"]["synced"].isBool() && idx["txindex"]["synced"].asBool();
+                out["coreTxindexSynced"] = synced;
+                if (!synced) return "DigiByte Core's transaction index (-txindex=1) is absent or not synced";
+            } catch (const DigiByteException& e) {
+                out["coreReadable"] = false;
+                return "DigiByte Core's history state could not be read: " + e.getMessage();
+            }
+            return "";
+        }
+
         //anchored methods additionally need an index this binary may vouch for
         void requireUsableIdentity(Snapshot& s) {
             std::string why;
             std::string code = identityProblem(readIdentity(s), why);
             if (!code.empty()) throw ApiError(ERR_UNAVAILABLE, code, why);
+            if (g_fullHistory.load()) {
+                Json::Value facts(Json::objectValue);
+                std::string gap = fullHistoryProblem(s, facts);
+                if (!gap.empty()) throw ApiError(ERR_UNAVAILABLE, "HISTORY_INCOMPLETE", "full-history verification profile: " + gap);
+            }
         }
 
         //coverage (REV-06/07): every block fromHeight..toHeight was asset processed by this
@@ -517,6 +578,14 @@ namespace DSAsset {
             c["verified"] = cov.verified;
             c["prunedBelowHeight"] = cov.pruned ? Json::Value(u64s(cov.prunedBelow)) : Json::Value(Json::nullValue);
             c["complete"] = cov.verified && !cov.pruned;
+            c["verificationProfile"] = g_fullHistory.load() ? "fullhistory" : "standard";
+            if (g_fullHistory.load()) {
+                Json::Value facts(Json::objectValue);
+                std::string gap = fullHistoryProblem(s, facts);
+                facts["satisfied"] = gap.empty();
+                if (!gap.empty()) facts["problem"] = gap;
+                c["fullHistory"] = facts;
+            }
             c["meaning"] = "every transaction in blocks fromHeight..toHeight has been asset processed and committed; "
                            "below prunedBelowHeight spent outputs and block rows were deleted, so history there is incomplete";
             return c;

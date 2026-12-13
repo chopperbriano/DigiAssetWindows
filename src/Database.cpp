@@ -1616,6 +1616,20 @@ int Database::getBeenPrunedExchangeHistory() {
 }
 
 /**
+ * Phase 03.1: true once the database is bound to the full-history verification profile
+ */
+bool Database::getFullHistoryBound() {
+    return getFlagInt("dsassetFullHistory", 0) == 1;
+}
+
+/**
+ * Phase 03.1: binds the database to the full-history verification profile (never unset here)
+ */
+void Database::setFullHistoryBound() {
+    setFlagInt("dsassetFullHistory", 1);
+}
+
+/**
  * Gets the value of wasPrunedUTXOHistory flag from the database
  * Possible Errors:
  *  exceptionFailedSelect

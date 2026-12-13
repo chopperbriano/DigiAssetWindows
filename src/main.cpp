@@ -594,6 +594,61 @@ int main(int argc, char* argv[]) {
     main->setChainAnalyzer(&analyzer);
 
     /**
+     * Phase 03.1: DigiScript full-history verification profile.  Explicit (dsassetverificationprofile=
+     * fullhistory), and once a database is bound to it the binding is permanent: it is never pruned
+     * and the profile stays on.  Refuses to start rather than prune or silently downgrade:
+     *  - a pruning configuration (pruneage other than -1)
+     *  - a database that already pruned history (a fresh database is required; never reindexed here)
+     *  - an unknown profile name
+     */
+    {
+        std::string profile = config.getString("dsassetverificationprofile", "standard");
+        bool bound = false;
+        try {
+            bound = db->getFullHistoryBound();
+        } catch (...) {
+            bound = false;
+        }
+        if (bound && (profile != "fullhistory")) {
+            log->addMessage("This database is bound to the full-history verification profile; it stays on (configured: " + profile + ")",
+                            Log::WARNING);
+            profile = "fullhistory";
+        }
+        std::string why;
+        bool ok = DSAsset::setVerificationProfile(profile, why);
+        if (ok && (profile == "fullhistory")) {
+            if (analyzer.getPruneAge() != -1) {
+                ok = false;
+                why = "the full-history verification profile needs pruneage=-1 (configured " + std::to_string(analyzer.getPruneAge()) + ")";
+            }
+            std::vector<std::pair<std::string, int>> pruned;
+            try {
+                pruned = {{"wasPrunedUTXOHistory", db->getBeenPrunedUTXOHistory()},
+                          {"wasPrunedExchangeHistory", db->getBeenPrunedExchangeHistory()},
+                          {"wasPrunedVoteHistory", db->getBeenPrunedVoteHistory()}};
+            } catch (...) {
+                pruned = {{"pruning flags unreadable", 1}}; //unreadable: refuse
+            }
+            for (const auto& f: pruned) {
+                if (ok && (f.second > 0)) {
+                    ok = false;
+                    why = "this database already pruned history (" + f.first + " " + std::to_string(f.second) +
+                          "); the full-history profile needs a database that never pruned";
+                }
+            }
+            if (ok && !bound) {
+                db->setFullHistoryBound();
+                log->addMessage("Database bound to the full-history verification profile: it will never be pruned", Log::WARNING);
+            }
+        }
+        if (!ok) {
+            log->addMessage("Verification profile refused: " + why + " - not starting", Log::CRITICAL);
+            try { ipfs.stop(); } catch (...) {}
+            return 3;
+        }
+    }
+
+    /**
      * Start RPC Server. start() is non-blocking — it spawns the Server's own
      * accept thread — so we no longer wrap it in a detached thread here. The
      * shared_ptr is held at function scope so the Server outlives shutdown

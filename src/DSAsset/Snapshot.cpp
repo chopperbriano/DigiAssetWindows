@@ -212,6 +212,13 @@ namespace DSAsset {
         return b.step();
     }
 
+    int64_t Snapshot::flagInt(const std::string& key, int64_t defaultValue) {
+        Stmt s(_db, "SELECT value FROM flags WHERE key=?;");
+        s.bindText(1, key);
+        if (!s.step() || s.isNull(0)) return defaultValue;
+        return s.i64(0);
+    }
+
     bool Snapshot::prunedBelow(uint64_t& height) {
         Stmt s(_db, "SELECT value FROM flags WHERE key='wasPrunedUTXOHistory';");
         height = 0;

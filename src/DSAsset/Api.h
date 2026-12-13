@@ -105,6 +105,15 @@ namespace DSAsset {
     //REV-14: lineage checkpoints beside chain.db (default on)
     void setLineageCheckpoints(bool enabled);
 
+    //Phase 03.1: full-history verification profile.  The database flag that binds an index to it
+    //(set by main before the chain analyzer starts; once set, ChainAnalyzer::phasePrune never prunes)
+    constexpr const char* FULL_HISTORY_FLAG = "dsassetFullHistory";
+    //"standard" (default: pruned history is refused per request, P03-C01) or "fullhistory" (every
+    //anchored request additionally requires an index that never pruned and a Core node that is
+    //unpruned with a synced -txindex).  Call once, before the listener starts.
+    bool setVerificationProfile(const std::string& name, std::string& why);
+    bool fullHistoryProfile();
+
 } // namespace DSAsset
 
 #endif
