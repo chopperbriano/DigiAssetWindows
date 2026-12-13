@@ -37,7 +37,7 @@
 using namespace std;
 
 namespace {
-    //never equal to a block hash: forces phaseRewind to walk back from a height Core does not have
+    //never equal to a block hash: forces phaseRewind to walk back (P03-D02, P03-D04)
     const std::string SHORTER_CHAIN_SENTINEL = "core-active-chain-shorter-than-index";
 } // namespace
 
@@ -697,6 +697,17 @@ void ChainAnalyzer::phaseRewind() {
         return (h > coreHeight) ? string() : dgb->getBlockHash(h);
     };
     string hash = coreHashAt(_height);
+    //P03-D04: _nextHash is taken from Core itself at startup and after a sync error, so a
+    //reorganisation that happened BELOW _height while DigiAssetWindows was stopped (or between
+    //passes) was never seen and the index kept rows from blocks Core had abandoned.  The last
+    //committed block is compared with Core as well; a mismatch walks back like any other fork.
+    if ((hash == _nextHash) && (_height > 1)) {
+        try {
+            if (db->getBlockHash(_height - 1) != coreHashAt(_height - 1)) _nextHash = SHORTER_CHAIN_SENTINEL;
+        } catch (const Database::exceptionDataPruned&) {
+            //block not stored (pruned header range): nothing to compare, as before
+        }
+    }
     if (hash != _nextHash) {
         //Only logged once there is really something to rewind. Upstream (90f0ea6) hit
         //millions of meaningless "Rewinding Phase Started" lines by logging this before
