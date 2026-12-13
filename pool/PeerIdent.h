@@ -241,6 +241,27 @@ namespace PeerIdent {
             else if (c >= '0' && c <= '9') { o[n] = o[n] * 10 + (c - '0'); if (o[n] > 255) { numeric = false; break; } }
             else { numeric = false; break; }
         }
+        // A host ending in a number is an IP address, and resolvers accept many spellings of one:
+        // 127.1, 0x7f.0.0.1, 0177.0.0.1 (octal) and 2130706433 all mean 127.0.0.1, and only the
+        // canonical four-part form is checked below.  So it must be exactly that form: four
+        // decimal parts, no leading zeros.  A trailing dot ("127.0.0.1.") is refused too.
+        if (lc.back() == '.') return false;
+        {
+            size_t lastDot = lc.rfind('.');
+            std::string lastLabel = lc.substr(lastDot + 1);
+            bool lastNumeric = !lastLabel.empty();
+            for (char c: lastLabel) if (c < '0' || c > '9') lastNumeric = false;
+            if (lastNumeric) {
+                if (!numeric || n != 3) return false;
+                size_t start = 0;
+                for (int part = 0; part < 4; part++) {
+                    size_t end = lc.find('.', start);
+                    std::string label = lc.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
+                    if (label.empty() || (label.size() > 1 && label[0] == '0')) return false;
+                    start = end + 1;
+                }
+            }
+        }
         if (numeric && n == 3) {
             if (o[0] == 0 || o[0] == 10 || o[0] == 127) return false;
             if (o[0] == 169 && o[1] == 254) return false;

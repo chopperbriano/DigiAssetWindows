@@ -42,7 +42,7 @@ namespace CurlHandler {
     std::string post(const std::string& url, const std::map<std::string, std::string>& data = {}, unsigned int timeout = 0, size_t maxBytes = 0);
     // Raw JSON POST. Returns the HTTP status code via statusCode, body via responseBody.
     // Throws on transport/network errors only; non-2xx is NOT an exception.
-    long postJson(const std::string& url, const std::string& body, std::string& responseBody, unsigned int timeout = 0);
+    long postJson(const std::string& url, const std::string& body, std::string& responseBody, unsigned int timeout = 0, size_t maxBytes = 0);
     // Multipart/form-data POST uploading content as an in-memory file attachment
     // (needed for the IPFS "add" API endpoint). Returns the response body.
     std::string postFile(const std::string& url, const std::string& fieldName, const std::string& fileName,

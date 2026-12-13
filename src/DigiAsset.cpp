@@ -85,6 +85,10 @@ vector<uint8_t> DigiAsset::calcSimpleScriptPubKey(const vin_t& vinData) {
         //dgb1 address
         //return 0014 + ripmd160(sha256(vinData.txwitness.end()))
         vector<uint8_t> result{0x00, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        //No scriptSig and no witness (a coinbase, or an anyone-can-spend input a miner included):
+        //back() on an empty vector is undefined behaviour and crashed the node.  processIssuance
+        //treats out_of_range as an invalid issuance.
+        if (vinData.txinwitness.empty()) throw out_of_range("input has neither scriptSig nor witness");
         Blob lastPart{vinData.txinwitness.back()};
         insertSRHash(lastPart.vector(), result, 2);
         return result;
@@ -322,28 +326,38 @@ void DigiAsset::decodeAssetTxHeader(const getrawtransaction_t& txData, unsigned 
         return;
     }
 
-    //check encoded data on output 1 has correct header
-    dataStream = BitIO::makeHexString(txData.vout[iO].scriptPubKey.hex);
-    if (dataStream.getLength() < DIGIASSET_MIN_POSSIBLE_LENGTH) {
-        return; //fc8ac69d67c298152a8b93b1b7a054e28427f02e69025249e09be123de2986f3 has an OP_RETURN with no extra data after.  This prevents error
-    }
-    if (!dataStream.checkIsBitcoinOpReturn()) {
-        return; //not an OP_RETURN
-    }
-    if (dataStream.getBitcoinDataHeader() != BITIO_BITCOIN_TYPE_DATA) {
-        return; //not data
-    }
-    dataStream = dataStream.copyBitcoinData(); //strip the header out
+    //Anyone can put any bytes in an OP_RETURN, so a header too short to read is not a DigiAsset.
+    //BitIO throws out_of_range when it runs off the end (e.g. a 1 byte push: 6a0144515151) or meets
+    //a reserved opcode.  Nothing above this caught that, so the indexer retried the block forever -
+    //one cheap transaction stalled every node.  No balance can change: a node without this check
+    //never got past the block at all.
+    try {
+        //check encoded data on output 1 has correct header
+        dataStream = BitIO::makeHexString(txData.vout[iO].scriptPubKey.hex);
+        if (dataStream.getLength() < DIGIASSET_MIN_POSSIBLE_LENGTH) {
+            return; //fc8ac69d67c298152a8b93b1b7a054e28427f02e69025249e09be123de2986f3 has an OP_RETURN with no extra data after.  This prevents error
+        }
+        if (!dataStream.checkIsBitcoinOpReturn()) {
+            return; //not an OP_RETURN
+        }
+        if (dataStream.getBitcoinDataHeader() != BITIO_BITCOIN_TYPE_DATA) {
+            return; //not data
+        }
+        dataStream = dataStream.copyBitcoinData(); //strip the header out
 
-    if (dataStream.getBits(16) != 0x4441) {
-        return; //not asset tx
+        if (dataStream.getBits(16) != 0x4441) {
+            return; //not asset tx
+        }
+
+        //get version number
+        version = dataStream.getBits(8);
+
+        //get opcode
+        opcode = dataStream.getBits(8);
+    } catch (const out_of_range&) {
+        version = 0;
+        opcode = 0;
     }
-
-    //get version number
-    version = dataStream.getBits(8);
-
-    //get opcode
-    opcode = dataStream.getBits(8);
 }
 
 /**

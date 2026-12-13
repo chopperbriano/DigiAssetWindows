@@ -1,0 +1,104 @@
+name: Linux build + unit tests
+
+# Builds the node + CLI with gcc on Ubuntu from linux/CMakeLists.txt and runs the
+# no-external-deps unit test suite. This is a separate build from the Windows one
+# (windows-build.yml) and does not touch it: it exists so the fork's changes stay
+# usable by anyone building DigiAsset Core on Linux.
+
+on:
+  push:
+    # chopperbriano-tweaks: this tree published to the DigiAsset_Core fork for Linux users
+    branches: [ master, linux-build, chopperbriano-tweaks ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Only googletest is needed here. The other submodules (vcpkg, jsoncpp,
+      # libjson-rpc-cpp) are the Windows build's vendored dependencies; Linux uses
+      # the distribution's packages instead.
+      - name: Fetch googletest
+        run: git submodule update --init --depth 1 tests/lib/googletest
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libboost-dev libjsoncpp-dev libcurl4-openssl-dev libsqlite3-dev
+
+      - name: Configure
+        run: cmake -S linux -B build-linux -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON
+
+      # Both builds regenerate the committed RPC method list from RPC/Methods; they
+      # must agree, or the two platforms would register different commands.
+      - name: RPC method list matches the committed one
+        run: git diff --exit-code -- src/RPC/MethodList.h src/RPC/MethodList.cpp
+
+      - name: Build node + CLI + unit tests
+        run: cmake --build build-linux -j"$(nproc)" --target digiasset_core digiasset_core-cli Unit_Tests_run -- -k   # -k: report every error, not just the first
+
+      - name: Run unit tests
+        working-directory: build-linux
+        run: ./Unit_Tests_run
+
+      # No node is running here, so the CLI must say so. That exercises the real
+      # libcurl error path, which Windows replaces with its WinHTTP stand-in: a
+      # wrong CURLcode mapping would print a generic error instead.
+      - name: CLI reports an offline node
+        working-directory: build-linux
+        run: |
+          out="$(./digiasset_core-cli getblockcount)"
+          echo "$out"
+          echo "$out" | grep -q "RPC Service is down"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: digiasset_core-linux-x86_64
+          path: |
+            build-linux/digiasset_core
+            build-linux/digiasset_core-cli
+
+  # The same unit tests, built with AddressSanitizer + UndefinedBehaviorSanitizer.
+  # A buffer overrun, use-after-free, leak or undefined behaviour anywhere the tests
+  # reach fails this job with a stack trace, instead of passing silently as it can
+  # in a normal build.
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch googletest
+        run: git submodule update --init --depth 1 tests/lib/googletest
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libboost-dev libjsoncpp-dev libcurl4-openssl-dev libsqlite3-dev
+
+      - name: Configure (ASan + UBSan)
+        run: cmake -S linux -B build-asan -DCMAKE_BUILD_TYPE=Debug -DBUILD_TEST=ON -DSANITIZE=ON
+
+      - name: Build unit tests
+        run: cmake --build build-asan -j"$(nproc)" --target Unit_Tests_run digiasset_core-cli
+
+      - name: Run unit tests under the sanitizers
+        working-directory: build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./Unit_Tests_run
+
+      - name: CLI under the sanitizers
+        working-directory: build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./digiasset_core-cli getblockcount | grep -q "RPC Service is down"

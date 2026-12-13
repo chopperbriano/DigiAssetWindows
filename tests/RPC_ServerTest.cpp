@@ -229,6 +229,35 @@ TEST_F(RPCServerTest, requestWithoutBlankLineRejected) {
     EXPECT_NE(response.find("\"code\":" + to_string(HTTP_BAD_REQUEST)), string::npos) << response;
 }
 
+// A client that connects and never sends is let go at the 10 s header deadline.  On Linux asio's
+// blocking read ignores SO_RCVTIMEO, so until the deadline was enforced by polling such a client
+// held a worker forever, and rpcparallel of them stopped the RPC answering anyone.
+TEST_F(RPCServerTest, idleClientIsDisconnected) {
+    boost::asio::io_context io;
+    tcp::socket sock(io);
+    sock.connect(tcp::endpoint(boost::asio::ip::address_v4::loopback(), OPEN_PORT));
+    sock.non_blocking(true);
+
+    auto start = chrono::steady_clock::now();
+    bool released = false;
+    char buf[64];
+    while (chrono::steady_clock::now() - start < chrono::seconds(20)) {
+        boost::system::error_code ec;
+        sock.read_some(boost::asio::buffer(buf), ec);
+        if (ec == boost::asio::error::would_block) {
+            this_thread::sleep_for(chrono::milliseconds(100));
+            continue;
+        }
+        released = true; //closed or reset: the server let go
+        break;
+    }
+    EXPECT_TRUE(released) << "server still holds an idle connection after 20 s";
+
+    //and it still answers
+    Json::Value body = rpcCall(OPEN_PORT, R"({"method":"version","params":[]})");
+    EXPECT_TRUE(body["error"].isNull()) << body.toStyledString();
+}
+
 TEST_F(RPCServerTest, invalidJsonRejected) {
     Json::Value response = rpcCall(OPEN_PORT, "this is not json");
     EXPECT_EQ(response["error"]["code"].asInt(), RPC_PARSE_ERROR);

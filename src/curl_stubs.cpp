@@ -268,6 +268,15 @@ static CURLcode ensureSession(CurlHandle* h, DWORD timeout) {
                 ;
         WinHttpSetOption(h->hSession, WINHTTP_OPTION_SECURE_PROTOCOLS,
                          &secureProtocols, sizeof(secureProtocols));
+
+        // Never follow redirects, as real libcurl does unless CURLOPT_FOLLOWLOCATION is set (and
+        // nothing here sets it). WinHTTP's default follows them, and re-sends a POST body on a
+        // 307/308 - so an http:// pool, or anyone in the middle of that connection, could bounce
+        // the node's keepalive (pool secret and all) to any address, including the local IPFS
+        // admin API on 127.0.0.1:5001, which has no authentication.
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(h->hSession, WINHTTP_OPTION_REDIRECT_POLICY,
+                         &redirectPolicy, sizeof(redirectPolicy));
     }
     // Always refresh timeouts in case they changed via CURLOPT_TIMEOUT.
     // Args are (resolve, connect, send, receive). The first two now come from

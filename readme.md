@@ -222,6 +222,7 @@ people never need. See **[POOL-SETUP.md](POOL-SETUP.md)**.
 - **[CHEATSHEET.md](CHEATSHEET.md)** — one page, every script, by role.
 - **[POOL-SETUP.md](POOL-SETUP.md)** — run a Permanent Storage Pool.
 - **[BUILDING.md](BUILDING.md)** — build from source (developers only).
+- **[linux/README.md](linux/README.md)** — build the node and CLI on Linux, with this fork's changes.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — how the pieces fit together.
 - **[CHANGELOG.md](CHANGELOG.md)** — release history.
 - **[Releases](https://github.com/chopperbriano/DigiAssetWindows/releases)** — the `.exe`s and scripts for each build.

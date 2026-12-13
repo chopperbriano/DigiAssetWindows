@@ -450,9 +450,19 @@ function applyStatus(d){
   document.getElementById('topIndex').textContent=fmt(a.topIndex);
   var body=document.getElementById('recentBody');
   if(a.recent && a.recent.length){
-    body.innerHTML=a.recent.map(function(r){
-      return '<tr><td class="idx">#'+fmt(r.assetIndex)+'</td><td class="id">'+r.assetId+'</td><td style="text-align:right">'+fmt(r.height)+'</td></tr>';
-    }).join('');
+    // built as text nodes: nothing from the chain is ever parsed as HTML here
+    body.textContent='';
+    a.recent.forEach(function(r){
+      var tr=document.createElement('tr');
+      [['idx','#'+fmt(r.assetIndex)],['id',String(r.assetId)],['',fmt(r.height)]].forEach(function(c,i){
+        var td=document.createElement('td');
+        if(c[0])td.className=c[0];
+        if(i===2)td.style.textAlign='right';
+        td.textContent=c[1];
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
   } else { body.innerHTML='<tr><td colspan="3"><span class="empty">No assets indexed yet.</span></td></tr>'; }
 
   // Serving / IPFS

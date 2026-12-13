@@ -208,6 +208,9 @@ void IPFS::mainFunction() {
             } catch (const exceptionTooLarge& e) {
                 //permanent - retrying would fetch the same oversized file again
                 failed = true;
+            } catch (const exceptionRefused& e) {
+                //kubo's definite answer(a malformed CID, ...) - asking again gets the same one
+                failed = true;
             } catch (const exceptionTimeout& e) {
                 if (!lastTry) {
                     db->pauseIPFSSync(jobIndex, sync, _timeoutRetry * 1000);
@@ -467,6 +470,12 @@ string IPFS::_command(const string& command, const map<string, string>& data, un
         if (outputPath.empty()) {
             string result = CurlHandler::post(url, data, timeout, maxBytes);
             _markApiUp();
+            //kubo reports failures as HTTP errors with a JSON message body.  That body used to be
+            //returned as if it were the answer: a refused pin went into the pinned cache (never
+            //retried), and a failed cat handed the error text to the metadata callback as the
+            //asset's metadata, losing e.g. a domain update for good.
+            long status = CurlHandler::lastHttpStatus();
+            if ((status < 200) || (status > 299)) throw exceptionRefused(status);
             return result;
         }
         CurlHandler::postDownload(url, outputPath, data, timeout);

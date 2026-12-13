@@ -134,7 +134,11 @@ set(UNIT_TESTS
     LogTest.cpp
     PublicIpTest.cpp
     # DSIP-0001 (DigiScript asset API): profiles, raw parser, decoder entry point, anchor, snapshot
-    DSAssetTest.cpp)
+    DSAssetTest.cpp
+    # Malformed OP_RETURN data must not stall the indexer (needs nothing running).
+    MalformedChainDataTest.cpp
+    # Core key/file/node-control commands are not covered by rpcallow*.
+    RpcCoreAdminBlockTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)

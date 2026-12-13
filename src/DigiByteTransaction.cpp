@@ -224,11 +224,18 @@ bool DigiByteTransaction::decodeExchangeRate(const getrawtransaction_t& txData, 
     if (txData.vin.size() != 1) return false;
     if (txData.vout.size() != 2) return false;
 
-    //check first output is an op_return
-    BitIO dataStream = BitIO::makeHexString(txData.vout[0].scriptPubKey.hex);
-    if (!dataStream.checkIsBitcoinOpReturn()) return false;                         //not an OP_RETURN
-    if (dataStream.getBitcoinDataHeader() != BITIO_BITCOIN_TYPE_DATA) return false; //not data
-    dataStream = dataStream.copyBitcoinData();                                      //strip the header out
+    //check first output is an op_return.  A header BitIO cannot read (it throws out_of_range on a
+    //reserved opcode or a push longer than the data) is simply not an exchange rate - letting it
+    //escape stalled the indexer on this block for good.
+    BitIO dataStream;
+    try {
+        dataStream = BitIO::makeHexString(txData.vout[0].scriptPubKey.hex);
+        if (!dataStream.checkIsBitcoinOpReturn()) return false;                         //not an OP_RETURN
+        if (dataStream.getBitcoinDataHeader() != BITIO_BITCOIN_TYPE_DATA) return false; //not data
+        dataStream = dataStream.copyBitcoinData();                                      //strip the header out
+    } catch (const out_of_range&) {
+        return false;
+    }
 
     //check data is a multiple of 8 bytes
     if (dataStream.getLength() % 64 != 0) return false;
@@ -261,10 +268,19 @@ bool DigiByteTransaction::decodeKYC(const getrawtransaction_t& txData, int dataI
     //quick check op_return in correct spot
     if (dataIndex != 1) return false;
 
-    //process
-    unsigned int txType = _kycData.processTX(txData, _height, [&context](string txid, unsigned int vout) -> string {
-        return context.sendingAddress(txid, vout);
-    });
+    //process.  out_of_range here means the OP_RETURN was too short to hold what the layout needs
+    //(BitIO ran off the end); that makes it not a KYC transaction rather than a reason to stall the
+    //indexer on this block, which is what happened when it escaped.  The address lookups (through the
+    //DSIP-0001 decode context) throw Database exceptions, not out_of_range, so a database fault still fails the block and retries.
+    unsigned int txType;
+    try {
+        txType = _kycData.processTX(txData, _height, [&context](string txid, unsigned int vout) -> string {
+            return context.sendingAddress(txid, vout);
+        });
+    } catch (const out_of_range&) {
+        _kycData = KYC();
+        return false;
+    }
     if (txType == KYC::NA) return false;
     if (txType == KYC::VERIFY) {
         _txType = KYC_ISSUANCE;
@@ -386,6 +402,17 @@ bool DigiByteTransaction::decodeAssetTX(const getrawtransaction_t& txData, int d
             _txType = DIGIASSET_ISSUANCE;
             return true;
         } catch (const DigiAsset::exception& e) {
+            return false;
+        } catch (const out_of_range& e) {
+            //The transfer section ran off the end of the data (a valid issuance header followed by
+            //a truncated instruction).  This used to escape and stall the indexer on this block for
+            //good, so no node has ever recorded such an issuance: treating it as not an issuance
+            //changes no existing balance.
+            Log::GetInstance()->addMessage("Transaction " + _txid + " in block " + std::to_string(_height) +
+                                                   ": issuance data could not be read (" + e.what() +
+                                                   ") - not treated as an issuance",
+                                           Log::WARNING);
+            for (AssetUTXO& output: _outputs) output.assets.clear();
             return false;
         }
     } else if (opcode < 48) {

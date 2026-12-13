@@ -23,6 +23,7 @@
 #include "utils.h"
 #include <algorithm>
 #include <cctype>
+#include <set>
 // Include specific boost::asio sub-headers rather than <boost/asio.hpp>.
 // src/boost/asio.hpp is a no-op stub on this fork's include path — including
 // the top-level header gets the stub, which silently breaks all socket ops.
@@ -39,8 +40,12 @@
 #include <jsonrpccpp/client.h>
 #include <jsonrpccpp/client/connectors/httpclient.h>
 #include <memory>
+#include <chrono>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 
 
@@ -112,6 +117,29 @@ namespace RPC {
         tcp::socket& socket;
     };
 
+    /**
+     * Waits until the socket can be read(or written), or throws once the deadline has passed.
+     * SO_RCVTIMEO/SO_SNDTIMEO are no substitute: asio's blocking read and write on Linux just
+     * wait again when they expire, so a client that sends nothing would still hold the thread.
+     */
+    static void waitForSocket(tcp::socket& socket, bool forWrite, std::chrono::steady_clock::time_point deadline,
+                              const char* whyTimedOut) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) throw DigiByteException(HTTP_BAD_REQUEST, whyTimedOut);
+#ifdef _WIN32
+        WSAPOLLFD p{};
+        p.fd = socket.native_handle();
+        p.events = forWrite ? POLLWRNORM : POLLRDNORM;
+        int ready = WSAPoll(&p, 1, static_cast<INT>(left));
+#else
+        pollfd p{};
+        p.fd = socket.native_handle();
+        p.events = forWrite ? POLLOUT : POLLIN;
+        int ready = ::poll(&p, 1, static_cast<int>(left));
+#endif
+        if (ready <= 0) throw DigiByteException(HTTP_BAD_REQUEST, whyTimedOut);
+    }
+
     /*
     ███████╗███████╗████████╗██╗   ██╗██████╗
     ██╔════╝██╔════╝╚══██╔══╝██║   ██║██╔══██╗
@@ -171,13 +199,25 @@ namespace RPC {
 
                 // Bind LOOPBACK by default (the documented localhost-only design).
                 // This RPC forwards wallet money-movement calls to Core, so it must
-                // not be LAN/internet-reachable. rpcbind can override; a bad value
+                // not be LAN/internet-reachable. rpcassetbind can override; a bad value
                 // falls back to 127.0.0.1. (audit MUST-FIX #7)
-                bindAddr = config.getString("rpcbind", "127.0.0.1");
+                //
+                // NOT rpcbind: that is DigiByte Core's address, the host this node CONNECTS
+                // to (DigiByteCore.cpp). Reading it here meant a node pointed at a Core on
+                // another machine tried to listen on that machine's address - failing to
+                // start its RPC, or, with a LAN address of this PC, listening on the LAN
+                // with Core's own credentials.
+                bindAddr = config.getString("rpcassetbind", "127.0.0.1");
             }
             boost::system::error_code bindEc;
             boost::asio::ip::address bindIp = boost::asio::ip::make_address(bindAddr, bindEc);
             if (bindEc) bindIp = boost::asio::ip::make_address("127.0.0.1");
+            if (!bindIp.is_loopback()) {
+                log->addMessage("RPC server is listening on " + bindIp.to_string() +
+                                        " (rpcassetbind), not just this PC. Anyone who can reach it and has the"
+                                        " RPC password can move this wallet's funds.",
+                                Log::WARNING);
+            }
             tcp::endpoint endpoint(bindIp, _port);
             // Play-by-play trace of the acceptor setup. These were INFO while we
             // were diagnosing the boost::asio stub silently no-op'ing socket ops;
@@ -320,14 +360,31 @@ namespace RPC {
             try {
                 auto socket = std::make_shared<tcp::socket>(_io);
                 _acceptor.accept(*socket);
+                //Every accepted connection used to queue for a worker with no limit, so a flood
+                //of connections held handles and memory without end.  Past the cap, close at once.
+                if (_openConnections.load() >= MAX_OPEN_CONNECTIONS) {
+                    boost::system::error_code ignored;
+                    socket->close(ignored);
+                    continue;
+                }
+                _openConnections++;
                 log->addMessage("RPC call #" + std::to_string(callNumber) + " received", Log::DEBUG);
-                boost::asio::post(_io, [this, socket, callNumber]() { this->handleConnection(socket, callNumber); });
+                boost::asio::post(_io, [this, socket, callNumber]() {
+                    struct Release {
+                        std::atomic<int>& n;
+                        ~Release() { n--; }
+                    } release{_openConnections};
+                    this->handleConnection(socket, callNumber);
+                });
             } catch (const std::exception& e) {
                 if (_stopRequested) break; //acceptor closed by stop()
                 log->addMessage("Unexpected exception in RPC call #" + std::to_string(callNumber) + ": " + e.what(), Log::DEBUG);
+                //e.g. out of handles: without a pause this loop spun at 100% CPU
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             } catch (...) {
                 if (_stopRequested) break;
                 log->addMessage("Unknown exception in RPC call #" + std::to_string(callNumber), Log::DEBUG);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
     }
@@ -403,7 +460,10 @@ namespace RPC {
 
             sendResponse(*socket, response);
             if (error && _showParamsOnError && request.isMember("params")) {
-                log->addMessage("RPC call #" + std::to_string(callNumber) + " params: " + request["params"].toStyledString(), Log::DEBUG);
+                //never the params of a key, passphrase or wallet-file command: they are the secret
+                std::string method = (request.isMember("method") && request["method"].isString()) ? request["method"].asString() : "";
+                std::string shown = isCoreAdminMethod(method) ? "(not logged for " + method + ")" : request["params"].toStyledString();
+                log->addMessage("RPC call #" + std::to_string(callNumber) + " params: " + shown, Log::DEBUG);
             }
         } catch (const std::exception& e) {
             log->addMessage("Unexpected exception trying to reply to RPC call #" + std::to_string(callNumber) + ": " + e.what(), Log::DEBUG);
@@ -428,13 +488,9 @@ namespace RPC {
      * @return the parsed JSON-RPC request document
      */
     Value Server::parseRequest(tcp::socket& socket) {
-        // Bound how long any single read may block, so a slowloris client that
-        // opens a socket and dribbles bytes (or none) can't park this worker
-        // thread forever. On timeout read_some throws and the connection is
-        // dropped by the caller's catch. (audit low)
-        // Also set a SEND timeout: a client that sends a valid request but never
-        // reads the reply would otherwise pin this worker thread forever in the
-        // blocking write (N such clients = the whole RPC wedged). (B-NET3)
+        // Socket timeouts as a backstop only: on Linux asio's blocking read and write
+        // ignore them (they just wait again), so the deadlines below are enforced by
+        // waitForSocket before every read and in sendResponse.
 #ifdef _WIN32
         DWORD sockTimeout = 10000; // ms
         setsockopt(socket.native_handle(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&sockTimeout), sizeof(sockTimeout));
@@ -456,7 +512,21 @@ namespace RPC {
         size_t bodyStart = string::npos;
         const size_t MAX_HEADERS = 64 * 1024;
         char data[1024];
+        //The socket timeouts above apply per read, so a client sending one byte every 9 s kept a
+        //worker for hours (64 KB of headers), and 16 such clients - with no login - stopped the
+        //RPC answering anyone, the operator scripts' clean shutdown included.  Bound the whole
+        //request instead: headers within 10 s, the body within 60 s.
+        const auto requestStart = std::chrono::steady_clock::now();
+        const auto headerDeadline = requestStart + std::chrono::seconds(10);
+        const auto bodyDeadline = requestStart + std::chrono::seconds(60);
         while (true) {
+            try {
+                waitForSocket(socket, false, headerDeadline, "Request headers too slow");
+            } catch (const DigiByteException&) {
+                //connected and never sent a byte: drop it quietly, like a closed probe
+                if (requestStr.empty()) throw DigiByteException(HTTP_BAD_REQUEST, "empty");
+                throw;
+            }
             size_t length = 0;
             try {
                 length = socket.read_some(boost::asio::buffer(data, sizeof(data)));
@@ -505,10 +575,11 @@ namespace RPC {
 
         // Read the rest of the body if not all content was received
         while (remainingContent > 0) {
+            waitForSocket(socket, false, bodyDeadline, "Request body too slow");
             char buffer[1024];
             std::size_t bytesRead = socket.read_some(boost::asio::buffer(buffer, std::min(remainingContent, static_cast<int>(sizeof(buffer)))));
             jsonContent.append(buffer, bytesRead);
-            remainingContent -= bytesRead;
+            remainingContent -= static_cast<int>(bytesRead);
         }
 
         // Parse the JSON content
@@ -712,8 +783,15 @@ namespace RPC {
         httpResponse += "Content-Type: application/json\r\n\r\n";
         httpResponse += jsonResponse;
 
-        // Write the HTTP response to the socket.
-        boost::asio::write(socket, boost::asio::buffer(httpResponse.c_str(), httpResponse.length()));
+        // Write the HTTP response to the socket.  A client that never reads its reply held the
+        // worker in a blocking write - forever on Linux, where asio ignores SO_SNDTIMEO - so the
+        // reply gets 60 s.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        size_t sent = 0;
+        while (sent < httpResponse.length()) {
+            waitForSocket(socket, true, deadline, "Reply not read");
+            sent += socket.write_some(boost::asio::buffer(httpResponse.data() + sent, httpResponse.length() - sent));
+        }
     }
 
 
@@ -820,9 +898,34 @@ namespace RPC {
      * @param method RPC method name
      * @return true if the method is allowed
      */
+    bool Server::isCoreAdminMethod(const string& method) {
+        //DigiByte Core commands that give away keys, read or write files on the Core machine,
+        //swap or reconfigure the wallet, or take the node or its network down.  Forwarded only
+        //when the config names them one by one (rpcallow<method>=1); "allow all"(rpcallow*=1,
+        //which the first-run setup offers) does not reach them.  Nothing this node or its scripts
+        //run needs them through this port: the scripts that back up or load wallets talk to
+        //Core's own RPC.
+        static const std::set<std::string> adminMethods = {
+                //keys and wallet files
+                "dumpprivkey", "dumpwallet", "backupwallet", "importprivkey", "importwallet", "importmulti",
+                "importdescriptors", "importaddress", "importpubkey", "importprunedfunds", "removeprunedfunds",
+                "sethdseed", "signmessage", "signmessagewithprivkey", "dumpmasterprivkey", "listdescriptors",
+                //wallet passphrase and lifecycle
+                "walletpassphrase", "walletpassphrasechange", "encryptwallet", "createwallet", "loadwallet",
+                "unloadwallet", "restorewallet", "migratewallet", "upgradewallet",
+                //files on the Core machine
+                "dumptxoutset", "loadtxoutset", "savemempool", "importmempool",
+                //node and network control
+                "stop", "setban", "clearbanned", "addnode", "disconnectnode", "setnetworkactive",
+                "invalidateblock", "reconsiderblock", "preciousblock", "pruneblockchain", "logging",
+                "setmocktime", "submitblock", "submitheader", "generatetoaddress", "generateblock"};
+        return (methods.find(method) == methods.end()) && (adminMethods.count(method) > 0);
+    }
+
     bool Server::isRPCAllowed(const string& method) {
         auto it = _allowedRPC.find(method);
         if (it == _allowedRPC.end()) {
+            if (isCoreAdminMethod(method)) return false; //see isCoreAdminMethod: "*" never covers these
             //The operator tools - monitor-node.ps1, the snapshot scripts, the updaters - need
             //these to read sync state and to stop the node cleanly.  A config with no rpcallow
             //lines, or rpcallow*=false as example.cfg ships, refused them all, and a node that

@@ -86,6 +86,8 @@ namespace RPC {
         std::atomic<int8_t> _allowRPCDefault{-1}; //unknown; atomic - lazily resolved from concurrent worker threads
         bool _showParamsOnError = false;
 
+        std::atomic<int> _openConnections{0};      //accepted, not yet finished (see accept)
+        static constexpr int MAX_OPEN_CONNECTIONS = 64;
         std::atomic<bool> _stopRequested{false};
         std::thread _acceptThread;
 
@@ -112,6 +114,7 @@ namespace RPC {
         unsigned int getPort();
         bool isRPCAllowed(const string& method);                        // check method against the rpcallow list (with "*" wildcard default)
         static bool isOperatorToolMethod(const string& method);         // allowed unless the config names it explicitly (see isRPCAllowed)
+        static bool isCoreAdminMethod(const string& method);           // Core key/file/node-control command: only by its own rpcallow line
         static bool isValidMethodName(const string& method);            // 1-64 of [A-Za-z0-9_] - safe to put in a file name
         bool isKnownMethod(const string& method);                       // valid name AND a local handler or allowed Core pass-through
         Value executeCall(const std::string& methodName, const Json::Value& params, const Json::Value& id = 1);  // dispatch one call (cache/custom handler/Core pass-through) and return its JSON result

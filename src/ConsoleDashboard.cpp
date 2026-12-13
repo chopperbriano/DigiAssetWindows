@@ -1658,22 +1658,29 @@ void ConsoleDashboard::loadPayoutInfo() {
     std::thread([this, address]() {
         std::string balance;
         try {
+            // https: the explorer answers http with a 301, and since downloads stopped following
+            // redirects(win.157) the redirect page itself came back as the "balance"
             std::string response = CurlHandler::get(
-                "http://chainz.cryptoid.info/dgb/api.dws?q=getbalance&a=" + address, 5000);
+                "https://chainz.cryptoid.info/dgb/api.dws?q=getbalance&a=" + address, 5000);
             // Response is a balance string like "21.2103" (varying decimal precision)
             // Trim whitespace
             while (!response.empty() && (response.back() == '\n' || response.back() == '\r' || response.back() == ' ')) {
                 response.pop_back();
             }
-            // Format to exactly 4 decimal places
-            try {
-                double value = std::stod(response);
-                std::ostringstream oss;
-                oss << std::fixed << std::setprecision(4) << value;
-                balance = oss.str() + " DGB";
-            } catch (...) {
-                balance = response + " DGB"; // fallback to raw response
+            // Format to exactly 4 decimal places.  Only a plain number is shown: anything else
+            // (an error or redirect page) used to be printed raw, HTML and terminal control
+            // characters included, straight onto the dashboard
+            bool numeric = !response.empty() && (response.size() <= 32) &&
+                           (response.find_first_not_of("0123456789.") == std::string::npos);
+            if (numeric) {
+                try {
+                    double value = std::stod(response);
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(4) << value;
+                    balance = oss.str() + " DGB";
+                } catch (...) {}
             }
+            //not a number: balance stays empty, shown as "unavailable" and retried in 10 minutes
         } catch (...) {}
         {
             std::lock_guard<std::mutex> lock(_payoutMutex);
@@ -1784,7 +1791,7 @@ void ConsoleDashboard::checkIpfsAnnounce() {
         portOpen = true; //publicip asserts it is forwarded; the probe cannot test it
     } else if (!announced && seenAt.empty()) {
         try {
-            std::string resp = CurlHandler::get("http://ifconfig.co/port/" + std::to_string(IPFS::swarmPort()), 10000);
+            std::string resp = CurlHandler::get("https://ifconfig.co/port/" + std::to_string(IPFS::swarmPort()), 10000);
             if (resp.find("\"reachable\": true") != std::string::npos ||
                 resp.find("\"reachable\":true") != std::string::npos) {
                 portOpen = true;
@@ -2082,7 +2089,7 @@ void ConsoleDashboard::checkPorts() {
             // ifconfig.co/port/N does an external TCP connect to our IP on port N
             // Returns JSON: {"ip":"...","port":N,"reachable":true/false}
             std::string response = CurlHandler::get(
-                "http://ifconfig.co/port/" + std::to_string(p.port), 10000);
+                "https://ifconfig.co/port/" + std::to_string(p.port), 10000);
             if (response.find("\"reachable\": true") != std::string::npos ||
                 response.find("\"reachable\":true") != std::string::npos) {
                 status = "Open";

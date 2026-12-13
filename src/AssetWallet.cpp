@@ -276,21 +276,25 @@ namespace AssetWallet {
          * @return false when funding should be retried after a short wait(only spendable
          *         coins are unconfirmed change), true with fundedHex(and feeSats) set
          */
-        bool fundOnce(DigiByteCore* dgb, Database* db, const DigiByteTransaction& tx, const string& rawHex,
-                      int attempt, string& fundedHex, uint64_t* feeSats) {
-
-            //protect all wallet UTXOs that carry assets or are unconfirmed(the local database can't
-            //know about unconfirmed assets yet) so fundrawtransaction can't select them for fees.
-            //listunspent never returns coins that are already locked, so the unlock at the end of
-            //the attempt can only ever release locks placed here - never one the operator set
+        /**
+         * The wallet coins the wallet's own coin selection must not touch: every coin that carries
+         * assets, and every unconfirmed coin(the local database can't know about unconfirmed
+         * assets yet).  A coin with assets spent as plain DigiByte destroys those assets on every
+         * indexer.  listunspent never returns coins that are already locked, so unlocking this
+         * list afterwards can only ever release locks placed by the caller - never one the
+         * operator set.
+         * @param tx - coins already chosen as this transaction's inputs are left out(nullptr: none)
+         */
+        vector<txout_t> coinsToProtect(DigiByteCore* dgb, Database* db, const DigiByteTransaction* tx,
+                                       bool& lockedUnconfirmed) {
             unsigned int chainHeight = dgb->getBlockCount();
             vector<txout_t> toLock;
-            bool lockedUnconfirmed = false; //true if any coin we locked is still unconfirmed
+            lockedUnconfirmed = false; //true if any coin we locked is still unconfirmed
             for (const unspenttxout_t& utxo: dgb->listUnspent(0)) {
                 //skip utxos that are already explicit inputs
                 bool isInput = false;
-                for (size_t i = 0; i < tx.getInputCount(); i++) {
-                    if ((tx.getInput(i).txid == utxo.txid) && (tx.getInput(i).vout == utxo.n)) {
+                for (size_t i = 0; (tx != nullptr) && (i < tx->getInputCount()); i++) {
+                    if ((tx->getInput(i).txid == utxo.txid) && (tx->getInput(i).vout == utxo.n)) {
                         isInput = true;
                         break;
                     }
@@ -335,6 +339,14 @@ namespace AssetWallet {
                     if (utxo.confirmations == 0) lockedUnconfirmed = true;
                 }
             }
+            return toLock;
+        }
+
+        bool fundOnce(DigiByteCore* dgb, Database* db, const DigiByteTransaction& tx, const string& rawHex,
+                      int attempt, string& fundedHex, uint64_t* feeSats) {
+            //lock everything that must not pay the fee so fundrawtransaction can't select it
+            bool lockedUnconfirmed;
+            vector<txout_t> toLock = coinsToProtect(dgb, db, &tx, lockedUnconfirmed);
 
             if (!toLock.empty()) dgb->lockunspent(false, toLock);
             try {
@@ -363,9 +375,32 @@ namespace AssetWallet {
         }
     } // namespace
 
+    std::recursive_mutex& spendMutex() {
+        static std::recursive_mutex m;
+        return m;
+    }
+
+    Json::Value sendProtectingAssets(const std::string& method, const Json::Value& params) {
+        AppMain* main = AppMain::GetInstance();
+        DigiByteCore* dgb = main->getDigiByteCore();
+        std::lock_guard<std::recursive_mutex> spending(spendMutex());
+        bool lockedUnconfirmed;
+        vector<txout_t> toLock = coinsToProtect(dgb, main->getDatabase(), nullptr, lockedUnconfirmed);
+        if (!toLock.empty()) dgb->lockunspent(false, toLock);
+        try {
+            Json::Value result = dgb->sendcommand(method, params);
+            if (!toLock.empty()) dgb->lockunspent(true, toLock);
+            return result;
+        } catch (...) {
+            if (!toLock.empty()) dgb->lockunspent(true, toLock);
+            throw;
+        }
+    }
+
     uint64_t estimateMinerFee(const DigiByteTransaction& tx) {
         //exact: fund it the way the send will(same coin locking, same wallet fee rate) and read
         //the fee back.  Nothing is signed or broadcast and every lock is released again
+        std::lock_guard<std::recursive_mutex> spending(spendMutex());
         try {
             AppMain* main = AppMain::GetInstance();
             DigiByteCore* dgb = main->getDigiByteCore();
@@ -406,6 +441,12 @@ namespace AssetWallet {
         AppMain* main = AppMain::GetInstance();
         DigiByteCore* dgb = main->getDigiByteCore();
         Database* db = main->getDatabase();
+
+        //Held until the broadcast.  fundOnce locks the asset coins, funds, then unlocks; without
+        //this a second spend running at the same time saw those coins as locked(so did not lock
+        //them itself), and once the first unlocked, its fundrawtransaction could pick one to pay
+        //the fee - destroying the assets on it
+        std::lock_guard<std::recursive_mutex> spending(spendMutex());
 
         // Safety backstop: run the indexer's OWN rule check on the fully-built
         // transfer before spending a fee to broadcast it. If the transaction would
