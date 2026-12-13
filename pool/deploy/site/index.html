@@ -13,13 +13,17 @@
 <script>
 (function(){function f(){try{var t=null,c=document.cookie.split(';');for(var i=0;i<c.length;i++){var p=c[i].trim();if(p.indexOf('ds_theme=')===0)t=p.slice(9);}if(t!=='system'&&t!=='light'&&t!=='dark'){t=null;try{t=localStorage.getItem('theme');}catch(e){}}var d=t==='dark'||((!t||t==='system')&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');document.documentElement.setAttribute('data-theme-choice',t==='light'||t==='dark'?t:'system');}catch(e){}}f();window.__dsTheme=f;try{window.addEventListener('pageshow',function(e){if(e.persisted)f();});document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')f();});}catch(e){}})();
 </script>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&display=swap">
+<link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
 <style>
+  /* ---- DigiStamp fonts, served from this site (the pool's Content-Security-Policy allows fonts from 'self' only).
+     Latin subsets from Google Fonts; SIL Open Font License, see fonts/OFL-*.txt. */
+  @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500 800; font-stretch: 100% 125%; font-display: swap; src: url('fonts/archivo.woff2') format('woff2'); }
+  @font-face { font-family: 'Geist'; font-style: normal; font-weight: 400 700; font-display: swap; src: url('fonts/geist.woff2') format('woff2'); }
+  @font-face { font-family: 'Geist Mono'; font-style: normal; font-weight: 400 600; font-display: swap; src: url('fonts/geist-mono.woff2') format('woff2'); }
+
   /* ---- DigiStamp design tokens (the same values as DigiStamp-Platform apps/web/src/app/globals.css) ---- */
   :root, [data-theme="light"] {
     --canvas: #f5f3ee; --surface: #ffffff; --raised: #ffffff; --sunken: #ece9e2;
@@ -706,7 +710,7 @@ psp2payout=YOUR_DGB_ADDRESS</code></pre>
                  predates the version field);
                page = a stamp baked into this file. It changes the moment the HTML is refreshed, so a page deploy can be
                  checked on its own without waiting for a binary update. Bump it whenever this file changes. -->
-        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-13.1</span></p>
+        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-13.2</span></p>
       </div>
     </div>
   </div>

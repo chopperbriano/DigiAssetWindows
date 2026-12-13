@@ -180,8 +180,10 @@ if (-not $Domain) {
 }
 if ($Domain) {
     $deploy = Join-Path $Root 'deploy'
-    New-Item -ItemType Directory -Force -Path (Join-Path $deploy 'site') | Out-Null
-    foreach ($rel in 'setup-caddy.ps1','Caddyfile','site/index.html','site/favicon.svg','site/qrcode.min.js') {
+    New-Item -ItemType Directory -Force -Path (Join-Path $deploy 'site\fonts') | Out-Null
+    foreach ($rel in 'setup-caddy.ps1','Caddyfile','site/index.html','site/favicon.svg','site/qrcode.min.js',
+                    'site/fonts/archivo.woff2','site/fonts/geist.woff2','site/fonts/geist-mono.woff2',
+                    'site/fonts/OFL-archivo.txt','site/fonts/OFL-geist.txt','site/fonts/OFL-geistmono.txt') {
         try { Get-File "$Repo/pool/deploy/$rel" (Join-Path $deploy ($rel -replace '/','\')) } catch { Say "  (could not fetch $rel)" 'Yellow' }
     }
     Start-Process powershell.exe -ArgumentList ("-NoProfile -ExecutionPolicy Bypass -File `"$($deploy)\setup-caddy.ps1`" -Domain `"$Domain`" -PoolPort 14028") -Wait
