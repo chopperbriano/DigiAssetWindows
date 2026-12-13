@@ -20,6 +20,25 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased — pool watchdog starts the whole stack (pool-autostart 1.1.0, stop-node 1.6.0)
+
+- **A pool box set up without `setup-digiasset.ps1` came back only partly after a
+  reboot.** That kind of box has no `DigiStampWallet` / `DigiStampNode` tasks, so
+  nothing started DigiByte, IPFS or the node. The watchdog waited for DigiByte forever
+  and the pool stayed down until someone started the apps by hand. On the live pool
+  box that took 90 minutes after the 2026-12-11 reboot.
+- **The watchdog now starts them itself on such a box**, in order: DigiByte, IPFS
+  Desktop, the node once both answer, then the pool server. It starts any of them again
+  if it exits, and backs off after repeated crashes. Install records how DigiByte and
+  IPFS Desktop are running (program and arguments) in `pool-autostart.json`, and
+  `-Mode Status` shows what the watchdog will start.
+- **`stop-node.ps1` leaves `stack.stopped`** on a box with the pool watchdog, so the
+  watchdog doesn't undo a stop. The file holds until the next reboot, or until it is
+  deleted. `-DisableAutostart` also removes the watchdog task.
+- **Corrected advice.** For a missing node start-up task, pool-autostart said to run
+  `setup-digiasset.ps1 -Mode Repair`, which does not recreate start-up tasks. It now
+  points at the maintenance task, which does.
+
 ## 0.3.3-win.158 — payout balance fix, RPC deadlines on Linux (setup 2.50.0)
 
 Replaces the win.157 pre-release, which was never promoted. Includes everything in

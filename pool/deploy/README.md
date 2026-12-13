@@ -206,6 +206,17 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/pool
   If the node's own start-up task didn't run, the watchdog starts it once. It
   stands aside while an update holds `supervisor.pause`, and backs off if the
   pool server crashes 5 times in 30 minutes.
+- **On a pool box set up without `setup-digiasset.ps1`** (no `DigiStampWallet` /
+  `DigiStampNode` tasks), nothing else starts DigiByte, IPFS or the node, so the
+  watchdog (1.1.0 and later) does it: DigiByte first, then IPFS Desktop, then the
+  node once both answer, then the pool server. It starts any of them again if it
+  exits (backing off after 3 crashes in 30 minutes, 5 for the node). Install
+  records how DigiByte and IPFS Desktop are running at that moment (program and
+  arguments) in `C:\DigiAssetWindows\pool-autostart.json`, so run it while both
+  are up. `stop-node.ps1` leaves `C:\DigiAssetWindows\stack.stopped`, which keeps
+  the watchdog from starting anything until the next reboot; delete the file to
+  start the stack again sooner. `stop-node.ps1 -DisableAutostart` removes the
+  watchdog task as well.
 
 Check it at any time, and especially after a reboot. The status shows when the
 box booted versus when someone signed in, and whether each piece is up:
