@@ -53,4 +53,12 @@ Each record is decoded by this tree's decoder through `DigiByteTransaction::deco
 
 Input context comes from the baseline's own input values. Asset properties come from the decoded issuance records in this corpus. A record whose context cannot be built offline is reported `NOT_EXERCISED` with its reason and is never counted as a pass.
 
-Asset indexes in the baseline are database row numbers and are not compared.
+Asset indexes in the baseline are database row numbers and are not compared. An input read from chain.db always carries a node-local asset index, but `decodeCandidate` never writes the issuance it decodes. The test therefore gives each asset template a distinct non-zero index. Without one, the decoder threw `exceptionUnknownAssetIndex` on 9 records (implicit leftovers and rule-bearing inputs). That was a fixture defect, not a decoder divergence.
+
+## Result
+
+At c086047: 104 PASS, 0 MISMATCH, 0 NOT_EXERCISED, for both representations.
+
+This covers only the 104 sampled records. It is **not** a claim about the whole mainnet history.
+
+`K` and `E` rows are checked only for their non-asset classification. KYC verification and exchange-rate lookups are **not** exercised, and rule evaluation uses only the offline context described above.
