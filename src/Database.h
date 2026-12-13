@@ -659,6 +659,14 @@ public:
     uint getBlockHeight();
     bool isHeightIndexed(unsigned int height); //true if the analyzer has finished processing height
     void clearBlocksAboveHeight(uint height);
+
+    //DigiScript asset API (DSIP-0001) support.  Two additive tables, created idempotently and
+    //never part of the dbVersion migration chain: dsanchor (the committed index position) and
+    //dsidentity (the network the database is bound to).
+    void dsEnsureTables();
+    void dsSetCommittedAnchor(unsigned int height, const std::string& hash); //call inside the block's transaction
+    std::string dsBindIdentity(const std::string& profile, const std::string& genesis); //"" on success, else why refused
+    const std::string& getFileName() const { return _fileName; }
     std::vector<BlockBasics> getLastBlocks(unsigned int limit, unsigned int start = std::numeric_limits<unsigned int>::max());
 
     //exchange table

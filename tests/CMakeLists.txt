@@ -132,7 +132,9 @@ set(UNIT_TESTS
     AssetWalletRulesTest.cpp
     # Needs nothing running either; moved so the release gate covers log-file rotation.
     LogTest.cpp
-    PublicIpTest.cpp)
+    PublicIpTest.cpp
+    # DSIP-0001 (DigiScript asset API): profiles, raw parser, decoder entry point, anchor, snapshot
+    DSAssetTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)
@@ -155,6 +157,20 @@ else()
   target_link_libraries(Unit_Tests_run sqlite3 curl)
   target_link_libraries(Unit_Tests_run ssl crypto pthread)
   target_link_libraries(Unit_Tests_run /lib/x86_64-linux-gnu/libjsoncpp.so jsonrpccpp-common jsonrpccpp-client)
+endif()
+
+# ---- DSIP-0001 regtest fixture helper (test-only; prints the existing builder's issuance payload)
+add_executable(DSAssetFixture tools/DSAssetFixture.cpp)
+target_link_libraries(DSAssetFixture digiasset_core_lib)
+if(WIN32 AND MSVC)
+  target_compile_options(DSAssetFixture PRIVATE /Zc:char8_t- /utf-8)
+  target_link_libraries(DSAssetFixture "${CMAKE_SOURCE_DIR}/jsoncpp/install/lib/jsoncpp_static.lib")
+  target_link_libraries(DSAssetFixture "${CMAKE_SOURCE_DIR}/libjson-rpc-cpp/install/lib/jsonrpccpp-common.lib")
+  target_link_libraries(DSAssetFixture "${CMAKE_SOURCE_DIR}/libjson-rpc-cpp/install/lib/jsonrpccpp-client.lib")
+  target_link_libraries(DSAssetFixture winhttp)
+else()
+  target_link_libraries(DSAssetFixture sqlite3 curl ssl crypto pthread)
+  target_link_libraries(DSAssetFixture /lib/x86_64-linux-gnu/libjsoncpp.so jsonrpccpp-common jsonrpccpp-client)
 endif()
 
 # ---- Test fixtures + ctest wiring --------------------------------------------

@@ -15,6 +15,7 @@
 #include "IPFS.h"
 #include "Log.h"
 #include "RPC/Server.h"
+#include "DSAsset/NetworkProfile.h"
 #include "Version.h"
 #include "WebServer.h"
 #include "utils.h"
@@ -493,6 +494,50 @@ int main(int argc, char* argv[]) {
     }
 
     /**
+     * DSIP-0001: resolve the genesis-bound network profile from what DigiByte Core reports and
+     * bind chain.db to it.  A database bound to another network is refused, never re-used.
+     */
+    {
+        std::string coreChain;
+        std::string genesis;
+        try {
+            coreChain = dgb.sendcommand("getblockchaininfo", Json::Value(Json::arrayValue))["chain"].asString();
+            genesis = dgb.getBlockHash(0);
+        } catch (const std::exception& e) {
+            log->addMessage(std::string("Could not read the network identity from DigiByte Core: ") + e.what(), Log::CRITICAL);
+            return -1;
+        }
+        DSAsset::NetworkProfile profile = DSAsset::resolveProfile(coreChain, genesis);
+        DSAsset::setActiveProfile(profile);
+        log->addMessage("Network profile " + profile.name + " (chain " + coreChain + ", genesis " + genesis +
+                        ", asset processing from height " + to_string(profile.assetStartHeight) + ")");
+        std::string refused = db->dsBindIdentity(profile.name, genesis);
+        if (!refused.empty()) {
+            log->addMessage("Refusing to start: " + refused, Log::CRITICAL);
+            return -1;
+        }
+
+        //A fresh chain.db is seeded with MAINNET block 1 (buildTables).  On regtest that row
+        //names a block that does not exist, so a rewind reaching height 1 could never
+        //reconcile.  Replace only that seed row, only on regtest, only while nothing else is
+        //indexed.
+        if ((profile.name == "regtest") && (db->getBlockHeight() == 1)) {
+            const std::string mainnetBlock1 = "4da631f2ac1bed857bd968c67c913978274d8aabed64ab2bcebc1665d7f4d3a0";
+            if (db->getBlockHash(1) == mainnetBlock1) {
+                unsigned int tip = 0;
+                try { tip = dgb.getBlockCount(); } catch (...) {}
+                if (tip < 1) {
+                    log->addMessage("regtest chain has no block 1 yet - mine at least one block before starting", Log::CRITICAL);
+                    return -1;
+                }
+                blockinfo_t block1 = dgb.getBlock(dgb.getBlockHash(1));
+                db->insertBlock(1, block1.hash, block1.time, block1.algo, block1.difficulty);
+                log->addMessage("regtest: replaced the mainnet block 1 seed row with " + block1.hash);
+            }
+        }
+    }
+
+    /**
      * Connect to IPFS
      */
     log->addMessage("Starting IPFS handler");
@@ -566,6 +611,27 @@ int main(int argc, char* argv[]) {
     }
 
     /**
+     * DSIP-0001 dsasset listener: off unless dsassetenable=1, and only on a network profile
+     * that allows the API (Phase 02: regtest only).  Its own loopback port and credentials.
+     */
+    std::shared_ptr<RPC::Server> dsassetServer;
+    if (config.getBool("dsassetenable", false)) {
+        if (!DSAsset::activeProfile().apiSupported) {
+            log->addMessage("dsassetenable is set but network profile " + DSAsset::activeProfile().name +
+                                    " does not allow the dsasset API - listener not started",
+                            Log::CRITICAL);
+        } else {
+            try {
+                dsassetServer = std::make_shared<RPC::Server>("config.cfg", RPC::Server::Mode::DSAsset);
+                dsassetServer->start();
+            } catch (const std::exception& e) {
+                log->addMessage(std::string("dsasset listener failed: ") + e.what(), Log::CRITICAL);
+                dsassetServer.reset();
+            }
+        }
+    }
+
+    /**
      * Start event stream (TCP newline-delimited JSON events; config eventport, 0 disables)
      * and the Web Server.
      *
@@ -616,6 +682,7 @@ int main(int argc, char* argv[]) {
     // Stop the RPC server first: it's the main thing that services DB reads on
     // its worker threads, and its stop() closes the acceptor to unblock cleanly.
     if (auto* rpc = main->getRpcServerIfSet()) { try { rpc->stop(); } catch (...) {} }
+    if (dsassetServer) { try { dsassetServer->stop(); } catch (...) {} }
     // Then the web console — it also services (throttled) DB reads. WebServer::stop()
     // wakes its blocked accept() with a throwaway loopback connection, so this joins
     // promptly instead of hanging as an earlier version did.

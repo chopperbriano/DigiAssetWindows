@@ -101,6 +101,13 @@ namespace AssetWallet {
      */
     std::string fundSignSend(const DigiByteTransaction& tx, std::string* signedHex = nullptr);
 
+    /**
+     * DSIP-0001: the unsigned createrawtransaction for tx - its inputs, then its outputs in order,
+     * then the asset OP_RETURN - exactly the bytes fundSignSend starts from, but with no funding,
+     * locking, signing or broadcast.  Side-effect free on the wallet and chain.
+     */
+    std::string buildUnsignedRawTransaction(DigiByteCore* dgb, const DigiByteTransaction& tx);
+
 } // namespace AssetWallet
 
 #endif //DIGIASSET_CORE_ASSETWALLET_H

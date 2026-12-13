@@ -500,4 +500,8 @@ namespace AssetWallet {
         }
     }
 
+    std::string buildUnsignedRawTransaction(DigiByteCore* dgb, const DigiByteTransaction& tx) {
+        return buildRawTransaction(dgb, tx);
+    }
+
 } // namespace AssetWallet

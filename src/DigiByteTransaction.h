@@ -22,6 +22,7 @@
 #include "DigiAsset.h"
 #include "DigiAssetTypes.h"
 #include <jsonrpccpp/server.h>
+#include <functional>
 
 // Minimal reference to a transaction output (spent-input identifier).
 struct UTXO {
@@ -91,9 +92,48 @@ class DigiByteTransaction {
     // Each tries to interpret the tx (at the given OP_RETURN vout index) as its
     // type, setting _txType and the relevant members and returning true on a
     // match; false means "not this type, try the next".
+public:
+    /**
+     * Everything the decoder needs from outside the transaction itself (DSIP-0001).  The
+     * historical constructor supplies the live database and DigiByte Core; the candidate
+     * entry point (decodeCandidate) supplies a fixed, verified context so an unbroadcast
+     * transaction can be inspected without touching chain.db.
+     */
+    struct DecodeContext {
+        std::function<AssetUTXO(const std::string& txid, unsigned int vout)> inputAssets;
+        std::function<std::string(const std::string& txid, unsigned int vout)> sendingAddress;
+        std::function<bool(const std::string& address)> isWatchAddress;
+    };
+
+    /**
+     * Diagnostics the decoder records while producing its (unchanged) historical result.  They
+     * never alter allocations; strict callers use them to refuse what history would accept.
+     */
+    struct DecodeDiagnostics {
+        bool transferFallback = false;   //a transfer instruction failed; everything went to the last output
+        bool implicitLeftover = false;   //input assets not named by any instruction went to the last output
+        bool ruleFailure = false;        //an asset rule failed; outputs cleared (unintentional burn)
+        bool ruleCheckSkipped = false;   //rules could not be checked (out_of_range path, kept for upstream parity)
+        bool assetDecodeException = false; //DigiAsset::exception while decoding the asset payload
+    };
+
+    //decode a transaction that is not (necessarily) on chain, from its decoded data and the
+    //exact asset content of each input, in input order.  height/time are the context the
+    //transaction would be evaluated in.  Never reads or writes chain.db.
+    static DigiByteTransaction decodeCandidate(const getrawtransaction_t& txData, unsigned int height, uint64_t time,
+                                               const std::vector<AssetUTXO>& inputs,
+                                               const std::function<bool(const std::string&)>& isWatchAddress);
+    const DecodeDiagnostics& getDecodeDiagnostics() const { return _diagnostics; }
+    unsigned char getAssetTransactionVersion() const { return _assetTransactionVersion; }
+
+private:
+    DecodeDiagnostics _diagnostics;
+    void decodeFromData(const getrawtransaction_t& txData, unsigned int height, bool dontBotherIfNotSpecial,
+                        const DecodeContext& context);
+
     bool decodeAssetTX(const getrawtransaction_t& txData, int dataIndex);
-    bool decodeExchangeRate(const getrawtransaction_t& txData, int dataIndex);
-    bool decodeKYC(const getrawtransaction_t& txData, int dataIndex);
+    bool decodeExchangeRate(const getrawtransaction_t& txData, int dataIndex, const DecodeContext& context);
+    bool decodeKYC(const getrawtransaction_t& txData, int dataIndex, const DecodeContext& context);
     bool decodeEncryptedKeyTx(const getrawtransaction_t& txData, int dataIndex);
     bool decodeDigiDollar(const getrawtransaction_t& txData);
     // Fallback: records the raw OP_RETURN as an unknown/standard tx.

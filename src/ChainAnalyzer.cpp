@@ -11,6 +11,7 @@
 //
 
 #include "ChainAnalyzer.h"
+#include "DSAsset/NetworkProfile.h"
 #include "EventBroadcaster.h"
 #include "AppMain.h"
 #include "BitIO.h"
@@ -762,7 +763,10 @@ void ChainAnalyzer::phaseSync() {
     auto lastCheckpointTime = chrono::steady_clock::now();
     stringstream ss;
 
-    bool needsAssetInit = (shouldStoreNonAssetUTXO() || (_height >= 8432316));
+    //first asset processed height comes from the genesis-bound network profile (DSIP-0001):
+    //mainnet keeps the historical 8432316, regtest starts at 0, anything unidentified keeps 8432316
+    const int assetStartHeight = static_cast<int>(DSAsset::activeAssetStartHeight());
+    bool needsAssetInit = (shouldStoreNonAssetUTXO() || (_height >= assetStartHeight));
     blockinfo_t blockData = needsAssetInit ? dgb->getBlockVerbose(hash) : dgb->getBlock(hash);
 
     while ((hash == _nextHash) && !stopRequested()) {
@@ -792,7 +796,7 @@ void ChainAnalyzer::phaseSync() {
         //bulk sync skips the cache invalidation below, so the rpc cache must not hold anything
         //meanwhile - an answer cached now would be served long after the chain moved on
         AppMain::GetInstance()->getRpcCache()->setBulkSync(bulkSync);
-        bool needsAssetProcessing = (shouldStoreNonAssetUTXO() || (_height >= 8432316));
+        bool needsAssetProcessing = (shouldStoreNonAssetUTXO() || (_height >= assetStartHeight));
         if (!_showAllBlockSyncTime && (_height % 100 == 0)) fastMode = bulkSync;
 
         // Pipeline disabled for stability — direct RPC only
@@ -823,6 +827,10 @@ void ChainAnalyzer::phaseSync() {
             db->startTransaction();
             for (string& tx: blockData.tx)
                 processTX(tx, blockData.height);
+            //DSIP-0001 committed anchor: written in the same database transaction as the block's
+            //transactions, so a reader that sees the anchor sees exactly the data it names.  The
+            //header of the NEXT block is inserted outside this transaction and is never an anchor.
+            db->dsSetCommittedAnchor(blockData.height, blockData.hash);
             db->endTransaction();
 
             //invalidate rpc caches for every address the block changed, in one pass and only

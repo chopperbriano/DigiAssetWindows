@@ -951,6 +951,7 @@ Database::Database(const string& newFileName) {
                 buildTables(dbVersion); // normal path / version migration
             }
         }
+        dsEnsureTables();
         initializeClassValues();
     } catch (...) {
         if (_dbCheckpoint) { sqlite3_close_v2(_dbCheckpoint); _dbCheckpoint = nullptr; }
@@ -982,7 +983,7 @@ void Database::dropAllTables() {
     static const char* const tables[] = {
             "assets", "blocks", "exchange", "exchangeWatch", "flags", "kyc", "utxos",
             "votes", "ipfs", "pspFiles", "pspAssets", "domains", "domainsMasters",
-            "unknown", "encryptedkeys"};
+            "unknown", "encryptedkeys", "dsanchor", "dsidentity"};
     char* zErrMsg = nullptr;
     sqlite3_exec(_db, "BEGIN TRANSACTION;", nullptr, nullptr, &zErrMsg);
     sqlite3_free(zErrMsg);
@@ -1291,6 +1292,9 @@ void Database::reset() {
                       "DELETE FROM ddvaults;"
                       "DELETE FROM ddoracle;"
                       "UPDATE \"flags\" set \"value\"=0 WHERE \"key\"=\"ddSyncHeight\";"
+                      //DSIP-0001: nothing is committed any more; a new generation tells API
+                      //clients that every earlier answer is void
+                      "UPDATE \"dsanchor\" SET \"height\"=NULL, \"hash\"=NULL, \"generation\"=\"generation\"+1, \"rewinds\"=\"rewinds\"+1 WHERE \"id\"=1;"
                       "COMMIT;";
 
     //its own transaction, so it takes the write gate like startTransaction does
@@ -1851,7 +1855,15 @@ void Database::clearBlocksAboveHeight(uint height) {
             "UPDATE ddvaults SET heightRedeemed=NULL, redeemedTXID=NULL WHERE heightRedeemed>=" + lineEnd,
             "DELETE FROM ddoracle WHERE height>=" + lineEnd,
             "DELETE FROM blocks WHERE height>" + lineEnd,
-            "UPDATE sqlite_sequence SET seq = (SELECT MAX(assetIndex) FROM assets) WHERE name = 'assets';"};
+            "UPDATE sqlite_sequence SET seq = (SELECT MAX(assetIndex) FROM assets) WHERE name = 'assets';",
+            //DSIP-0001: data at heights >= height is gone, so if the committed anchor was at or
+            //above it, the committed position is now height-1 (or nothing) and the generation
+            //changes.  A clear above the anchor (the startup repair of an uncommitted header)
+            //leaves the anchor and generation alone.
+            "UPDATE dsanchor SET generation=generation+1, rewinds=rewinds+1, "
+            "hash=(SELECT hash FROM blocks WHERE height=" + to_string(height) + "-1), "
+            "height=CASE WHEN (SELECT hash FROM blocks WHERE height=" + to_string(height) + "-1) IS NULL THEN NULL ELSE " + to_string(height) + "-1 END "
+            "WHERE id=1 AND height IS NOT NULL AND height>=" + lineEnd};
     // Atomic (all-or-nothing) so a mid-sequence failure can't leave utxos/assets/
     // votes/blocks mutually inconsistent (B-DB2). Non-throwing on purpose - this is
     // also called from startupFunction, which isn't inside the analyzer's recovery
@@ -1874,6 +1886,77 @@ void Database::clearBlocksAboveHeight(uint height) {
     }
     if (ownTx) sqlite3_exec(_db, failed ? "ROLLBACK" : "COMMIT", nullptr, nullptr, nullptr);
     if (ownTx) txGateLeave();
+}
+
+/*
+ * DSIP-0001 support (DigiScript asset API).  See Database.h.
+ */
+void Database::dsEnsureTables() {
+    const char* sql =
+            "CREATE TABLE IF NOT EXISTS \"dsanchor\" (\"id\" INTEGER PRIMARY KEY CHECK(\"id\"=1), \"height\" INTEGER, \"hash\" BLOB, \"generation\" INTEGER NOT NULL, \"rewinds\" INTEGER NOT NULL);"
+            "INSERT OR IGNORE INTO \"dsanchor\" VALUES (1,NULL,NULL,0,0);"
+            "CREATE TABLE IF NOT EXISTS \"dsidentity\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT NOT NULL);";
+    char* zErrMsg = nullptr;
+    int rc = sqlite3_exec(_db, sql, nullptr, nullptr, &zErrMsg);
+    if (rc != SQLITE_OK) {
+        std::string err = zErrMsg ? zErrMsg : sqlite3_errmsg(_db);
+        sqlite3_free(zErrMsg);
+        throw exceptionFailedToCreateTable("dsanchor/dsidentity creation failed: " + err);
+    }
+}
+
+void Database::dsSetCommittedAnchor(unsigned int height, const std::string& hash) {
+    if (_transactionDepth == 0) throw std::logic_error("dsSetCommittedAnchor must run inside the block's transaction");
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(_db, "UPDATE dsanchor SET height=?, hash=? WHERE id=1;", -1, &stmt, nullptr) != SQLITE_OK) {
+        throw exceptionFailedUpdate();
+    }
+    Blob hashBlob(hash);
+    sqlite3_bind_int64(stmt, 1, height);
+    sqlite3_bind_blob(stmt, 2, hashBlob.data(), static_cast<int>(hashBlob.length()), SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) throw exceptionFailedUpdate();
+}
+
+std::string Database::dsBindIdentity(const std::string& profile, const std::string& genesis) {
+    std::map<std::string, std::string> stored;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(_db, "SELECT key, value FROM dsidentity;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return "dsidentity table unreadable";
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        stored[reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))] =
+                reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+    }
+    sqlite3_finalize(stmt);
+    if (!stored.empty()) {
+        if ((stored["genesis"] != genesis) || (stored["profile"] != profile)) {
+            return "chain.db is bound to profile " + stored["profile"] + " genesis " + stored["genesis"] +
+                   " but DigiByte Core reports profile " + profile + " genesis " + genesis;
+        }
+        return "";
+    }
+    //first binding: record what the database already holds so a database indexed before it
+    //was bound (by an older binary or another chain) is never presented as covered
+    std::string boundHeight = std::to_string(getBlockHeight());
+    std::string sql = "BEGIN;"
+                      "INSERT INTO dsidentity VALUES ('profile','" + profile + "');"
+                      "INSERT INTO dsidentity VALUES ('genesis','" + genesis + "');"
+                      "INSERT INTO dsidentity VALUES ('schema','dsip0001-1');"
+                      "INSERT INTO dsidentity VALUES ('boundAtHeight','" + boundHeight + "');"
+                      "COMMIT;";
+    for (char c: profile + genesis) {
+        if (!isalnum(static_cast<unsigned char>(c))) return "refusing to bind an identity with unexpected characters";
+    }
+    char* zErrMsg = nullptr;
+    if (sqlite3_exec(_db, sql.c_str(), nullptr, nullptr, &zErrMsg) != SQLITE_OK) {
+        std::string err = zErrMsg ? zErrMsg : "unknown";
+        sqlite3_free(zErrMsg);
+        sqlite3_exec(_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return "could not bind dsidentity: " + err;
+    }
+    return "";
 }
 
 /**

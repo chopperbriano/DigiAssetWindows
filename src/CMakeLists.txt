@@ -135,7 +135,26 @@ set(HEADER_FILES
         crypto/ripemd.h
         crypto/SHA256.h
         InstanceLock.h
+        DSAsset/NetworkProfile.h
+        DSAsset/RawTx.h
+        DSAsset/Snapshot.h
+        DSAsset/Api.h
         )
+
+
+# DSIP-0001: the decoder commit reported by the dsasset_* API.  Taken from the checkout at
+# configure time; "-dirty" when the working tree has uncommitted changes.
+execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE DSASSET_GIT_HEAD OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git status --porcelain --untracked-files=no WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE DSASSET_GIT_DIRTY OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if (NOT DSASSET_GIT_HEAD)
+    set(DSASSET_GIT_HEAD "unknown")
+endif ()
+if (DSASSET_GIT_DIRTY)
+    set(DSASSET_GIT_HEAD "${DSASSET_GIT_HEAD}-dirty")
+endif ()
+add_compile_definitions(DSASSET_DECODER_COMMIT="${DSASSET_GIT_HEAD}")
 
 set(SOURCE_FILES
         Threaded.cpp
@@ -191,6 +210,10 @@ set(SOURCE_FILES
         jsonrpccpp/client/client.cpp
         jsonrpccpp/client/connectors/httpclient.cpp
         InstanceLock.cpp
+        DSAsset/NetworkProfile.cpp
+        DSAsset/RawTx.cpp
+        DSAsset/Snapshot.cpp
+        DSAsset/Api.cpp
         )
 
 add_executable(DigiAssetWindows main.cpp ${SOURCE_FILES} ${HEADER_FILES} ${RPC_METHODS_FILES})

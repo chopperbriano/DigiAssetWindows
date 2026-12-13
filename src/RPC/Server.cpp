@@ -12,6 +12,7 @@
 // header). See RPC/Server.h for the class overview and error-code constants.
 
 #include "RPC/Server.h"
+#include "DSAsset/Api.h"
 #include "AcceptWaker.h"
 #include "AppMain.h"
 #include "Config.h"
@@ -130,8 +131,9 @@ namespace RPC {
      * the boost::asio stub.
      * @param fileName path to the config file (default "config.cfg")
      */
-    Server::Server(const string& fileName)
-        : _io(),
+    Server::Server(const string& fileName, Mode mode)
+        : _mode(mode),
+          _io(),
           _workGuard(boost::asio::make_work_guard(_io)),
           _acceptor(_io) {
         // _workGuard is a MEMBER now, not a local. Previously this was:
@@ -151,15 +153,28 @@ namespace RPC {
 
         try {
             Config config = Config(fileName);
-            _username = config.getString("rpcuser");
-            _password = config.getString("rpcpassword");
-            _port = config.getInteger("rpcassetport", 14024);
+            std::string bindAddr;
+            if (_mode == Mode::DSAsset) {
+                //DSIP-0001 listener: separate credentials that must not reuse the main RPC
+                //password, always loopback, no rpcallow map (the method table is fixed)
+                _username = config.getString("dsassetuser", "");
+                _password = config.getString("dsassetpassword", "");
+                if (_username.empty() || (_password.size() < 16) || (_password == config.getString("rpcpassword", ""))) {
+                    throw std::runtime_error("dsasset listener needs dsassetuser and a dsassetpassword of at least 16 characters that differs from rpcpassword");
+                }
+                _port = config.getInteger("dsassetport", 14027);
+                bindAddr = "127.0.0.1";
+            } else {
+                _username = config.getString("rpcuser");
+                _password = config.getString("rpcpassword");
+                _port = config.getInteger("rpcassetport", 14024);
 
-            // Bind LOOPBACK by default (the documented localhost-only design).
-            // This RPC forwards wallet money-movement calls to Core, so it must
-            // not be LAN/internet-reachable. rpcbind can override; a bad value
-            // falls back to 127.0.0.1. (audit MUST-FIX #7)
-            std::string bindAddr = config.getString("rpcbind", "127.0.0.1");
+                // Bind LOOPBACK by default (the documented localhost-only design).
+                // This RPC forwards wallet money-movement calls to Core, so it must
+                // not be LAN/internet-reachable. rpcbind can override; a bad value
+                // falls back to 127.0.0.1. (audit MUST-FIX #7)
+                bindAddr = config.getString("rpcbind", "127.0.0.1");
+            }
             boost::system::error_code bindEc;
             boost::asio::ip::address bindIp = boost::asio::ip::make_address(bindAddr, bindEc);
             if (bindEc) bindIp = boost::asio::ip::make_address("127.0.0.1");
@@ -189,20 +204,22 @@ namespace RPC {
                 log->addMessage(std::string("RPC::Server ctor: local_endpoint() threw: ") + e.what(), Log::CRITICAL);
             }
 
-            _allowedRPC = config.getBoolMap("rpcallow");
-            _showParamsOnError = config.getBool("rpcdebugshowparamsonerror", false);
+            if (_mode == Mode::Main) _allowedRPC = config.getBoolMap("rpcallow");
+            _showParamsOnError = (_mode == Mode::Main) && config.getBool("rpcdebugshowparamsonerror", false);
 
             // Create a pool of threads to run all of the io_services.
             // Adopt upstream (mctrivia/development) ordering: bind/listen the
             // acceptor BEFORE spawning the pool, so a bind failure throws
             // without leaking worker threads. We keep our config key/default
             // (rpcthreads, 16); upstream uses rpcparallel/8.
-            size_t poolSize = config.getInteger("rpcthreads", 16);
+            size_t poolSize = (_mode == Mode::DSAsset) ? std::max(1, std::min(16, config.getInteger("dsassetthreads", 4)))
+                                                       : config.getInteger("rpcthreads", 16);
             for (std::size_t i = 0; i < poolSize; ++i) {
                 _thread_pool.emplace_back([this] { run_thread(); });
             }
 
-            log->addMessage("RPC Server listening on port " + std::to_string(_port));
+            log->addMessage(std::string(_mode == Mode::DSAsset ? "dsasset listener (DSIP-0001)" : "RPC Server") +
+                            " listening on port " + std::to_string(_port));
         } catch (const std::exception& e) {
             log->addMessage(std::string("RPC::Server ctor exception: ") + e.what(), Log::CRITICAL);
             throw;
@@ -345,9 +362,22 @@ namespace RPC {
             bool error = false;
             try {
                 request = parseRequest(*socket);
-                method = request["method"].asString();
-                log->addMessage("RPC call #" + std::to_string(callNumber) + " method: " + method, Log::DEBUG);
-                response = handleRpcRequest(request);
+                if (_mode == Mode::DSAsset) {
+                    response = handleDSAssetRequest(request);
+                } else {
+                    method = request["method"].asString();
+                    log->addMessage("RPC call #" + std::to_string(callNumber) + " method: " + method, Log::DEBUG);
+                    response = handleRpcRequest(request);
+                }
+            } catch (const DSAsset::ApiError& e) {
+                Json::Value err(Json::objectValue);
+                err["result"] = Json::nullValue;
+                err["error"]["code"] = e.code;
+                err["error"]["message"] = e.message;
+                err["error"]["data"]["diagnostic"] = e.diagnostic;
+                err["id"] = Json::nullValue;
+                response = err;
+                error = true;
             } catch (const DigiByteException& e) {
                 // Stub / probe connections: DigiByteException's ctor wraps the
                 // raw message in "Error during parsing of >>...<<" because it
@@ -463,7 +493,8 @@ namespace RPC {
         } catch (...) {
             throw DigiByteException(HTTP_BAD_REQUEST, "Invalid or missing Content-Length");
         }
-        const int MAX_BODY = 16 * 1024 * 1024; // 16 MB is far beyond any real RPC call
+        const int MAX_BODY = (_mode == Mode::DSAsset) ? static_cast<int>(DSAsset::MAX_BODY_BYTES)
+                                                      : 16 * 1024 * 1024; // 16 MB is far beyond any real RPC call
         if (contentLength < 0 || contentLength > MAX_BODY) {
             throw DigiByteException(HTTP_BAD_REQUEST, "Request body length out of range");
         }
@@ -482,11 +513,20 @@ namespace RPC {
 
         // Parse the JSON content
         Json::CharReaderBuilder readerBuilder;
+        if (_mode == Mode::DSAsset) {
+            //DSIP-0001: one strict JSON object, no duplicate keys, no comments, nothing after it
+            Json::CharReaderBuilder::strictMode(&readerBuilder.settings_);
+            readerBuilder["rejectDupKeys"] = true;
+            readerBuilder["failIfExtra"] = true;
+            readerBuilder["allowSpecialFloats"] = false;
+            readerBuilder["stackLimit"] = static_cast<int>(DSAsset::MAX_JSON_DEPTH);
+        }
         Json::Value doc;
         istringstream jsonContentStream(jsonContent);
         string errs;
 
         if (!Json::parseFromStream(readerBuilder, jsonContentStream, &doc, &errs)) {
+            if (_mode == Mode::DSAsset) throw DSAsset::ApiError(DSAsset::ERR_PARSE, "INVALID_REQUEST", "JSON parsing error: " + errs);
             throw DigiByteException(RPC_PARSE_ERROR, "JSON parsing error: " + errs);
         }
 
@@ -562,6 +602,12 @@ namespace RPC {
      */
     Value Server::executeCall(const std::string& methodName, const Json::Value& params, const Json::Value& id) {
         AppMain* app = AppMain::GetInstance();
+
+        //DSIP-0001: dsasset_* belong to the dedicated listener only.  Refused here before the
+        //rpcallow check so that rpcallow*=1 can never forward them to DigiByte Core.
+        if (isDSAssetMethodName(methodName)) {
+            throw DigiByteException(RPC_METHOD_NOT_FOUND, "Method not found (dsasset_* methods are served only by the dedicated dsasset listener)");
+        }
 
         //see if method on approved list
         if (!isRPCAllowed(methodName)) throw DigiByteException(RPC_FORBIDDEN_BY_SAFE_MODE, methodName + " is forbidden");
@@ -679,6 +725,56 @@ namespace RPC {
     ╚██████╔╝███████╗   ██║      ██║   ███████╗██║  ██║███████║
      ╚═════╝ ╚══════╝   ╚═╝      ╚═╝   ╚══════╝╚═╝  ╚═╝╚══════╝
      */
+    bool Server::isDSAssetMethodName(const std::string& method) {
+        std::string lower = method;
+        transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        return lower.rfind("dsasset_", 0) == 0;
+    }
+
+    /**
+     * DSAsset mode dispatch: the envelope must be a single object with only jsonrpc, id, method
+     * and params; params must be present.  Only the fixed DSAsset method table is consulted -
+     * no cache, no rpcallow, no fallback to DigiByte Core.
+     */
+    Value Server::handleDSAssetRequest(const Value& request) {
+        if (!request.isObject()) throw DSAsset::ApiError(DSAsset::ERR_INVALID_REQUEST, "INVALID_REQUEST", "the request must be a single JSON object (no batches)");
+        for (const std::string& key: request.getMemberNames()) {
+            if ((key != "jsonrpc") && (key != "id") && (key != "method") && (key != "params")) {
+                throw DSAsset::ApiError(DSAsset::ERR_INVALID_REQUEST, "INVALID_REQUEST", "unknown request member '" + key + "'");
+            }
+        }
+        if (request.isMember("jsonrpc") && (!request["jsonrpc"].isString() ||
+                                            ((request["jsonrpc"].asString() != "1.0") && (request["jsonrpc"].asString() != "2.0")))) {
+            throw DSAsset::ApiError(DSAsset::ERR_INVALID_REQUEST, "INVALID_REQUEST", "jsonrpc must be \"1.0\" or \"2.0\"");
+        }
+        Json::Value id = request.isMember("id") ? request["id"] : Json::Value(Json::nullValue);
+        if (!id.isNull() && !id.isString() && !id.isIntegral()) {
+            throw DSAsset::ApiError(DSAsset::ERR_INVALID_REQUEST, "INVALID_REQUEST", "id must be a string, an integer or null");
+        }
+        if (!request.isMember("method") || !request["method"].isString()) {
+            throw DSAsset::ApiError(DSAsset::ERR_INVALID_REQUEST, "INVALID_REQUEST", "method must be a string");
+        }
+        if (!request.isMember("params")) throw DSAsset::ApiError(DSAsset::ERR_INVALID_PARAMS, "INVALID_REQUEST", "params is required");
+        std::string methodName = request["method"].asString();
+        Json::Value response(Json::objectValue);
+        response["id"] = id;
+        try {
+            response["result"] = DSAsset::dispatch(methodName, request["params"]);
+            response["error"] = Json::nullValue;
+        } catch (const DSAsset::ApiError& e) {
+            response["result"] = Json::nullValue;
+            response["error"]["code"] = e.code;
+            response["error"]["message"] = e.message;
+            response["error"]["data"]["diagnostic"] = e.diagnostic;
+        } catch (const std::exception& e) {
+            response["result"] = Json::nullValue;
+            response["error"]["code"] = DSAsset::ERR_UNAVAILABLE;
+            response["error"]["message"] = std::string("internal error: ") + e.what();
+            response["error"]["data"]["diagnostic"] = "INTERNAL_ERROR";
+        }
+        return response;
+    }
+
     unsigned int Server::getPort() {
         return _port;
     }

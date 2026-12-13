@@ -47,6 +47,58 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
     getrawtransaction_t txData = dgb->getRawTransaction(txid);
     if (height == 0) height = dgb->getBlock(txData.blockhash).height;
 
+    //historical context: inputs, sending addresses and watch addresses from the live database,
+    //exactly as before the DSIP-0001 refactor
+    DecodeContext context;
+    context.inputAssets = [db, height](const std::string& inTxid, unsigned int inVout) {
+        return db->getAssetUTXO(inTxid, inVout, height);
+    };
+    context.sendingAddress = [db](const std::string& inTxid, unsigned int inVout) {
+        return db->getSendingAddress(inTxid, inVout);
+    };
+    context.isWatchAddress = [db](const std::string& address) { return db->isWatchAddress(address); };
+    decodeFromData(txData, height, dontBotherIfNotSpecial, context);
+}
+
+/**
+ * Candidate entry point (DSIP-0001): see DigiByteTransaction.h.  The supplied inputs are matched
+ * to the transaction's inputs by position and must name the same outpoints.
+ */
+DigiByteTransaction DigiByteTransaction::decodeCandidate(const getrawtransaction_t& txData, unsigned int height,
+                                                         uint64_t time, const std::vector<AssetUTXO>& inputs,
+                                                         const std::function<bool(const std::string&)>& isWatchAddress) {
+    if (inputs.size() != txData.vin.size()) throw exception("candidate input context does not match the transaction");
+    for (size_t i = 0; i < inputs.size(); i++) {
+        if ((inputs[i].txid != txData.vin[i].txid) || (inputs[i].vout != txData.vin[i].n)) {
+            throw exception("candidate input context is not in transaction order");
+        }
+    }
+    DecodeContext context;
+    context.inputAssets = [&inputs](const std::string& inTxid, unsigned int inVout) -> AssetUTXO {
+        for (const AssetUTXO& input: inputs) {
+            if ((input.txid == inTxid) && (input.vout == inVout)) return input;
+        }
+        throw exception("candidate input context missing " + inTxid + ":" + std::to_string(inVout));
+    };
+    context.sendingAddress = [&inputs](const std::string& inTxid, unsigned int inVout) -> std::string {
+        for (const AssetUTXO& input: inputs) {
+            if ((input.txid == inTxid) && (input.vout == inVout)) return input.address;
+        }
+        return "";
+    };
+    context.isWatchAddress = isWatchAddress;
+    DigiByteTransaction tx;
+    tx.decodeFromData(txData, height, false, context);
+    tx._time = time;
+    return tx;
+}
+
+/**
+ * The decoder body shared by the historical constructor and decodeCandidate.  Moved verbatim
+ * from the constructor; only the three external lookups now go through context.
+ */
+void DigiByteTransaction::decodeFromData(const getrawtransaction_t& txData, unsigned int height,
+                                         bool dontBotherIfNotSpecial, const DecodeContext& context) {
     //store transaction key data
     _height = height;
     _blockHash = txData.blockhash;
@@ -110,7 +162,7 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
         }
 
         //find any assets on input utxos
-        AssetUTXO input = db->getAssetUTXO(vin.txid, vin.n, height);
+        AssetUTXO input = context.inputAssets(vin.txid, vin.n);
         if (!input.assets.empty()) _assetFound = true;
         _inputs.push_back(input);
     }
@@ -148,8 +200,8 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
     if (dataIndex == -1) return;
 
     //Check different tx types
-    if (decodeKYC(txData, dataIndex)) return;
-    if (decodeExchangeRate(txData, dataIndex)) return;
+    if (decodeKYC(txData, dataIndex, context)) return;
+    if (decodeExchangeRate(txData, dataIndex, context)) return;
     if (decodeEncryptedKeyTx(txData, dataIndex)) return;
     if (decodeAssetTX(txData, dataIndex)) return;
     storeUnknown(txData, dataIndex);
@@ -164,7 +216,7 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
  * @param txData
  * @return if there was exchange rate data
  */
-bool DigiByteTransaction::decodeExchangeRate(const getrawtransaction_t& txData, int dataIndex) {
+bool DigiByteTransaction::decodeExchangeRate(const getrawtransaction_t& txData, int dataIndex, const DecodeContext& context) {
     //quick check op_return in correct spot
     if (dataIndex != 0) return false;
 
@@ -183,12 +235,11 @@ bool DigiByteTransaction::decodeExchangeRate(const getrawtransaction_t& txData, 
 
     //check only 1 address in output 2, and it is an exchange address
     if (txData.vout[1].scriptPubKey.addresses.size() != 1) return false;
-    Database* db = AppMain::GetInstance()->getDatabase();
     string address = txData.vout[1].scriptPubKey.addresses[0];
-    if (!db->isWatchAddress(address)) return false;
+    if (!context.isWatchAddress(address)) return false;
 
     //check input utxo is from same address as output 2
-    if (address != db->getSendingAddress(txData.vin[0].txid, txData.vin[0].n)) return false;
+    if (address != context.sendingAddress(txData.vin[0].txid, txData.vin[0].n)) return false;
 
     //if we get to this line the transaction is an exchange rate transaction
 
@@ -206,14 +257,13 @@ bool DigiByteTransaction::decodeExchangeRate(const getrawtransaction_t& txData, 
  * @param txData
  * @return true if there is KYC data in the transaction
  */
-bool DigiByteTransaction::decodeKYC(const getrawtransaction_t& txData, int dataIndex) {
+bool DigiByteTransaction::decodeKYC(const getrawtransaction_t& txData, int dataIndex, const DecodeContext& context) {
     //quick check op_return in correct spot
     if (dataIndex != 1) return false;
 
     //process
-    unsigned int txType = _kycData.processTX(txData, _height, [this](string txid, unsigned int vout) -> string {
-        Database* db = AppMain::GetInstance()->getDatabase();
-        return db->getSendingAddress(txid, vout);
+    unsigned int txType = _kycData.processTX(txData, _height, [&context](string txid, unsigned int vout) -> string {
+        return context.sendingAddress(txid, vout);
     });
     if (txType == KYC::NA) return false;
     if (txType == KYC::VERIFY) {
@@ -367,13 +417,16 @@ bool DigiByteTransaction::decodeAssetTX(const getrawtransaction_t& txData, int d
                                     ").  Every asset output it carries is being destroyed, including any change.",
                             Log::WARNING);
             _unintentionalBurn = true;
+            _diagnostics.ruleFailure = true;
             for (AssetUTXO& output: _outputs) {
                 output.assets.clear();
             }
             return false;
         } catch (const DigiAsset::exception& e) {
+            _diagnostics.assetDecodeException = true;
             return false;
         } catch (const out_of_range& e) {
+            _diagnostics.ruleCheckSkipped = true;
             //Kept exactly as upstream has it, outputs NOT cleared: the transfer is recorded as if
             //its rules passed.  The usual cause is a royalty asset whose exchange rate is unknown at
             //this height ("Unknown Exchange Rate"), so the royalty goes unchecked.  Clearing the
@@ -507,6 +560,7 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
                 allowSkip = true;
             }
         } catch (const std::exception& e) {
+            _diagnostics.transferFallback = true; //DSIP-0001 diagnostic only; allocation below is unchanged
             //remove any assets that where already applied
             for (AssetUTXO& vout: _outputs) {
                 vout.assets.clear();
@@ -533,6 +587,7 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             }
 
             //something left over so see if already in list
+            _diagnostics.implicitLeftover = true; //DSIP-0001 diagnostic only
             bool needAdding = true;
             if (asset.isAggregable()) { //only search on aggregable
                 for (DigiAsset& assetTest: _outputs[lastOutput].assets) {

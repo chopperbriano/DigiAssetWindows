@@ -57,6 +57,14 @@ namespace RPC {
     // accept loop. Custom methods and DigiByte Core pass-through are dispatched
     // via executeCall().
     class Server {
+    public:
+        //Main: the historical asset RPC port.  DSAsset: the dedicated DSIP-0001 listener -
+        //loopback only, its own credentials, strict JSON, only dsasset_* methods, never
+        //cached and never forwarded to DigiByte Core.
+        enum class Mode { Main, DSAsset };
+
+    private:
+        Mode _mode = Mode::Main;
         std::atomic<uint64_t> _callCounter{0};
 
         boost::asio::io_context _io{};
@@ -93,7 +101,10 @@ namespace RPC {
         void run_thread();                                                                              // io_context worker-thread body (just calls _io.run())
 
     public:
-        explicit Server(const std::string& fileName = "config.cfg");    // load config, open listening socket, start worker pool
+        explicit Server(const std::string& fileName = "config.cfg", Mode mode = Mode::Main);    // load config, open listening socket, start worker pool
+        Mode getMode() const { return _mode; }
+        Value handleDSAssetRequest(const Value& request);                // DSAsset mode: validate envelope, dispatch, structured errors
+        static bool isDSAssetMethodName(const std::string& method);     // dsasset_* - never served or forwarded by the main port
         ~Server();
 
         void start();                                                   // run the accept loop until the socket closes (blocking; call on its own thread)
