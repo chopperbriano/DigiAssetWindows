@@ -36,6 +36,11 @@
 
 using namespace std;
 
+namespace {
+    //never equal to a block hash: forces phaseRewind to walk back from a height Core does not have
+    const std::string SHORTER_CHAIN_SENTINEL = "core-active-chain-shorter-than-index";
+} // namespace
+
 
 std::map<std::string, int> ChainAnalyzer::_pinAssetExtraMimeTypes;
 
@@ -505,7 +510,13 @@ void ChainAnalyzer::mainFunction() {
             }
 
             _height = db->getBlockHeight();          // last fully-committed block (good)
-            _nextHash = dgb->getBlockHash(_height);
+            //P03-D02: after a reorganisation to a chain with FEWER blocks than the index, Core has
+            //no block at _height and getblockhash threw here forever. phaseRewind walks it back.
+            if (dgb->getBlockCount() < static_cast<uint>(_height)) {
+                _nextHash = SHORTER_CHAIN_SENTINEL;
+            } else {
+                _nextHash = dgb->getBlockHash(_height);
+            }
             db->clearBlocksAboveHeight(_height);     // discard the partially-written failed block
         }
         _lastPassFailed = false;   //a pass that reaches here did not throw
@@ -678,8 +689,14 @@ void ChainAnalyzer::phaseRewind() {
     Database* db = main->getDatabase();
     DigiByteCore* dgb = main->getDigiByteCore();
 
-    //check if we need to rewind (blockchain fork detected)
-    string hash = dgb->getBlockHash(_height);
+    //check if we need to rewind (blockchain fork detected).  P03-D02: a height above Core's active
+    //tip has no Core hash (a reorganisation to a chain with fewer blocks); it is treated as a fork
+    //instead of calling getblockhash for a height Core does not have, which threw on every pass
+    const uint coreHeight = dgb->getBlockCount();
+    auto coreHashAt = [&](unsigned int h) -> string {
+        return (h > coreHeight) ? string() : dgb->getBlockHash(h);
+    };
+    string hash = coreHashAt(_height);
     if (hash != _nextHash) {
         //Only logged once there is really something to rewind. Upstream (90f0ea6) hit
         //millions of meaningless "Rewinding Phase Started" lines by logging this before
@@ -691,7 +708,7 @@ void ChainAnalyzer::phaseRewind() {
         unsigned int originalHeight = _height;
         while (hash != _nextHash) {
             _height--;
-            hash = dgb->getBlockHash(_height);
+            hash = coreHashAt(_height);
             try {
                 _nextHash = db->getBlockHash(_height);
             } catch (const Database::exceptionDataPruned& e) {
@@ -936,7 +953,8 @@ void ChainAnalyzer::phaseSync() {
             } catch (...) {
                 //fall through to the full check, which reports errors the usual way
             }
-            string currentHash = dgb->getBlockHash(_height);
+            //P03-D02: Core's active chain may now be shorter than _height (reorganisation to fewer blocks)
+            string currentHash = (dgb->getBlockCount() < static_cast<uint>(_height)) ? string() : dgb->getBlockHash(_height);
             if (hash != currentHash) {
                 if (pipelineActive) { dgb->stopPrefetch(); pipelineActive = false; }
                 _state = REWINDING;

@@ -736,6 +736,39 @@ TEST_F(DSAssetDatabase, pruneHeightIsVisibleToTheSnapshot) {
 /*
  * ---------- Phase 02.1: REV-10 capability truthfulness ----------
  */
+TEST(DSAssetCapabilities, experimentalAssetScriptsRegtestOnlyOneTypeAtATime) {
+    DSAsset::NetworkProfile saved = DSAsset::activeProfile();
+    std::string why;
+    DSAsset::setActiveProfile(DSAsset::resolveProfile("main", DSAsset::MAINNET_GENESIS));
+    EXPECT_FALSE(DSAsset::setExperimentalAssetScripts("witness_v0_scripthash", why));
+    EXPECT_NE(why.find("regtest"), std::string::npos) << why;
+    DSAsset::setActiveProfile(DSAsset::resolveProfile("regtest", DSAsset::REGTEST_GENESIS));
+    for (const char* bad: {"pubkeyhash", "witness_v0_keyhash", "nonstandard", "multisig", "witness_v0_scripthash:sign"}) {
+        why.clear();
+        EXPECT_FALSE(DSAsset::setExperimentalAssetScripts(bad, why)) << bad;
+        EXPECT_FALSE(why.empty()) << bad;
+    }
+    for (const auto& kv: DSAsset::scriptCapabilities()) EXPECT_FALSE(kv.second.experimental) << kv.first;
+    ASSERT_TRUE(DSAsset::setExperimentalAssetScripts("witness_v0_scripthash:receive", why)) << why;
+    auto m = DSAsset::scriptCapabilities();
+    EXPECT_TRUE(m.at("witness_v0_scripthash").assetOutputs);
+    EXPECT_FALSE(m.at("witness_v0_scripthash").assetInputs);
+    EXPECT_TRUE(m.at("witness_v0_scripthash").experimental);
+    EXPECT_FALSE(m.at("scripthash").assetOutputs || m.at("witness_v1_taproot").assetOutputs);
+    EXPECT_FALSE(m.at("witness_v0_scripthash").contractFunding || m.at("witness_v0_scripthash").recovery);
+    //re-configuring an experimental type is allowed; it is not "proven"
+    ASSERT_TRUE(DSAsset::setExperimentalAssetScripts("witness_v0_scripthash,witness_v1_taproot:spend", why)) << why;
+    m = DSAsset::scriptCapabilities();
+    EXPECT_TRUE(m.at("witness_v0_scripthash").assetInputs && m.at("witness_v0_scripthash").assetOutputs);
+    EXPECT_TRUE(m.at("witness_v1_taproot").assetInputs);
+    EXPECT_FALSE(m.at("witness_v1_taproot").assetOutputs);
+    //an empty setting restores the proven matrix
+    ASSERT_TRUE(DSAsset::setExperimentalAssetScripts("", why));
+    for (const auto& kv: DSAsset::scriptCapabilities()) EXPECT_FALSE(kv.second.experimental) << kv.first;
+    EXPECT_FALSE(DSAsset::scriptCapabilities().at("witness_v0_scripthash").assetOutputs);
+    DSAsset::setActiveProfile(saved);
+}
+
 TEST(DSAssetCapabilities, onlyProvenScriptTypesCarryAssets) {
     const auto& m = DSAsset::scriptCapabilities();
     for (const char* t: {"pubkeyhash", "witness_v0_keyhash"}) {

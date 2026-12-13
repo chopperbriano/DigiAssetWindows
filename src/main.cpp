@@ -622,7 +622,17 @@ int main(int argc, char* argv[]) {
                                     " does not allow the dsasset API - listener not started",
                             Log::CRITICAL);
         } else {
-            try {
+            //Phase 03: experimental asset script paths (regtest lab only) and REV-14 checkpoints
+            std::string experimentalWhy;
+            std::string experimental = config.getString("dsassetexperimentalassetscripts", "");
+            bool experimentalOk = DSAsset::setExperimentalAssetScripts(experimental, experimentalWhy);
+            if (!experimentalOk) {
+                log->addMessage("dsassetexperimentalassetscripts refused: " + experimentalWhy + " - listener not started", Log::CRITICAL);
+            } else if (!experimental.empty()) {
+                log->addMessage("EXPERIMENTAL regtest asset script paths enabled: " + experimental, Log::WARNING);
+            }
+            DSAsset::setLineageCheckpoints(config.getBool("dsassetlineagecheckpoints", true));
+            if (experimentalOk) try {
                 dsassetServer = std::make_shared<RPC::Server>("config.cfg", RPC::Server::Mode::DSAsset);
                 dsassetServer->start();
             } catch (const std::exception& e) {

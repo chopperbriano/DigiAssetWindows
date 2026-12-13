@@ -31,11 +31,14 @@
 #include "KYC.h"
 #include "crypto/SHA256.h"
 #include "serialize.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <functional>
 #include <jsoncpp/json/reader.h>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -62,16 +65,78 @@ namespace DSAsset {
         return SHA256::toString(sha.digest());
     }
 
-    const std::map<std::string, ScriptCapability>& scriptCapabilities() {
+    namespace {
+        //type -> {receive, spend} enabled experimentally; written once before the listener starts
+        std::mutex g_experimentalMutex;
+        std::map<std::string, std::pair<bool, bool>> g_experimental;
+    } // namespace
+
+    std::map<std::string, ScriptCapability> scriptCapabilities() {
         //"proven" means native regtest evidence of the full asset path (DigiScript Phase 02 /
-        //02.1: P2WPKH and P2PKH receive and spend).  Everything else is only recognized.
-        static const std::map<std::string, ScriptCapability> m = {
+        //02.1: P2WPKH and P2PKH receive and spend).  Everything else is only recognized unless a
+        //regtest lab enables its asset path experimentally (Phase 03), one type and path at a time.
+        std::map<std::string, ScriptCapability> m = {
                 {"pubkeyhash", {true, true, true, true, true, false, false}},
                 {"witness_v0_keyhash", {true, true, true, true, true, false, false}},
                 {"scripthash", {true, true, true, false, false, false, false}},
                 {"witness_v0_scripthash", {true, true, true, false, false, false, false}},
                 {"witness_v1_taproot", {true, true, true, false, false, false, false}}};
+        std::lock_guard<std::mutex> lock(g_experimentalMutex);
+        for (const auto& kv: g_experimental) {
+            ScriptCapability& c = m.at(kv.first);
+            c.assetOutputs = c.assetOutputs || kv.second.first;
+            c.assetInputs = c.assetInputs || kv.second.second;
+            c.experimental = true;
+        }
         return m;
+    }
+
+    bool setExperimentalAssetScripts(const std::string& spec, std::string& why) {
+        std::map<std::string, std::pair<bool, bool>> wanted;
+        if (spec.empty()) {
+            //no experimental path: the proven matrix only (also clears an earlier setting)
+            std::lock_guard<std::mutex> lock(g_experimentalMutex);
+            g_experimental.clear();
+            return true;
+        }
+        if (activeProfile().name != "regtest") {
+            why = "dsassetexperimentalassetscripts is honoured on the regtest profile only";
+            return false;
+        }
+        std::map<std::string, ScriptCapability> base = scriptCapabilities();
+        size_t start = 0;
+        while (start <= spec.size()) {
+            size_t comma = spec.find(',', start);
+            std::string token = spec.substr(start, (comma == std::string::npos) ? std::string::npos : comma - start);
+            start = (comma == std::string::npos) ? spec.size() + 1 : comma + 1;
+            if (token.empty()) continue;
+            std::string type = token;
+            std::string path = "both";
+            size_t colon = token.find(':');
+            if (colon != std::string::npos) {
+                type = token.substr(0, colon);
+                path = token.substr(colon + 1);
+            }
+            auto it = base.find(type);
+            if (it == base.end()) {
+                why = "unknown script type " + type;
+                return false;
+            }
+            if (it->second.assetInputs && it->second.assetOutputs && !it->second.experimental) {
+                why = type + " already has a proven asset path";
+                return false;
+            }
+            if ((path != "both") && (path != "receive") && (path != "spend")) {
+                why = "unknown asset path " + path + " (receive, spend)";
+                return false;
+            }
+            std::pair<bool, bool>& w = wanted[type];
+            w.first = w.first || (path == "both") || (path == "receive");
+            w.second = w.second || (path == "both") || (path == "spend");
+        }
+        std::lock_guard<std::mutex> lock(g_experimentalMutex);
+        g_experimental = wanted;
+        return true;
     }
 
     namespace {
@@ -175,9 +240,17 @@ namespace DSAsset {
             return scriptCapabilities().count(type) != 0;
         }
 
-        bool assetScriptType(const std::string& type) {
-            auto it = scriptCapabilities().find(type);
-            return (it != scriptCapabilities().end()) && it->second.assetInputs && it->second.assetOutputs;
+        //REV-10 / Phase 03: receiving and spending assets are enabled separately per script type
+        bool assetOutputType(const std::string& type) {
+            std::map<std::string, ScriptCapability> m = scriptCapabilities();
+            auto it = m.find(type);
+            return (it != m.end()) && it->second.assetOutputs;
+        }
+
+        bool assetInputType(const std::string& type) {
+            std::map<std::string, ScriptCapability> m = scriptCapabilities();
+            auto it = m.find(type);
+            return (it != m.end()) && it->second.assetInputs;
         }
 
         //P02-D01: the shared normalizer; strict callers refuse ambiguous or malformed shapes
@@ -626,32 +699,184 @@ namespace DSAsset {
             return "";
         }
 
+        /*
+         * ---------- lineage (REV-07, REV-13, REV-14) ----------
+         *
+         * An asset-carrying output is DA_ELIGIBLE only when the transaction that created it, and
+         * every ancestor that carried the same assets back to their issuances, is re-decoded by the
+         * existing decoder at its own verified block and agrees exactly with the index.
+         *
+         * REV-13: an issuance ends the walk only after it is itself re-decoded: it must spend no
+         * assets, the decoder must classify it as a clean issuance, and the decoded asset identity
+         * (assetId, CID, issuer, rules) and per-output quantities must equal the indexed records.
+         * Every input's parent must lie in verified, complete history, so a missing asset row
+         * really means "no assets" (no hidden bystanders).
+         *
+         * REV-14: per request at most MAX_LINEAGE_TXS transactions are newly re-decoded and at most
+         * MAX_LINEAGE_NODES are visited.  Results are kept as checkpoints in a separate SQLite file
+         * beside chain.db (never chain.db itself): LOCAL = this transaction re-decoded and matched
+         * the index.  There is no whole-lineage shortcut: every request still walks the complete
+         * asset ancestry and re-validates every checkpoint (so rows changed in place anywhere in
+         * the ancestry are detected); a valid checkpoint only saves the re-decode.  A checkpoint is keyed by the
+         * database instance, schema, decoder semantics and decoder commit, and bound to the
+         * transaction's block hash and an evidence hash over its indexed rows; it is reused only
+         * if that block is still on the active chain, still the indexed block, still inside
+         * complete history, and the evidence hash still matches.  Otherwise it is discarded and
+         * the work redone.  When the budget runs out the request fails with LINEAGE_INCOMPLETE;
+         * the checkpoints already written let a retry continue where it stopped.
+         */
+        constexpr size_t MAX_LINEAGE_NODES = 4096;
+        const char* const LINEAGE_INCOMPLETE_PREFIX = "incomplete: ";
+
+        class CheckpointStore {
+            sqlite3* _db = nullptr;
+            std::string _key[4];
+
+        public:
+            bool enabled = false;
+            std::string why;
+            size_t hits = 0, writes = 0, discarded = 0;
+
+            CheckpointStore(const std::string& file, const IndexIdentity& id, bool want) {
+                if (!want) {
+                    why = "disabled by configuration (dsassetlineagecheckpoints=0)";
+                    return;
+                }
+                _key[0] = id.instance;
+                _key[1] = id.schema;
+                _key[2] = id.semantics;
+                _key[3] = decoderCommit();
+                if (sqlite3_open_v2(file.c_str(), &_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+                    why = std::string("checkpoint file could not be opened: ") + (_db ? sqlite3_errmsg(_db) : "?");
+                    return;
+                }
+                sqlite3_busy_timeout(_db, 3000);
+                const char* sql = "CREATE TABLE IF NOT EXISTS lineage(instance TEXT NOT NULL, schema TEXT NOT NULL, semantics TEXT NOT NULL, "
+                                  "decoder TEXT NOT NULL, txid TEXT NOT NULL, kind TEXT NOT NULL, blockhash TEXT NOT NULL, height INTEGER NOT NULL, "
+                                  "evidence TEXT NOT NULL, parents TEXT NOT NULL, PRIMARY KEY(instance, schema, semantics, decoder, txid, kind))";
+                if (sqlite3_exec(_db, sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+                    why = std::string("checkpoint table could not be created: ") + sqlite3_errmsg(_db);
+                    return;
+                }
+                enabled = true;
+            }
+            ~CheckpointStore() {
+                if (_db) sqlite3_close(_db);
+            }
+            CheckpointStore(const CheckpointStore&) = delete;
+            CheckpointStore& operator=(const CheckpointStore&) = delete;
+
+            struct Entry {
+                std::string blockHash;
+                uint64_t height = 0;
+                std::string evidence;
+                std::vector<std::string> parents;
+            };
+
+            bool get(const std::string& txid, const std::string& kind, Entry& e) {
+                if (!enabled) return false;
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(_db, "SELECT blockhash, height, evidence, parents FROM lineage WHERE instance=? AND schema=? AND semantics=? "
+                                            "AND decoder=? AND txid=? AND kind=?", -1, &st, nullptr) != SQLITE_OK) return false;
+                for (int i = 0; i < 4; i++) sqlite3_bind_text(st, i + 1, _key[i].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 5, txid.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 6, kind.c_str(), -1, SQLITE_TRANSIENT);
+                bool found = false;
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    found = true;
+                    e.blockHash = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+                    int64_t h = sqlite3_column_int64(st, 1);
+                    e.height = (h < 0) ? 0 : static_cast<uint64_t>(h);
+                    e.evidence = reinterpret_cast<const char*>(sqlite3_column_text(st, 2));
+                    std::string p = reinterpret_cast<const char*>(sqlite3_column_text(st, 3));
+                    e.parents.clear();
+                    for (size_t i = 0; i + 64 <= p.size(); i += 65) e.parents.push_back(p.substr(i, 64));
+                }
+                sqlite3_finalize(st);
+                return found;
+            }
+
+            void put(const std::string& txid, const std::string& kind, const Entry& e) {
+                if (!enabled) return;
+                std::string parents;
+                for (const std::string& p: e.parents) parents += (parents.empty() ? "" : ",") + p;
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO lineage VALUES(?,?,?,?,?,?,?,?,?,?)", -1, &st, nullptr) != SQLITE_OK) return;
+                for (int i = 0; i < 4; i++) sqlite3_bind_text(st, i + 1, _key[i].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 5, txid.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 6, kind.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 7, e.blockHash.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(st, 8, static_cast<int64_t>(e.height));
+                sqlite3_bind_text(st, 9, e.evidence.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 10, parents.c_str(), -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(st) == SQLITE_DONE) writes++;
+                sqlite3_finalize(st);
+            }
+
+            void erase(const std::string& txid) {
+                if (!enabled) return;
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(_db, "DELETE FROM lineage WHERE instance=? AND schema=? AND semantics=? AND decoder=? AND txid=?", -1, &st,
+                                       nullptr) != SQLITE_OK) return;
+                for (int i = 0; i < 4; i++) sqlite3_bind_text(st, i + 1, _key[i].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 5, txid.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(st);
+                sqlite3_finalize(st);
+                discarded++;
+            }
+        };
+
+        //set once when the listener starts (main.cpp); default on
+        std::atomic<bool> g_lineageCheckpoints{true};
+
         struct Lineage {
             Snapshot& s;
             const Snapshot::Anchor& a;
             Coverage cov;
             std::map<std::string, std::string> memo; //txid -> "" verified, else why not
-            size_t visited = 0;
-            Lineage(Snapshot& snap, const Snapshot::Anchor& anchor) : s(snap), a(anchor), cov(coverage(snap, anchor)) {}
+            size_t visited = 0;                      //nodes touched this request (cache hits included)
+            size_t fresh = 0;                        //transactions newly re-decoded this request
+            CheckpointStore store;
+            Lineage(Snapshot& snap, const Snapshot::Anchor& anchor)
+                : s(snap), a(anchor), cov(coverage(snap, anchor)), store(dbFile() + ".dslineage", readIdentity(snap), g_lineageCheckpoints.load()) {}
         };
 
         getrawtransaction_t candidateData(const RawTx& tx, const Json::Value& decoded, const ExactJson& exact, std::vector<Diag>& diags);
 
-        std::string verifyCreatorUncached(Lineage& L, const std::string& txid);
-
-        //"" when txid (the creator of some asset-carrying output) is in the profile lineage
-        std::string verifyCreator(Lineage& L, const std::string& txid) {
-            auto it = L.memo.find(txid);
-            if (it != L.memo.end()) return it->second;
-            if (L.visited >= MAX_LINEAGE_TXS) return "the lineage needs more than " + u64s(MAX_LINEAGE_TXS) + " transactions to verify";
-            L.visited++;
-            L.memo[txid] = "lineage cycle"; //never legitimately revisited while open
-            std::string why = verifyCreatorUncached(L, txid);
-            L.memo[txid] = why;
-            return why;
+        //the index's own facts about txid: every row it created and every row it spent
+        std::string evidenceHash(Snapshot& s, const std::string& txid, const std::string& blockHash) {
+            std::string canonical = "dsasset-lineage-evidence/1|" + txid + "|" + blockHash;
+            auto row = [](const Snapshot::UtxoRow& r) {
+                return "|" + r.txid + ":" + std::to_string(r.vout) + ":" + r.address + ":" + (r.hasAout ? std::to_string(r.aout) : "-") + ":" +
+                       std::to_string(r.assetIndex) + ":" + std::to_string(r.amount) + ":" + std::to_string(r.heightCreated) + ":" +
+                       (r.issuance ? "i" : "t");
+            };
+            std::vector<std::string> created, spent;
+            for (const Snapshot::UtxoRow& r: s.rowsCreatedBy(txid)) created.push_back(row(r));
+            for (const Snapshot::UtxoRow& r: s.rowsSpentBy(txid)) spent.push_back(row(r));
+            std::sort(created.begin(), created.end());
+            std::sort(spent.begin(), spent.end());
+            canonical += "|created";
+            for (const std::string& c: created) canonical += c;
+            canonical += "|spent";
+            for (const std::string& c: spent) canonical += c;
+            SHA256 sha;
+            sha.update(canonical);
+            return SHA256::toString(sha.digest());
         }
 
-        std::string verifyCreatorUncached(Lineage& L, const std::string& txid) {
+        //a checkpoint is usable only while its block is still verified and its evidence unchanged
+        bool checkpointValid(Lineage& L, const std::string& txid, const CheckpointStore::Entry& e) {
+            VerifiedHeader hdr;
+            std::string code;
+            if (!verifiedBlock(L.s, L.a, L.cov, e.blockHash, hdr, code).empty()) return false;
+            if (hdr.height != e.height) return false;
+            return evidenceHash(L.s, txid, e.blockHash) == e.evidence;
+        }
+
+        //this transaction alone: bytes, block, inputs and the existing decoder agree with the index.
+        //On success fills the parents that carried assets into it and the checkpoint evidence.
+        std::string verifyLocal(Lineage& L, const std::string& txid, CheckpointStore::Entry& out) {
             Snapshot& s = L.s;
             std::vector<Snapshot::UtxoRow> created = s.rowsCreatedBy(txid);
             bool anyIssuance = false;
@@ -661,6 +886,7 @@ namespace DSAsset {
                 (r.issuance ? anyIssuance : anyTransfer) = true;
             }
             if (anyIssuance && anyTransfer) return txid + " both issues and moves assets; outside the profile";
+            if (!anyIssuance && !anyTransfer) return txid + " created no indexed asset rows";
 
             //the creating transaction's bytes and verified block context
             Json::Value raw;
@@ -684,24 +910,9 @@ namespace DSAsset {
             std::string code;
             std::string bad = verifiedBlock(s, L.a, L.cov, raw["blockhash"].asString(), hdr, code);
             if (!bad.empty()) return code + ": " + bad;
-
-            if (anyIssuance) {
-                getrawtransaction_t itx;
-                try {
-                    itx = core()->getrawtransaction(txid, true);
-                    unsigned char version = 0;
-                    unsigned char opcode = 0;
-                    BitIO data;
-                    DigiAsset::decodeAssetTxHeader(itx, version, opcode, data);
-                    if ((version != 3) || (opcode == 0) || (opcode >= 16)) return "issuance " + txid + " is not a v3 issuance";
-                } catch (const std::exception& e) {
-                    return "issuance " + txid + " could not be read: " + e.what();
-                }
-                return "";
-            }
-
-            //a transfer: rebuild the decoder's inputs from the indexed spent rows and each parent's bytes
             if (tx.vin.size() > MAX_OUTPOINTS) return txid + " has more inputs than the lineage check reads";
+
+            //inputs: each parent's bytes, its verified block (REV-13 completeness) and indexed asset rows
             std::map<std::pair<std::string, uint32_t>, std::vector<Snapshot::UtxoRow>> spent;
             for (const Snapshot::UtxoRow& r: s.rowsSpentBy(txid)) spent[{r.txid, r.vout}].push_back(r);
             std::vector<AssetUTXO> inputs;
@@ -728,6 +939,11 @@ namespace DSAsset {
                     return "parent " + in.prevTxid + " bytes do not parse";
                 }
                 if ((ptx.txid != in.prevTxid) || (in.prevVout >= ptx.vout.size())) return "parent " + in.prevTxid + " does not match the input";
+                if (!praw.isMember("blockhash")) return "parent " + in.prevTxid + " is not confirmed";
+                VerifiedHeader phdr;
+                std::string pcode;
+                std::string pbad = verifiedBlock(s, L.a, L.cov, praw["blockhash"].asString(), phdr, pcode);
+                if (!pbad.empty()) return "parent " + in.prevTxid + " of " + txid + " is outside verified history (" + pcode + ": " + pbad + ")";
                 u.digibyte = ptx.vout[in.prevVout].atoms;
                 std::vector<std::string> addrs;
                 std::string why;
@@ -748,7 +964,8 @@ namespace DSAsset {
                 }
                 inputs.push_back(u);
             }
-            if (inAssets.empty()) return txid + " created asset rows without asset inputs";
+            if (anyIssuance && !inAssets.empty()) return "issuance " + txid + " also spends existing assets (bystander assets); outside the profile";
+            if (anyTransfer && inAssets.empty()) return txid + " created asset rows without asset inputs";
 
             //decode the creating transaction again with the existing decoder at its own height and time
             CoreExact decoded;
@@ -769,8 +986,13 @@ namespace DSAsset {
             unsigned char opcode = 0;
             BitIO payload;
             DigiAsset::decodeAssetTxHeader(data, version, opcode, payload);
-            if ((version != 3) || (opcode != 0x15)) return txid + " is not a v3 transfer (opcode " + std::to_string(opcode) + ")";
+            if (anyIssuance) {
+                if ((version != 3) || (opcode == 0) || (opcode >= 16)) return "issuance " + txid + " is not a v3 issuance (opcode " + std::to_string(opcode) + ")";
+            } else if ((version != 3) || (opcode != 0x15)) {
+                return txid + " is not a v3 transfer (opcode " + std::to_string(opcode) + ")";
+            }
             std::map<unsigned int, std::map<std::string, uint64_t>> decodedOut;
+            std::map<std::string, DigiAsset> issued; //assetId -> decoded issuance asset
             try {
                 DigiByteTransaction d = DigiByteTransaction::decodeCandidate(data, static_cast<unsigned int>(hdr.height), hdr.time, inputs,
                                                                              [&s](const std::string& a) { return s.isWatchAddress(a); });
@@ -778,8 +1000,13 @@ namespace DSAsset {
                 if (dd.transferFallback) return txid + " used the transfer fallback";
                 if (dd.implicitLeftover) return txid + " relied on the implicit leftover rule";
                 if (dd.ruleFailure || dd.ruleCheckSkipped) return txid + " evaluated asset rules";
-                if (dd.assetDecodeException) return txid + " raised a decoder exception";
-                if (d.isUnintentionalBurn() || d.isBurn(true) || d.isIssuance() || !d.isTransfer(false)) return txid + " is not a plain transfer";
+                if (dd.assetDecodeException) return txid + " raised a decoder exception (" + dd.assetDecodeReason + ")";
+                if (d.isUnintentionalBurn() || d.isBurn(true)) return txid + " burns assets";
+                if (anyIssuance) {
+                    if (!d.isIssuance()) return "the decoder does not classify " + txid + " as an issuance";
+                } else if (d.isIssuance() || !d.isTransfer(false)) {
+                    return txid + " is not a plain transfer";
+                }
                 std::map<std::string, uint64_t> outTotal;
                 for (unsigned int i = 0; i < d.getOutputCount(); i++) {
                     for (const DigiAsset& asset: d.getOutput(i).assets) {
@@ -787,12 +1014,15 @@ namespace DSAsset {
                             !checked::add(outTotal[asset.getAssetId()], asset.getCount(), outTotal[asset.getAssetId()])) {
                             return "output asset quantities of " + txid + " overflow";
                         }
+                        if (anyIssuance) issued.emplace(asset.getAssetId(), asset);
                     }
                 }
-                if (outTotal != inAssets) return txid + " does not conserve asset quantities";
+                if (anyTransfer && (outTotal != inAssets)) return txid + " does not conserve asset quantities";
+                if (anyIssuance && (issued.size() != 1)) return "issuance " + txid + " decodes to " + std::to_string(issued.size()) + " asset identities";
             } catch (const std::exception& e) {
                 return "the decoder refused " + txid + ": " + e.what();
             }
+
             //the re-decode must agree exactly with what the index recorded
             std::map<unsigned int, std::map<std::string, uint64_t>> indexedOut;
             for (const Snapshot::UtxoRow& r: created) {
@@ -800,17 +1030,102 @@ namespace DSAsset {
                 Snapshot::AssetRow ar;
                 if (!s.asset(r.assetIndex, ar)) return "indexed asset " + u64s(r.assetIndex) + " has no asset record";
                 if (!checked::add(indexedOut[r.vout][ar.assetId], r.amount, indexedOut[r.vout][ar.assetId])) return "indexed quantities overflow";
+                if (anyIssuance) {
+                    //REV-13: the indexed asset record must be exactly the decoded issuance
+                    auto it = issued.find(ar.assetId);
+                    if (it == issued.end()) return "issuance " + txid + " did not issue indexed asset " + ar.assetId;
+                    const DigiAsset& da = it->second;
+                    if (da.getCID() != ar.cid) return "issuance " + txid + ": indexed CID differs from the decoded issuance";
+                    if (da.getIssuer().getAddress() != ar.issueAddress) return "issuance " + txid + ": indexed issuer differs from the decoded issuance";
+                    if (!ar.rules.empty() || ar.hasExpires || !da.getRules().empty()) return "issuance " + txid + " carries rules; outside the profile";
+                    std::vector<std::string> its = s.issuanceTxids(r.assetIndex);
+                    if ((its.size() != 1) || (its[0] != txid)) return "asset " + ar.assetId + " is not indexed as issued by " + txid + " alone";
+                }
             }
             for (auto it = decodedOut.begin(); it != decodedOut.end();) it = it->second.empty() ? decodedOut.erase(it) : std::next(it);
             if (decodedOut != indexedOut) return "the index disagrees with the re-decoded allocation of " + txid;
-            //every parent that carried assets must itself be in the lineage
-            for (const std::string& parent: parentsWithAssets) {
-                std::string why = verifyCreator(L, parent);
-                if (!why.empty()) return why;
-            }
+
+            out.blockHash = hdr.hash;
+            out.height = hdr.height;
+            out.evidence = evidenceHash(s, txid, hdr.hash);
+            out.parents.assign(parentsWithAssets.begin(), parentsWithAssets.end());
             return "";
         }
 
+        //"" when txid (the creator of some asset-carrying output) is in the profile lineage.
+        //Iterative depth-first walk (no recursion), bounded, checkpointed.
+        std::string verifyCreator(Lineage& L, const std::string& root) {
+            auto known = L.memo.find(root);
+            if (known != L.memo.end()) return known->second;
+            struct Frame {
+                std::string txid;
+                std::vector<std::string> parents;
+                size_t next = 0;
+                bool loaded = false;
+                CheckpointStore::Entry entry;
+            };
+            std::vector<Frame> stack;
+            std::set<std::string> open;
+            stack.push_back(Frame{root});
+            open.insert(root);
+            auto failAll = [&](const std::string& why) {
+                for (const Frame& f: stack) L.memo[f.txid] = why;
+                return why;
+            };
+            while (!stack.empty()) {
+                Frame& f = stack.back();
+                if (!f.loaded) {
+                    if (++L.visited > MAX_LINEAGE_NODES) {
+                        return failAll(std::string(LINEAGE_INCOMPLETE_PREFIX) + "the lineage visits more than " + u64s(MAX_LINEAGE_NODES) +
+                                       " transactions in one request");
+                    }
+                    //No whole-lineage shortcut: every request walks the complete asset ancestry and
+                    //re-validates EACH transaction's checkpoint (block on the active chain at the same
+                    //height, index rows hashing to the same evidence).  A checkpoint only saves the
+                    //re-decode; an ancestor's rows changed in place are still detected.
+                    CheckpointStore::Entry e;
+                    bool haveLocal = L.store.get(f.txid, "LOCAL", e);
+                    if (haveLocal && checkpointValid(L, f.txid, e)) {
+                        L.store.hits++;
+                    } else {
+                        if (haveLocal) L.store.erase(f.txid);
+                        if (L.fresh >= MAX_LINEAGE_TXS) {
+                            //resumable only when progress is actually persisted; otherwise a retry
+                            //would repeat the same work and fail again: refuse, not "incomplete"
+                            if (!L.store.enabled) {
+                                return failAll("more than " + u64s(MAX_LINEAGE_TXS) + " transactions need re-decoding and checkpoints are " +
+                                               L.store.why + "; the lineage cannot be verified within the per-request bound");
+                            }
+                            return failAll(std::string(LINEAGE_INCOMPLETE_PREFIX) + "more than " + u64s(MAX_LINEAGE_TXS) +
+                                           " transactions need re-decoding; verified progress was checkpointed, retry to continue");
+                        }
+                        L.fresh++;
+                        std::string why = verifyLocal(L, f.txid, e);
+                        if (!why.empty()) return failAll(why);
+                        L.store.put(f.txid, "LOCAL", e);
+                    }
+                    f.entry = e;
+                    f.parents = e.parents;
+                    f.loaded = true;
+                }
+                if (f.next < f.parents.size()) {
+                    std::string p = f.parents[f.next++];
+                    auto m = L.memo.find(p);
+                    if (m != L.memo.end()) {
+                        if (!m->second.empty()) return failAll(m->second);
+                        continue;
+                    }
+                    if (open.count(p)) return failAll("lineage cycle at " + p);
+                    open.insert(p);
+                    stack.push_back(Frame{p});
+                    continue;
+                }
+                L.memo[f.txid] = "";
+                open.erase(f.txid);
+                stack.pop_back();
+            }
+            return "";
+        }
         /*
          * ---------- prevout resolution ----------
          */
@@ -942,7 +1257,11 @@ namespace DSAsset {
             std::map<std::string, uint64_t> seenAmounts;
             for (const Snapshot::UtxoRow& row: rows) {
                 if (row.destroyed) {
-                    fail("INDEX_REORG", "the index marks this output spent at height " + u64s(row.heightDestroyed) + " but Core reports it unspent");
+                    //P03-D01: only a contradiction when Core reports the output UNSPENT; when Core also
+                    //reports it spent the index agrees and PREVOUT_SPENT (above) is the whole answer
+                    if (!txout.json.isNull()) {
+                        fail("INDEX_REORG", "the index marks this output spent at height " + u64s(row.heightDestroyed) + " but Core reports it unspent");
+                    }
                     continue;
                 }
                 if (!r.utxo.address.empty() && (row.address != r.utxo.address)) fail("UNSUPPORTED_SCRIPT", "indexed address differs from the output's address");
@@ -993,18 +1312,28 @@ namespace DSAsset {
                 r.utxo.assets.push_back(asset);
                 assets.append(aj);
             }
-            //REV-10: an asset may only sit on a script type whose asset path is proven
-            if (r.carriesAssets && !assetScriptType(type)) fail("UNSUPPORTED_SCRIPT", "assets on script type " + type + " are outside the proven profile");
-            //REV-07: eligibility requires the creating transaction to be in the profile lineage
+            //REV-10: an asset may only be spent from a script type whose asset spend path is enabled
+            if (r.carriesAssets && !assetInputType(type)) fail("UNSUPPORTED_SCRIPT", "spending assets from script type " + type + " is outside the enabled profile");
+            //REV-07/13/14: eligibility requires the creating transaction to be in the verified lineage
             if (r.carriesAssets) {
-                size_t before = L.visited;
+                size_t visitedBefore = L.visited;
+                size_t freshBefore = L.fresh;
+                size_t hitsBefore = L.store.hits;
                 std::string lineage = verifyCreator(L, op.txid);
                 Json::Value lj(Json::objectValue);
-                lj["status"] = lineage.empty() ? "VERIFIED" : "UNVERIFIED";
-                lj["transactionsReplayed"] = u64s(L.visited - before);
+                bool incomplete = lineage.rfind(LINEAGE_INCOMPLETE_PREFIX, 0) == 0;
+                lj["status"] = lineage.empty() ? "VERIFIED" : (incomplete ? "INCOMPLETE" : "UNVERIFIED");
+                lj["transactionsVisited"] = u64s(L.visited - visitedBefore);
+                lj["transactionsReplayed"] = u64s(L.fresh - freshBefore);
+                lj["checkpointsUsed"] = u64s(L.store.hits - hitsBefore);
+                lj["checkpoints"] = L.store.enabled ? Json::Value("enabled") : Json::Value(L.store.why);
                 if (!lineage.empty()) {
                     lj["reason"] = lineage;
-                    fail("LINEAGE_UNVERIFIED", lineage);
+                    if (incomplete) {
+                        fail("LINEAGE_INCOMPLETE", lineage.substr(std::string(LINEAGE_INCOMPLETE_PREFIX).size()));
+                    } else {
+                        fail("LINEAGE_UNVERIFIED", lineage);
+                    }
                 }
                 for (Json::Value& aj: assets) aj["lineage"] = lj;
             }
@@ -1031,6 +1360,9 @@ namespace DSAsset {
             std::vector<Diag> diags;
             RawTx tx;
             std::vector<std::map<std::string, uint64_t>> outputAssets; //per vout, assetId -> atoms
+            std::vector<AssetUTXO> decodedOutputs;                    //REV-15: per vout, as the decoder left it
+            getrawtransaction_t data;
+            bool decoded = false;
         };
 
         //builds the decoder's input from the actual bytes plus Core's script decoding; Core's
@@ -1268,8 +1600,10 @@ namespace DSAsset {
                                 fail("DECODE_FALLBACK", "the decoder did not classify the transaction as a plain transfer");
                             }
                             std::map<std::string, uint64_t> outAssets;
+                            ins.decoded = true;
                             for (unsigned int i = 0; i < decodedTx.getOutputCount(); i++) {
                                 AssetUTXO o = decodedTx.getOutput(i);
+                                ins.decodedOutputs.push_back(o);
                                 for (const DigiAsset& asset: o.assets) {
                                     if (!checked::add(ins.outputAssets[i][asset.getAssetId()], asset.getCount(), ins.outputAssets[i][asset.getAssetId()]) ||
                                         !checked::add(outAssets[asset.getAssetId()], asset.getCount(), outAssets[asset.getAssetId()])) {
@@ -1277,7 +1611,7 @@ namespace DSAsset {
                                     }
                                 }
                                 //REV-10: assets may only be paid to a script type with a proven asset path
-                                if (!o.assets.empty() && !assetScriptType(data.vout[i].scriptPubKey.type)) {
+                                if (!o.assets.empty() && !assetOutputType(data.vout[i].scriptPubKey.type)) {
                                     fail("UNSUPPORTED_SCRIPT", "assets paid to script type " + data.vout[i].scriptPubKey.type +
                                                                        ", whose asset spend and recovery are not proven", static_cast<int>(i));
                                 }
@@ -1312,6 +1646,7 @@ namespace DSAsset {
             }
             ins.json["outputs"] = outputsJson;
             ins.json["type"] = ins.diags.empty() ? type : "REJECTED";
+            ins.data = data;
             return ins;
         }
 
@@ -1385,6 +1720,7 @@ namespace DSAsset {
             NetworkProfile profile = activeProfile();
             Json::Value r(Json::objectValue);
             r["apiVersion"] = API_VERSION;
+            r["apiRevision"] = "2.1"; //Phase 03: additive dsasset_inspectgraph, LINEAGE_INCOMPLETE, lineage checkpoints
             r["networkGenesis"] = c.genesis;
             r["coreChain"] = c.chain;
             try {
@@ -1408,6 +1744,11 @@ namespace DSAsset {
             f["inspectTransaction"] = true;
             f["evidence"] = true;
             f["lineageReplay"] = true;
+            f["issuanceReplay"] = true;
+            f["lineageCheckpoints"] = g_lineageCheckpoints.load();
+            f["inspectGraph"] = true;
+            f["prepareCandidateParents"] = true;  //REV-15: pre-signed children of an unconfirmed parent
+            f["prepareTiming"] = true;            //Phase 03: lockTime / per-input sequences
             f["issuance"] = false;
             f["burn"] = false;
             f["assetRules"] = false;
@@ -1432,11 +1773,18 @@ namespace DSAsset {
                 e["assetOutputs"] = kv.second.assetOutputs;
                 e["recovery"] = kv.second.recovery;
                 e["contractFunding"] = kv.second.contractFunding;
+                e["experimental"] = kv.second.experimental;
+                if (kv.second.experimental) e["enabledBy"] = "dsassetexperimentalassetscripts (regtest lab only)";
                 st[kv.first] = e;
             }
             r["scriptTypes"] = st;
-            r["scriptTypesNote"] = "assetInputs/assetOutputs true only where native regtest evidence proves asset receive and spend; "
-                                   "recovery and contractFunding are proven for no script type by this node";
+            r["scriptTypesNote"] = "assetOutputs = receiving assets, assetInputs = spending assets; true without experimental only where native "
+                                   "regtest evidence proves the path; experimental paths are enabled one type and direction at a time in a "
+                                   "regtest lab; recovery and contractFunding are contract-profile properties proven by DigiScript evidence, "
+                                   "never by this node";
+            r["lineage"]["checkpoints"] = g_lineageCheckpoints.load() ? "enabled (separate file beside chain.db)" : "disabled";
+            r["lineage"]["maxNewTransactionsPerRequest"] = u64s(MAX_LINEAGE_TXS);
+            r["lineage"]["maxVisitedPerRequest"] = u64s(MAX_LINEAGE_NODES);
             Json::Value l(Json::objectValue);
             l["maxBodyBytes"] = u64s(MAX_BODY_BYTES);
             l["maxOutpoints"] = u64s(MAX_OUTPOINTS);
@@ -1517,10 +1865,470 @@ namespace DSAsset {
             return finishStatus(ins.json, ins.diags);
         }
 
+        /*
+         * ---------- candidate graph inspection (REV-15) ----------
+         *
+         * A funding transaction and the transactions that would spend its outputs (recovery,
+         * settlement), none of them broadcast.  Confirmed root inputs are resolved exactly as
+         * dsasset_resolveprevouts does (lineage included).  Every transaction is decoded from its
+         * own bytes by the existing decoder; an input that spends an earlier transaction of the
+         * graph takes that transaction's DECODED outputs (never a caller's allocation) and is
+         * labelled hypothetical.  Nothing is written to chain.db and hypothetical outputs never
+         * become DA_ELIGIBLE.  A child is bound to its parent's exact txid: if the funding bytes
+         * change, the child's input no longer resolves.  Parents must have a txid that cannot change
+         * when signed (every input spends a witness program).  Once a parent is confirmed, its
+         * outputs are resolved from the index instead and must equal the hypothetical decode.
+         */
+        constexpr size_t MAX_GRAPH_TRANSACTIONS = 16;
+        constexpr size_t MAX_CANDIDATE_PARENTS = 4;
+
+        bool witnessProgram(const std::string& scriptHex) {
+            if ((scriptHex.size() == 44) && (scriptHex.compare(0, 4, "0014") == 0)) return true; //P2WPKH
+            if ((scriptHex.size() == 68) && (scriptHex.compare(0, 4, "0020") == 0)) return true; //P2WSH
+            if ((scriptHex.size() == 68) && (scriptHex.compare(0, 4, "5120") == 0)) return true; //P2TR
+            return false;
+        }
+
+        //REV-15: an input produced by an unconfirmed candidate transaction, built only from that
+        //transaction's decode by the existing decoder; never DA_ELIGIBLE, never written anywhere
+        Resolved hypotheticalInput(const Inspection& pi, size_t pk, const Outpoint& op, int index) {
+            Resolved r;
+            r.json["txid"] = op.txid;
+            r.json["vout"] = op.vout;
+            r.json["hypothetical"] = true;
+            r.json["producedBy"] = static_cast<Json::UInt>(pk);
+            if (!pi.diags.empty()) {
+                r.diags.push_back({"GRAPH_PARENT_REJECTED", "parent transaction " + std::to_string(pk) + " was rejected; its outputs are not usable", index});
+            }
+            if (op.vout >= pi.tx.vout.size()) {
+                r.diags.push_back({"PREVOUT_UNKNOWN", "graph transaction " + std::to_string(pk) + " has no output " + std::to_string(op.vout), index});
+                return r;
+            }
+            const RawTxOut& pout = pi.tx.vout[op.vout];
+            r.atoms = pout.atoms;
+            r.script = pout.scriptPubKeyHex;
+            r.utxo.txid = op.txid;
+            r.utxo.vout = static_cast<uint16_t>(op.vout);
+            r.utxo.digibyte = pout.atoms;
+            if (op.vout < pi.data.vout.size() && (pi.data.vout[op.vout].scriptPubKey.addresses.size() == 1)) {
+                r.utxo.address = pi.data.vout[op.vout].scriptPubKey.addresses[0];
+            }
+            if (pi.decoded && (op.vout < pi.decodedOutputs.size())) r.utxo.assets = pi.decodedOutputs[op.vout].assets;
+            r.carriesAssets = !r.utxo.assets.empty();
+            std::string type = (op.vout < pi.data.vout.size()) ? pi.data.vout[op.vout].scriptPubKey.type : "";
+            r.json["dgbAtoms"] = u64s(pout.atoms);
+            r.json["scriptPubKey"] = pout.scriptPubKeyHex;
+            r.json["scriptType"] = type;
+            r.json["classification"] = r.carriesAssets ? "HYPOTHETICAL_DA" : "HYPOTHETICAL_DGB";
+            Json::Value aj(Json::arrayValue);
+            for (const DigiAsset& da: r.utxo.assets) {
+                Json::Value e(Json::objectValue);
+                e["assetId"] = da.getAssetId();
+                e["atoms"] = u64s(da.getCount());
+                aj.append(e);
+            }
+            r.json["assets"] = aj;
+            if (r.carriesAssets && !assetInputType(type)) {
+                r.diags.push_back({"UNSUPPORTED_SCRIPT", "spending assets from script type " + type + " is outside the enabled profile", index});
+            }
+            if (pout.scriptPubKeyHex.size() >= 2 && pout.scriptPubKeyHex.compare(0, 2, "6a") == 0) {
+                r.diags.push_back({"PREVOUT_UNKNOWN", "input spends an OP_RETURN output", index});
+            }
+            return r;
+        }
+
+        Json::Value inspectGraph(const Json::Value& params) {
+            const Json::Value& o = singleObject(params);
+            requireKeys(o, {"apiVersion", "networkGenesis", "anchor", "transactions"}, {}, "params[0]");
+            const Json::Value& txs = o["transactions"];
+            if (!txs.isArray() || (txs.size() == 0) || (txs.size() > MAX_GRAPH_TRANSACTIONS)) {
+                throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "transactions must hold 1-" + u64s(MAX_GRAPH_TRANSACTIONS) + " entries");
+            }
+            struct Node {
+                std::string hex;
+                std::string profile;
+                std::vector<Outpoint> expected;
+                RawTx tx;
+            };
+            std::vector<Node> nodes;
+            std::map<std::string, size_t> byTxid;
+            for (Json::ArrayIndex i = 0; i < txs.size(); i++) {
+                const Json::Value& t = txs[i];
+                std::string where = "transactions[" + std::to_string(i) + "]";
+                if (!t.isObject()) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + " must be an object");
+                requireKeys(t, {"rawTransaction", "expectedInputs", "profile"}, {}, where);
+                Node n;
+                n.profile = inspectionProfile(t["profile"]);
+                n.expected = outpointList(t["expectedInputs"], where + ".expectedInputs");
+                if (!t["rawTransaction"].isString()) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction must be a hex string");
+                n.hex = t["rawTransaction"].asString();
+                if ((n.hex.size() > 2 * MAX_RAW_TX_BYTES) || !isLowerHex(n.hex)) {
+                    throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction must be lowercase hex of at most " + u64s(MAX_RAW_TX_BYTES) + " bytes");
+                }
+                try {
+                    n.tx = parseRawTransaction(n.hex, MAX_RAW_TX_BYTES);
+                } catch (const RawTxError& e) {
+                    throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction: " + e.what());
+                }
+                if (byTxid.count(n.tx.txid)) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + " repeats transaction " + n.tx.txid);
+                byTxid[n.tx.txid] = i;
+                nodes.push_back(n);
+            }
+
+            Snapshot s(dbFile());
+            ChainState c = checkNetwork(o, s);
+            Snapshot::Anchor a = s.anchor();
+            requireAnchor(o["anchor"], s, a, c);
+            Lineage L(s, a);
+
+            std::vector<Inspection> done;
+            std::vector<bool> parentConfirmed(nodes.size(), false);
+            std::vector<Diag> diags;
+            Json::Value list(Json::arrayValue);
+            std::map<Outpoint, std::vector<size_t>> spenders;
+            for (size_t k = 0; k < nodes.size(); k++) {
+                const Node& n = nodes[k];
+                std::vector<Diag> local;
+                auto fail = [&local](const std::string& code, const std::string& msg, int index = -1) { local.push_back({code, msg, index}); };
+                //is this transaction already confirmed? then children use the index, not the hypothesis
+                try {
+                    Json::Value p = args();
+                    p.append(n.tx.txid);
+                    p.append(true);
+                    Json::Value known = coreCall("getrawtransaction", p);
+                    parentConfirmed[k] = known.isMember("blockhash") && (known["confirmations"].asInt() >= 1);
+                } catch (const DigiByteException&) {
+                    parentConfirmed[k] = false;
+                }
+                if (parentConfirmed[k]) {
+                    //REV-15: a graph transaction that is already confirmed is not re-inspected as a
+                    //candidate (its own inputs are spent by itself).  It must be the exact transaction
+                    //the graph names (txid), spend exactly expectedInputs, and be in the verified
+                    //lineage: verifyCreator re-decodes it at its block with the existing decoder and
+                    //requires decode == index.  Its outputs are then what the index holds.
+                    Inspection ins;
+                    ins.tx = n.tx;
+                    ins.json["txid"] = n.tx.txid;
+                    ins.json["type"] = "CONFIRMED";
+                    ins.outputAssets.assign(n.tx.vout.size(), {});
+                    Json::Value edges(Json::arrayValue);
+                    bool orderOk = (n.tx.vin.size() == n.expected.size());
+                    for (size_t i = 0; i < n.expected.size(); i++) {
+                        const Outpoint& op = n.expected[i];
+                        spenders[op].push_back(k);
+                        if (orderOk) orderOk = (n.tx.vin[i].prevTxid == op.txid) && (n.tx.vin[i].prevVout == op.vout);
+                        Json::Value edge(Json::objectValue);
+                        edge["input"] = static_cast<Json::UInt>(i);
+                        edge["txid"] = op.txid;
+                        edge["vout"] = op.vout;
+                        edge["source"] = "SPENT_BY_THIS_CONFIRMED_TRANSACTION";
+                        auto parent = byTxid.find(op.txid);
+                        if (parent != byTxid.end()) {
+                            edge["parent"] = static_cast<Json::UInt>(parent->second);
+                            if (parent->second >= k) fail("GRAPH_INVALID", "input " + std::to_string(i) + " spends a later or the same graph transaction", static_cast<int>(i));
+                        }
+                        edges.append(edge);
+                    }
+                    if (!orderOk) fail("ORDER_MISMATCH", "the confirmed transaction's inputs are not exactly expectedInputs in order");
+                    bool createsAssets = false;
+                    for (const Snapshot::UtxoRow& row: s.rowsCreatedBy(n.tx.txid)) {
+                        if (!row.hasAout) continue;
+                        createsAssets = true;
+                        Snapshot::AssetRow ar;
+                        if ((row.vout >= ins.outputAssets.size()) || !s.asset(row.assetIndex, ar)) {
+                            fail("ASSET_UNKNOWN", "indexed row of " + n.tx.txid + ":" + std::to_string(row.vout) + " names no known asset or output");
+                            continue;
+                        }
+                        uint64_t& slot = ins.outputAssets[row.vout][ar.assetId];
+                        if (!checked::add(slot, row.amount, slot)) fail("AMOUNT_OVERFLOW", "indexed allocation overflows");
+                    }
+                    if (createsAssets) {
+                        std::string why = verifyCreator(L, n.tx.txid);
+                        if (!why.empty()) {
+                            bool incomplete = why.rfind(LINEAGE_INCOMPLETE_PREFIX, 0) == 0;
+                            fail(incomplete ? "LINEAGE_INCOMPLETE" : "LINEAGE_UNVERIFIED", incomplete ? why.substr(std::string(LINEAGE_INCOMPLETE_PREFIX).size()) : why);
+                        }
+                    } else {
+                        //no asset rows: evidence of "no assets" only within verified coverage (REV-07)
+                        for (const Snapshot::UtxoRow& row: s.rowsSpentBy(n.tx.txid)) {
+                            if (row.hasAout) {
+                                fail("BURN_DETECTED", "the confirmed transaction spent indexed assets and created none");
+                                break;
+                            }
+                        }
+                        try {
+                            Json::Value p = args();
+                            p.append(n.tx.txid);
+                            p.append(true);
+                            Json::Value raw = coreCall("getrawtransaction", p);
+                            VerifiedHeader hdr;
+                            std::string code;
+                            std::string bad = verifiedBlock(s, a, L.cov, raw["blockhash"].asString(), hdr, code);
+                            if (!bad.empty()) fail(code, bad);
+                        } catch (const DigiByteException& e) {
+                            fail("PREVOUT_UNKNOWN", "DigiByte Core no longer reports " + n.tx.txid + ": " + e.getMessage());
+                        }
+                    }
+                    Json::Value outs(Json::arrayValue);
+                    for (size_t v = 0; v < ins.outputAssets.size(); v++) {
+                        Json::Value oj(Json::objectValue);
+                        oj["n"] = static_cast<Json::UInt>(v);
+                        Json::Value aj(Json::arrayValue);
+                        for (const auto& kv: ins.outputAssets[v]) {
+                            Json::Value e(Json::objectValue);
+                            e["assetId"] = kv.first;
+                            e["atoms"] = u64s(kv.second);
+                            aj.append(e);
+                        }
+                        oj["assets"] = aj;
+                        outs.append(oj);
+                    }
+                    ins.json["outputs"] = outs;
+                    ins.diags = local;
+                    if (!ins.diags.empty()) ins.json["type"] = "REJECTED";
+                    ins.json["index"] = static_cast<Json::UInt>(k);
+                    ins.json["edges"] = edges;
+                    ins.json["confirmed"] = true;
+                    ins.json["locktime"] = u64s(n.tx.locktime);
+                    ins.json["outputsAre"] = "CONFIRMED (verified lineage; allocations from the index)";
+                    ins.json["diagnostics"] = diagsJson(ins.diags);
+                    ins.json["status"] = ins.diags.empty() ? "OK" : "REJECTED";
+                    for (const Diag& d: ins.diags) diags.push_back({d.code, "transaction " + std::to_string(k) + ": " + d.message, static_cast<int>(k)});
+                    list.append(ins.json);
+                    done.push_back(ins);
+                    continue;
+                }
+                //resolve each input: confirmed root, earlier graph transaction, or nothing (dangling)
+                std::vector<Resolved> resolved;
+                Json::Value edges(Json::arrayValue);
+                for (size_t i = 0; i < n.expected.size(); i++) {
+                    const Outpoint& op = n.expected[i];
+                    spenders[op].push_back(k);
+                    auto parent = byTxid.find(op.txid);
+                    Json::Value edge(Json::objectValue);
+                    edge["input"] = static_cast<Json::UInt>(i);
+                    edge["txid"] = op.txid;
+                    edge["vout"] = op.vout;
+                    if (parent == byTxid.end() || parentConfirmed[parent == byTxid.end() ? 0 : parent->second]) {
+                        if ((parent != byTxid.end()) && (parent->second >= k)) {
+                            fail("GRAPH_INVALID", "input " + std::to_string(i) + " spends a later or the same graph transaction", static_cast<int>(i));
+                            resolved.push_back(Resolved{});
+                            continue;
+                        }
+                        Resolved r = resolveOutpoint(L, op, static_cast<int>(i));
+                        edge["source"] = (parent == byTxid.end()) ? "CONFIRMED_ROOT" : "CONFIRMED_GRAPH_PARENT";
+                        if (parent != byTxid.end()) {
+                            edge["parent"] = static_cast<Json::UInt>(parent->second);
+                            //the index must hold exactly what the parent's hypothetical decode predicted
+                            const Inspection& pi = done[parent->second];
+                            if (!pi.diags.empty()) {
+                                fail("GRAPH_PARENT_REJECTED", "parent transaction " + std::to_string(parent->second) + " was rejected; its outputs are not usable", static_cast<int>(i));
+                            }
+                            std::map<std::string, uint64_t> predicted;
+                            if (op.vout < pi.outputAssets.size()) predicted = pi.outputAssets[op.vout];
+                            std::map<std::string, uint64_t> actual;
+                            for (const DigiAsset& da: r.utxo.assets) actual[da.getAssetId()] += da.getCount();
+                            if (predicted != actual) fail("GRAPH_ALLOCATION_MISMATCH", "the confirmed allocation of " + op.txid + ":" + std::to_string(op.vout) + " differs from its candidate decode", static_cast<int>(i));
+                        }
+                        resolved.push_back(r);
+                        edges.append(edge);
+                        continue;
+                    }
+                    size_t pk = parent->second;
+                    edge["source"] = "HYPOTHETICAL";
+                    edge["parent"] = static_cast<Json::UInt>(pk);
+                    edges.append(edge);
+                    if (pk >= k) {
+                        fail("GRAPH_INVALID", "input " + std::to_string(i) + " spends a later or the same graph transaction", static_cast<int>(i));
+                        resolved.push_back(Resolved{});
+                        continue;
+                    }
+                    resolved.push_back(hypotheticalInput(done[pk], pk, op, static_cast<int>(i)));
+                }
+                //a parent whose txid could change when signed cannot anchor its children
+                for (const Json::Value& e: edges) {
+                    if (e["source"].asString() != "HYPOTHETICAL") continue;
+                    size_t pk = e["parent"].asUInt();
+                    if (pk >= k) continue;
+                    for (size_t q = 0; q < done[pk].json["inputs"].size(); q++) {
+                        const Json::Value& pin = done[pk].json["inputs"][static_cast<Json::ArrayIndex>(q)];
+                        if (!witnessProgram(pin["scriptPubKey"].asString())) {
+                            fail("GRAPH_UNSTABLE_PARENT", "graph transaction " + std::to_string(pk) + " spends a non-witness output, so its txid changes when it is signed",
+                                 e["input"].asInt());
+                            break;
+                        }
+                    }
+                }
+                Inspection ins;
+                if (local.empty()) {
+                    ins = inspect(L, n.hex, n.expected, &resolved, n.profile);
+                } else {
+                    ins.tx = n.tx;
+                    ins.json["txid"] = n.tx.txid;
+                    ins.json["type"] = "REJECTED";
+                }
+                ins.diags.insert(ins.diags.begin(), local.begin(), local.end());
+                if (!ins.diags.empty()) ins.json["type"] = "REJECTED";
+                ins.json["index"] = static_cast<Json::UInt>(k);
+                ins.json["edges"] = edges;
+                ins.json["confirmed"] = static_cast<bool>(parentConfirmed[k]);
+                ins.json["locktime"] = u64s(n.tx.locktime);
+                Json::Value seq(Json::arrayValue);
+                Json::Value signedIn(Json::arrayValue);
+                for (const RawTxIn& in: n.tx.vin) {
+                    seq.append(static_cast<Json::UInt>(in.sequence));
+                    signedIn.append(!in.witness.empty() || !in.scriptSigHex.empty());
+                }
+                ins.json["sequences"] = seq;
+                ins.json["inputsCarrySignatureData"] = signedIn;
+                ins.json["outputsAre"] = parentConfirmed[k] ? "CONFIRMED (resolve through the index)" : "HYPOTHETICAL (never DA_ELIGIBLE, never in chain.db)";
+                Json::Value dj = diagsJson(ins.diags);
+                ins.json["diagnostics"] = dj;
+                ins.json["status"] = ins.diags.empty() ? "OK" : "REJECTED";
+                for (const Diag& d: ins.diags) diags.push_back({d.code, "transaction " + std::to_string(k) + ": " + d.message, static_cast<int>(k)});
+                list.append(ins.json);
+                done.push_back(ins);
+            }
+            Json::Value conflicts(Json::arrayValue);
+            for (const auto& kv: spenders) {
+                if (kv.second.size() < 2) continue;
+                Json::Value g(Json::objectValue);
+                g["txid"] = kv.first.txid;
+                g["vout"] = kv.first.vout;
+                Json::Value m(Json::arrayValue);
+                for (size_t k: kv.second) m.append(static_cast<Json::UInt>(k));
+                g["alternatives"] = m;
+                conflicts.append(g);
+            }
+            requireUnchanged(s, a, c);
+            Json::Value r(Json::objectValue);
+            r["networkGenesis"] = c.genesis;
+            r["anchor"] = anchorJson(a, readIdentity(s), c.genesis);
+            r["decoderCommit"] = decoderCommit();
+            r["transactions"] = list;
+            r["conflictGroups"] = conflicts;
+            r["note"] = "candidate graph: decoded from bytes only; hypothetical outputs are not confirmed UTXOs and nothing was written to the index; "
+                        "a valid graph is not funding readiness (exact funding confirmation depth is checked separately)";
+            return finishStatus(r, diags);
+        }
+
+        struct Timing {
+            bool any = false;
+            bool setLock = false;
+            uint32_t lockTime = 0;
+            std::vector<uint32_t> sequences; //empty: unchanged
+        };
+
+        Timing timingParams(const Json::Value& o, size_t nInputs) {
+            Timing t;
+            if (o.isMember("lockTime")) {
+                const Json::Value& v = o["lockTime"];
+                if (!v.isIntegral() || !v.isUInt() || (v.asUInt64() > 0xffffffffULL)) {
+                    throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "lockTime must be an integer 0-4294967295");
+                }
+                t.setLock = true;
+                t.lockTime = static_cast<uint32_t>(v.asUInt64());
+                t.any = true;
+            }
+            if (o.isMember("sequences")) {
+                const Json::Value& v = o["sequences"];
+                if (!v.isArray() || (v.size() != nInputs)) {
+                    throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "sequences must hold exactly one value per input");
+                }
+                for (Json::ArrayIndex i = 0; i < v.size(); i++) {
+                    if (!v[i].isIntegral() || !v[i].isUInt() || (v[i].asUInt64() > 0xffffffffULL)) {
+                        throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "sequences[" + std::to_string(i) + "] must be an integer 0-4294967295");
+                    }
+                    t.sequences.push_back(static_cast<uint32_t>(v[i].asUInt64()));
+                }
+                t.any = true;
+            }
+            return t;
+        }
+
+        std::string le32hex(uint32_t v) {
+            static const char* d = "0123456789abcdef";
+            std::string h;
+            for (int b = 0; b < 4; b++) {
+                uint8_t x = static_cast<uint8_t>(v >> (8 * b));
+                h += d[x >> 4];
+                h += d[x & 15];
+            }
+            return h;
+        }
+
+        //sets nLockTime / nSequence in an UNSIGNED, witness-free serialization whose scriptSigs
+        //are all empty (what the builder produces); anything else is refused
+        std::string applyTiming(const std::string& hex, const Timing& t) {
+            RawTx tx = parseRawTransaction(hex, MAX_RAW_TX_BYTES);
+            if (tx.hasWitness) throw std::runtime_error("unsigned transaction unexpectedly carries a witness");
+            if (tx.vin.size() >= 0xfd) throw std::runtime_error("too many inputs");
+            for (const RawTxIn& in: tx.vin) {
+                if (!in.scriptSigHex.empty()) throw std::runtime_error("unsigned transaction unexpectedly carries a scriptSig");
+            }
+            std::string h = hex;
+            //version(8) count(2) then 82 hex chars per input: txid 64, vout 8, empty script 2, sequence 8
+            for (size_t i = 0; i < t.sequences.size(); i++) {
+                size_t at = 8 + 2 + i * 82 + 74;
+                h.replace(at, 8, le32hex(t.sequences[i]));
+            }
+            if (t.setLock) h.replace(h.size() - 8, 8, le32hex(t.lockTime));
+            RawTx check = parseRawTransaction(h, MAX_RAW_TX_BYTES);
+            if (check.vin.size() != tx.vin.size() || check.vout.size() != tx.vout.size()) throw std::runtime_error("timing edit changed the structure");
+            for (size_t i = 0; i < check.vin.size(); i++) {
+                if (check.vin[i].prevTxid != tx.vin[i].prevTxid || check.vin[i].prevVout != tx.vin[i].prevVout) throw std::runtime_error("timing edit changed an outpoint");
+                uint32_t want = (i < t.sequences.size()) ? t.sequences[i] : tx.vin[i].sequence;
+                if (check.vin[i].sequence != want) throw std::runtime_error("timing edit did not set the sequence");
+            }
+            for (size_t i = 0; i < check.vout.size(); i++) {
+                if (check.vout[i].atoms != tx.vout[i].atoms || check.vout[i].scriptPubKeyHex != tx.vout[i].scriptPubKeyHex) throw std::runtime_error("timing edit changed an output");
+            }
+            if (check.locktime != (t.setLock ? t.lockTime : tx.locktime)) throw std::runtime_error("timing edit did not set nLockTime");
+            return h;
+        }
+
         Json::Value prepareTransfer(const Json::Value& params) {
             const Json::Value& o = singleObject(params);
-            requireKeys(o, {"apiVersion", "networkGenesis", "anchor", "inputs", "outputs"}, {}, "params[0]");
+            requireKeys(o, {"apiVersion", "networkGenesis", "anchor", "inputs", "outputs"}, {"lockTime", "sequences", "candidateParents"}, "params[0]");
             std::vector<Outpoint> inputs = outpointList(o["inputs"], "inputs");
+            //Phase 03: contract spends need nLockTime (CLTV) and per-input nSequence (CSV, and a
+            //non-final sequence for CLTV).  Optional; when absent the builder's bytes are unchanged.
+            Timing timing = timingParams(o, inputs.size());
+            //REV-15: a pre-signed child (e.g. a recovery) spends outputs of an UNCONFIRMED parent.
+            //candidateParents carries those parents' exact bytes; their outputs are decoded by the
+            //existing decoder and used hypothetically (never DA_ELIGIBLE, never written anywhere).
+            struct Candidate {
+                std::string hex;
+                std::string profile;
+                RawTx tx;
+            };
+            std::vector<Candidate> candidates;
+            if (o.isMember("candidateParents")) {
+                const Json::Value& cp = o["candidateParents"];
+                if (!cp.isArray() || (cp.size() == 0) || (cp.size() > MAX_CANDIDATE_PARENTS)) {
+                    throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "candidateParents must hold 1-" + u64s(MAX_CANDIDATE_PARENTS) + " transactions");
+                }
+                std::set<std::string> seenParents;
+                for (Json::ArrayIndex i = 0; i < cp.size(); i++) {
+                    std::string where = "candidateParents[" + std::to_string(i) + "]";
+                    if (!cp[i].isObject()) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + " must be an object");
+                    requireKeys(cp[i], {"rawTransaction", "profile"}, {}, where);
+                    Candidate c;
+                    c.profile = inspectionProfile(cp[i]["profile"]);
+                    if (!cp[i]["rawTransaction"].isString()) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction must be a hex string");
+                    c.hex = cp[i]["rawTransaction"].asString();
+                    if ((c.hex.size() > 2 * MAX_RAW_TX_BYTES) || !isLowerHex(c.hex)) {
+                        throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction must be lowercase hex of at most " + u64s(MAX_RAW_TX_BYTES) + " bytes");
+                    }
+                    try {
+                        c.tx = parseRawTransaction(c.hex, MAX_RAW_TX_BYTES);
+                    } catch (const RawTxError& e) {
+                        throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + ".rawTransaction: " + e.what());
+                    }
+                    if (!seenParents.insert(c.tx.txid).second) throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", where + " repeats transaction " + c.tx.txid);
+                    candidates.push_back(c);
+                }
+            }
             const Json::Value& outs = o["outputs"];
             if (!outs.isArray() || (outs.size() == 0) || (outs.size() > MAX_PLAN_OUTPUTS)) {
                 throw ApiError(ERR_INVALID_PARAMS, "INVALID_REQUEST", "outputs must hold 1-" + u64s(MAX_PLAN_OUTPUTS) + " outputs");
@@ -1590,11 +2398,61 @@ namespace DSAsset {
             }
             if (!diags.empty()) return finishStatus(r, diags);
 
+            //candidate parents: each spends confirmed outputs only (one level), must not already be
+            //confirmed, and must spend witness programs only (its txid is then fixed before signing)
+            std::vector<Inspection> parentInspections;
+            std::map<std::string, size_t> parentIndex;
+            Json::Value parentsJson(Json::arrayValue);
+            for (size_t k = 0; k < candidates.size(); k++) {
+                const Candidate& c = candidates[k];
+                std::vector<Diag> pd;
+                try {
+                    Json::Value p = args();
+                    p.append(c.tx.txid);
+                    p.append(true);
+                    Json::Value known = coreCall("getrawtransaction", p);
+                    if (known.isMember("blockhash")) pd.push_back({"GRAPH_INVALID", "candidate parent " + c.tx.txid + " is already confirmed; spend its outputs as confirmed inputs", -1});
+                } catch (const DigiByteException&) {
+                }
+                std::vector<Outpoint> pin;
+                for (const RawTxIn& in: c.tx.vin) {
+                    if (parentIndex.count(in.prevTxid)) pd.push_back({"GRAPH_INVALID", "candidate parents may spend confirmed outputs only", -1});
+                    pin.push_back(Outpoint{in.prevTxid, in.prevVout});
+                }
+                Inspection pi;
+                if (pd.empty()) {
+                    pi = inspect(L, c.hex, pin, nullptr, c.profile);
+                    for (size_t q = 0; q < pi.json["inputs"].size(); q++) {
+                        if (!witnessProgram(pi.json["inputs"][static_cast<Json::ArrayIndex>(q)]["scriptPubKey"].asString())) {
+                            pd.push_back({"GRAPH_UNSTABLE_PARENT", "candidate parent spends a non-witness output, so its txid changes when it is signed", -1});
+                            break;
+                        }
+                    }
+                } else {
+                    pi.tx = c.tx;
+                }
+                pi.diags.insert(pi.diags.end(), pd.begin(), pd.end());
+                Json::Value pj(Json::objectValue);
+                pj["txid"] = c.tx.txid;
+                pj["status"] = pi.diags.empty() ? "OK" : "REJECTED";
+                pj["diagnostics"] = diagsJson(pi.diags);
+                pj["outputsAre"] = "HYPOTHETICAL (never DA_ELIGIBLE, never in chain.db)";
+                parentsJson.append(pj);
+                parentIndex[c.tx.txid] = k;
+                parentInspections.push_back(pi);
+            }
+            if (!candidates.empty()) r["candidateParents"] = parentsJson;
+
             std::vector<Resolved> resolved;
             Json::Value inputsJson(Json::arrayValue);
             std::map<std::string, DigiAsset> templates; //assetId -> an input's asset object
             for (size_t i = 0; i < inputs.size(); i++) {
-                resolved.push_back(resolveOutpoint(L, inputs[i], static_cast<int>(i)));
+                auto pit = parentIndex.find(inputs[i].txid);
+                if (pit != parentIndex.end()) {
+                    resolved.push_back(hypotheticalInput(parentInspections[pit->second], pit->second, inputs[i], static_cast<int>(i)));
+                } else {
+                    resolved.push_back(resolveOutpoint(L, inputs[i], static_cast<int>(i)));
+                }
                 inputsJson.append(resolved.back().json);
                 diags.insert(diags.end(), resolved.back().diags.begin(), resolved.back().diags.end());
                 for (const DigiAsset& asset: resolved.back().utxo.assets) templates.emplace(asset.getAssetId(), asset);
@@ -1640,6 +2498,7 @@ namespace DSAsset {
                 }
                 payload = tx.encodeAssetOpReturn();
                 unsignedHex = AssetWallet::buildUnsignedRawTransaction(core(), tx);
+                if (timing.any) unsignedHex = applyTiming(unsignedHex, timing);
             } catch (const DigiByteException& e) {
                 diags.push_back({"UNSUPPORTED_SCRIPT", "DigiByte Core refused to construct the transaction: " + e.getMessage(), -1});
                 return finishStatus(r, diags);
@@ -1666,6 +2525,17 @@ namespace DSAsset {
             }
             requireUnchanged(s, a, c);
             r["inspection"] = ins.json;
+            if (diags.empty() && timing.any) {
+                //the timing fields are verified on the produced bytes, not assumed
+                if (timing.setLock && (ins.tx.locktime != timing.lockTime)) diags.push_back({"ORDER_MISMATCH", "nLockTime differs from the request", -1});
+                for (size_t i = 0; i < timing.sequences.size(); i++) {
+                    if (ins.tx.vin[i].sequence != timing.sequences[i]) diags.push_back({"ORDER_MISMATCH", "nSequence differs from the request", static_cast<int>(i)});
+                }
+                r["lockTime"] = u64s(ins.tx.locktime);
+                Json::Value sq(Json::arrayValue);
+                for (const RawTxIn& in: ins.tx.vin) sq.append(static_cast<Json::UInt>(in.sequence));
+                r["sequences"] = sq;
+            }
             if (diags.empty()) {
                 r["unsignedTransaction"] = unsignedHex;
                 r["txid"] = ins.tx.txid;
@@ -1773,11 +2643,16 @@ namespace DSAsset {
                     {"dsasset_resolveprevouts", resolvePrevouts},
                     {"dsasset_preparetransfer", prepareTransfer},
                     {"dsasset_inspecttransaction", inspectTransaction},
-                    {"dsasset_getevidence", getEvidence}};
+                    {"dsasset_getevidence", getEvidence},
+                    {"dsasset_inspectgraph", inspectGraph}};
             return t;
         }
 
     } // namespace
+
+    void setLineageCheckpoints(bool enabled) {
+        g_lineageCheckpoints.store(enabled);
+    }
 
     bool isMethod(const std::string& method) {
         return table().count(method) != 0;

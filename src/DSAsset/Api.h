@@ -92,8 +92,18 @@ namespace DSAsset {
         bool assetOutputs;
         bool recovery;
         bool contractFunding;
+        bool experimental = false; //asset path enabled by dsassetexperimentalassetscripts (regtest only)
     };
-    const std::map<std::string, ScriptCapability>& scriptCapabilities();
+    std::map<std::string, ScriptCapability> scriptCapabilities();
+
+    //Phase 03: regtest-only, per script type and per path.  spec is a comma separated list of
+    //"type" (receive and spend), "type:receive" or "type:spend".  Refused on any other network
+    //profile, for unknown types and for types whose asset path is already proven.  Call once,
+    //before the listener starts.
+    bool setExperimentalAssetScripts(const std::string& spec, std::string& why);
+
+    //REV-14: lineage checkpoints beside chain.db (default on)
+    void setLineageCheckpoints(bool enabled);
 
 } // namespace DSAsset
 
