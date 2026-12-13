@@ -31,6 +31,7 @@ namespace DSAsset {
         uint32_t locktime = 0;
         bool hasWitness = false;
         std::string txid; //display hex of the non-witness serialization hash
+        std::string wtxid; //display hex of the full serialization hash (== txid without witness); REV-18
     };
 
     class RawTxError : public std::runtime_error {

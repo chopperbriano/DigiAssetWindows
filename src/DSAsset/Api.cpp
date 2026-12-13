@@ -1430,6 +1430,7 @@ namespace DSAsset {
             }
             const RawTx& tx = ins.tx;
             ins.json["txid"] = tx.txid;
+            ins.json["wtxid"] = tx.wtxid; //REV-18: the exact bytes, witness included
             ins.json["version"] = tx.version;
             ins.json["locktime"] = u64s(tx.locktime);
             ins.json["hasWitness"] = tx.hasWitness;
@@ -1527,7 +1528,7 @@ namespace DSAsset {
             } else {
                 if (!assetInputs) fail("PROFILE_MISMATCH", "a DigiAsset transfer needs asset inputs");
                 if (nulldata.size() > 1) {
-                    fail("DECODE_FALLBACK", "more than one OP_RETURN output; the historical decoder reads only the first");
+                    fail("DECODE_FALLBACK", "more than one OP_RETURN output; the historical decoder reads only the last");
                 } else if (nulldata.empty()) {
                     if (assetInputs) fail("BURN_DETECTED", "asset inputs with no asset payload are destroyed by the historical decoder");
                 } else {
@@ -1991,11 +1992,12 @@ namespace DSAsset {
                 std::vector<Diag> local;
                 auto fail = [&local](const std::string& code, const std::string& msg, int index = -1) { local.push_back({code, msg, index}); };
                 //is this transaction already confirmed? then children use the index, not the hypothesis
+                Json::Value known;
                 try {
                     Json::Value p = args();
                     p.append(n.tx.txid);
                     p.append(true);
-                    Json::Value known = coreCall("getrawtransaction", p);
+                    known = coreCall("getrawtransaction", p);
                     parentConfirmed[k] = known.isMember("blockhash") && (known["confirmations"].asInt() >= 1);
                 } catch (const DigiByteException&) {
                     parentConfirmed[k] = false;
@@ -2009,8 +2011,34 @@ namespace DSAsset {
                     Inspection ins;
                     ins.tx = n.tx;
                     ins.json["txid"] = n.tx.txid;
+                    ins.json["wtxid"] = n.tx.wtxid;
                     ins.json["type"] = "CONFIRMED";
+                    ins.json["profile"] = n.profile;
                     ins.outputAssets.assign(n.tx.vout.size(), {});
+
+                    //REV-18 (a): exact signed identity.  The txid does not commit to the witness, so a
+                    //confirmed transaction with the graph's txid may carry other signatures or another
+                    //spending path.  Only the exact bytes (wtxid) prove that THESE bytes confirmed.
+                    std::string confirmedHex = known["hex"].isString() ? known["hex"].asString() : "";
+                    std::string confirmedWtxid;
+                    try {
+                        confirmedWtxid = parseRawTransaction(confirmedHex, MAX_RAW_TX_BYTES).wtxid;
+                    } catch (const RawTxError& e) {
+                        fail("DECODE_FALLBACK", std::string("DigiByte Core's confirmed bytes do not parse: ") + e.what());
+                    }
+                    ins.json["confirmedWtxid"] = confirmedWtxid;
+                    if (!confirmedWtxid.empty() && (confirmedWtxid != n.tx.wtxid)) {
+                        fail("WITNESS_MISMATCH", "a transaction with txid " + n.tx.txid + " is confirmed, but with different witness data (wtxid " +
+                                                         confirmedWtxid + ", graph " + n.tx.wtxid + "): these signatures and this spending path were not confirmed");
+                    }
+
+                    //REV-18 (b): DigiDollar is outside every inspection profile, confirmed or not
+                    if (isDigiDollarVersion(n.tx.version) || known.isMember("digidollar")) {
+                        fail("UNSUPPORTED_DD_MIX", "the confirmed transaction carries DigiByte Core's DigiDollar version marker");
+                    }
+                    for (const Outpoint& op: n.expected) {
+                        if (s.digiDollarOutpoint(op.txid, op.vout)) fail("UNSUPPORTED_DD_MIX", "the index records input " + op.txid + ":" + std::to_string(op.vout) + " as a DigiDollar output or vault");
+                    }
                     Json::Value edges(Json::arrayValue);
                     bool orderOk = (n.tx.vin.size() == n.expected.size());
                     for (size_t i = 0; i < n.expected.size(); i++) {
@@ -2025,14 +2053,32 @@ namespace DSAsset {
                         auto parent = byTxid.find(op.txid);
                         if (parent != byTxid.end()) {
                             edge["parent"] = static_cast<Json::UInt>(parent->second);
-                            if (parent->second >= k) fail("GRAPH_INVALID", "input " + std::to_string(i) + " spends a later or the same graph transaction", static_cast<int>(i));
+                            if (parent->second >= k) {
+                                fail("GRAPH_INVALID", "input " + std::to_string(i) + " spends a later or the same graph transaction", static_cast<int>(i));
+                            } else {
+                                //REV-18 (c): a rejected parent poisons its children, confirmed or not, and a
+                                //confirmed child of an unconfirmed graph parent is an inconsistent graph
+                                if (!done[parent->second].diags.empty()) {
+                                    fail("GRAPH_PARENT_REJECTED", "parent transaction " + std::to_string(parent->second) + " was rejected; its outputs are not usable", static_cast<int>(i));
+                                }
+                                if (!parentConfirmed[parent->second]) {
+                                    fail("GRAPH_INCONSISTENT", "the confirmed transaction spends graph transaction " + std::to_string(parent->second) + ", which DigiByte Core does not report confirmed",
+                                         static_cast<int>(i));
+                                }
+                            }
                         }
                         edges.append(edge);
                     }
                     if (!orderOk) fail("ORDER_MISMATCH", "the confirmed transaction's inputs are not exactly expectedInputs in order");
                     bool createsAssets = false;
                     for (const Snapshot::UtxoRow& row: s.rowsCreatedBy(n.tx.txid)) {
-                        if (!row.hasAout) continue;
+                        if (!row.hasAout) {
+                            //REV-18 (d): the index's DGB amount must be the exact amount in the bytes
+                            if ((row.vout >= n.tx.vout.size()) || (row.amount != n.tx.vout[row.vout].atoms)) {
+                                fail("AMOUNT_MISMATCH", "indexed DGB amount of " + n.tx.txid + ":" + std::to_string(row.vout) + " differs from the transaction bytes");
+                            }
+                            continue;
+                        }
                         createsAssets = true;
                         Snapshot::AssetRow ar;
                         if ((row.vout >= ins.outputAssets.size()) || !s.asset(row.assetIndex, ar)) {
@@ -2069,10 +2115,64 @@ namespace DSAsset {
                             fail("PREVOUT_UNKNOWN", "DigiByte Core no longer reports " + n.tx.txid + ": " + e.getMessage());
                         }
                     }
+                    //REV-18 (e): the requested profile applies to a confirmed transaction exactly as to a
+                    //candidate.  Asset inputs and outputs come from the verified index, the payload from
+                    //the bytes, read by the historical decoder's own header reader.
+                    bool spendsAssets = false;
+                    for (const Snapshot::UtxoRow& row: s.rowsSpentBy(n.tx.txid)) {
+                        if (row.hasAout) spendsAssets = true;
+                    }
+                    std::vector<int> nulldata;
+                    getrawtransaction_t hdrData;
+                    hdrData.version = n.tx.version;
+                    for (size_t v = 0; v < n.tx.vout.size(); v++) {
+                        vout_t vo;
+                        vo.n = static_cast<unsigned int>(v);
+                        vo.valueS = n.tx.vout[v].atoms;
+                        vo.scriptPubKey.hex = n.tx.vout[v].scriptPubKeyHex;
+                        bool isNull = (vo.scriptPubKey.hex.size() >= 2) && (vo.scriptPubKey.hex.compare(0, 2, "6a") == 0);
+                        vo.scriptPubKey.type = isNull ? "nulldata" : "nonstandard";
+                        if (isNull) nulldata.push_back(static_cast<int>(v));
+                        hdrData.vout.push_back(vo);
+                    }
+                    if (n.profile == "DGB_ONLY") {
+                        if (spendsAssets) fail("PROFILE_MISMATCH", "the confirmed transaction spent DigiAssets; outside the DGB_ONLY profile");
+                        if (createsAssets) fail("PROFILE_MISMATCH", "the confirmed transaction created DigiAsset outputs; outside the DGB_ONLY profile");
+                        if (!nulldata.empty()) fail("PROFILE_MISMATCH", "an OP_RETURN output is outside the DGB_ONLY profile", nulldata[0]);
+                    } else {
+                        if (!spendsAssets) fail("PROFILE_MISMATCH", "a DigiAsset transfer needs asset inputs; the confirmed transaction spent none");
+                        if (nulldata.size() > 1) {
+                            fail("DECODE_FALLBACK", "more than one OP_RETURN output; the historical decoder reads only the last");
+                        } else if (nulldata.empty()) {
+                            if (spendsAssets) fail("BURN_DETECTED", "asset inputs with no asset payload are destroyed by the historical decoder");
+                        } else {
+                            unsigned char version = 0;
+                            unsigned char opcode = 0;
+                            BitIO payload;
+                            DigiAsset::decodeAssetTxHeader(hdrData, version, opcode, payload);
+                            ins.json["opReturn"]["vout"] = nulldata[0];
+                            ins.json["opReturn"]["assetPayloadVersion"] = version;
+                            ins.json["opReturn"]["opcode"] = opcode;
+                            if (opcode == 0) {
+                                fail("DECODE_FALLBACK", "the OP_RETURN is not a DigiAsset payload (outside the transfer profile)");
+                            } else if (opcode < 16) {
+                                fail("ISSUANCE_DETECTED", "the confirmed payload is a DigiAsset issuance; outside the transfer profile");
+                            } else if ((opcode >= 0x20) && ((opcode % 16) == 5)) {
+                                fail("BURN_DETECTED", "the confirmed payload is a DigiAsset burn");
+                            } else if (opcode != 0x15) {
+                                fail("DECODE_FALLBACK", "unsupported DigiAsset opcode " + std::to_string(opcode));
+                            } else if (version != 3) {
+                                fail("DECODE_FALLBACK", "only version 3 transfer payloads are supported");
+                            }
+                        }
+                    }
+
                     Json::Value outs(Json::arrayValue);
                     for (size_t v = 0; v < ins.outputAssets.size(); v++) {
                         Json::Value oj(Json::objectValue);
                         oj["n"] = static_cast<Json::UInt>(v);
+                        oj["dgbAtoms"] = u64s(n.tx.vout[v].atoms);
+                        oj["scriptPubKey"] = n.tx.vout[v].scriptPubKeyHex;
                         Json::Value aj(Json::arrayValue);
                         for (const auto& kv: ins.outputAssets[v]) {
                             Json::Value e(Json::objectValue);
@@ -2090,7 +2190,7 @@ namespace DSAsset {
                     ins.json["edges"] = edges;
                     ins.json["confirmed"] = true;
                     ins.json["locktime"] = u64s(n.tx.locktime);
-                    ins.json["outputsAre"] = "CONFIRMED (verified lineage; allocations from the index)";
+                    ins.json["outputsAre"] = "CONFIRMED (verified lineage; allocations from the index; DGB amounts and scripts from the exact confirmed bytes)";
                     ins.json["diagnostics"] = diagsJson(ins.diags);
                     ins.json["status"] = ins.diags.empty() ? "OK" : "REJECTED";
                     for (const Diag& d: ins.diags) diags.push_back({d.code, "transaction " + std::to_string(k) + ": " + d.message, static_cast<int>(k)});

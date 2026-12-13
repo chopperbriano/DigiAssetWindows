@@ -104,6 +104,32 @@ TEST(DSAssetRawTx, witnessSerializationKeepsLegacyTxid) {
     EXPECT_EQ(tx.vin[0].witness[0], "abcd");
 }
 
+TEST(DSAssetRawTx, wtxidCommitsToWitnessTxidDoesNot) {
+    //REV-18: a Phase 03 regtest transfer (two P2WPKH inputs).  Expected values computed
+    //independently (Python hashlib over the same bytes).
+    const string signedTx =
+        "020000000001029ef16a85e6a35668647231f3da253a1a8704b134d124e1bee729ce894792b90b0000000000ffffffff8f9d23391b960a80609a0e9a"
+        "1d17bda1927e6574914fb97113bbe0c16870b4520000000000ffffffff04102700000000000016001468c2f7f8f374f028cd88f98a66202f1be8b0df"
+        "a11027000000000000160014db136711aba8f3cc30c85a0a320f41f6d2eb2408c0326e618c0600001600144333ac9722ac7454e4d33a40c6f539742a"
+        "d63d5700000000000000000b6a0944410315001e01207102463043021f0dcba729584d74c58aedd37e0738342a748545de1db315bd433be3f131668c"
+        "022059630910b45612cd47cb4b1290c6266d1d5f82f7dde418f2c0acc6b5c1d4239801210329aa7e54a71d3fed18426eb0fdb7d837cb40e631b66cec"
+        "15831527290850449d0247304402205996e3063aed1e080f80802e2b7222434ad6781d23aed3171cb4de341d6fc89e022004bd5e40027248d737f7af"
+        "4d3f1d4d99025846e79b11f0076b77af33c47dbdb40121039c59b6572fd66083c913361e365b28a4057315e29d307fe477623c75ac54ade200000000";
+    DSAsset::RawTx tx = DSAsset::parseRawTransaction(signedTx, 100000);
+    EXPECT_EQ(tx.txid, "71e6f9185eef8076dc6695b9e4da557c5be064c20a5641cfdcd9ea8b909daa09");
+    EXPECT_EQ(tx.wtxid, "982f8187edda663ff43eaa6804a0f13772cd79f23967a58cf4a73e71c0ee55b1");
+    //change one witness byte (the last byte of the second input's public key): same txid, other wtxid
+    string mutated = signedTx;
+    size_t at = mutated.size() - 8 - 2;
+    mutated[at] = (mutated[at] == '0') ? '1' : '0';
+    DSAsset::RawTx m = DSAsset::parseRawTransaction(mutated, 100000);
+    EXPECT_EQ(m.txid, tx.txid);
+    EXPECT_NE(m.wtxid, tx.wtxid);
+    //without witness data the two identities coincide
+    DSAsset::RawTx legacy = DSAsset::parseRawTransaction(GENESIS_COINBASE, 100000);
+    EXPECT_EQ(legacy.wtxid, legacy.txid);
+}
+
 TEST(DSAssetRawTx, rejectsMalformed) {
     EXPECT_THROW(DSAsset::parseRawTransaction("", 100000), DSAsset::RawTxError);
     EXPECT_THROW(DSAsset::parseRawTransaction("0", 100000), DSAsset::RawTxError);

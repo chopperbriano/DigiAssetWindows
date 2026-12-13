@@ -169,6 +169,16 @@ namespace DSAsset {
         h2.update(d1.data(), d1.size());
         std::array<uint8_t, 32> d2 = h2.digest();
         tx.txid = reverseHex(toHex(d2.data(), d2.size()));
+
+        //REV-18: wtxid = double sha256 of the exact bytes (witness included); the txid does not
+        //commit to the witness, so only the wtxid identifies the signatures and spending path
+        SHA256 w1;
+        w1.update(b.data(), b.size());
+        std::array<uint8_t, 32> e1 = w1.digest();
+        SHA256 w2;
+        w2.update(e1.data(), e1.size());
+        std::array<uint8_t, 32> e2 = w2.digest();
+        tx.wtxid = reverseHex(toHex(e2.data(), e2.size()));
         return tx;
     }
 
