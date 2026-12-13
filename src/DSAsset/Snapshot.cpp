@@ -31,6 +31,14 @@ namespace DSAsset {
             }
             bool isNull(int c) { return sqlite3_column_type(_s, c) == SQLITE_NULL; }
             int64_t i64(int c) { return sqlite3_column_int64(_s, c); }
+            //REV-05: a stored quantity, height or index must be a non-negative integer; a
+            //negative or non-integer value is corruption, never wrapped into a huge unsigned
+            uint64_t u64(int c, const char* what) {
+                if (sqlite3_column_type(_s, c) != SQLITE_INTEGER) throw SnapshotError(std::string("non-integer ") + what + " in chain.db");
+                int64_t v = sqlite3_column_int64(_s, c);
+                if (v < 0) throw SnapshotError(std::string("negative ") + what + " in chain.db (" + std::to_string(v) + ")");
+                return static_cast<uint64_t>(v);
+            }
             std::string text(int c) {
                 const unsigned char* t = sqlite3_column_text(_s, c);
                 return t ? reinterpret_cast<const char*>(t) : "";
@@ -54,15 +62,21 @@ namespace DSAsset {
         Snapshot::UtxoRow readRow(Stmt& s) {
             Snapshot::UtxoRow r;
             r.txid = s.blobHex(0);
-            r.vout = static_cast<uint32_t>(s.i64(1));
+            uint64_t vout = s.u64(1, "utxos.vout");
+            if (vout > 0xFFFFu) throw SnapshotError("utxos.vout out of range in chain.db");
+            r.vout = static_cast<uint32_t>(vout);
             r.address = s.text(2);
             r.hasAout = !s.isNull(3);
-            r.aout = r.hasAout ? static_cast<uint32_t>(s.i64(3)) : 0;
-            r.assetIndex = static_cast<uint64_t>(s.i64(4));
-            r.amount = static_cast<uint64_t>(s.i64(5));
-            r.heightCreated = static_cast<uint64_t>(s.i64(6));
+            if (r.hasAout) {
+                uint64_t aout = s.u64(3, "utxos.aout");
+                if (aout > 0xFFFFFFFFu) throw SnapshotError("utxos.aout out of range in chain.db");
+                r.aout = static_cast<uint32_t>(aout);
+            }
+            r.assetIndex = s.u64(4, "utxos.assetIndex");
+            r.amount = s.u64(5, "utxos.amount");
+            r.heightCreated = s.u64(6, "utxos.heightCreated");
             r.destroyed = !s.isNull(7);
-            r.heightDestroyed = r.destroyed ? static_cast<uint64_t>(s.i64(7)) : 0;
+            r.heightDestroyed = r.destroyed ? s.u64(7, "utxos.heightDestroyed") : 0;
             r.issuance = !s.isNull(8) && (s.i64(8) != 0);
             r.spentTxid = s.isNull(9) ? "" : s.blobHex(9);
             return r;
@@ -99,11 +113,11 @@ namespace DSAsset {
         if (!s.step()) throw SnapshotError("dsanchor row missing");
         a.committed = !s.isNull(0) && !s.isNull(1);
         if (a.committed) {
-            a.height = static_cast<uint64_t>(s.i64(0));
+            a.height = s.u64(0, "dsanchor.height");
             a.hash = s.blobHex(1);
         }
-        a.generation = static_cast<uint64_t>(s.i64(2));
-        a.rewinds = static_cast<uint64_t>(s.i64(3));
+        a.generation = s.u64(2, "dsanchor.generation");
+        a.rewinds = s.u64(3, "dsanchor.rewinds");
         return a;
     }
 
@@ -125,7 +139,7 @@ namespace DSAsset {
     uint64_t Snapshot::headerHeight() {
         Stmt s(_db, "SELECT MAX(height) FROM blocks;");
         if (!s.step() || s.isNull(0)) return 0;
-        return static_cast<uint64_t>(s.i64(0));
+        return s.u64(0, "blocks.height");
     }
 
     std::vector<Snapshot::UtxoRow> Snapshot::outpointRows(const std::string& txid, uint32_t vout) {
@@ -157,13 +171,13 @@ namespace DSAsset {
         Stmt s(_db, "SELECT assetIndex, assetId, cid, issueAddress, rules, heightCreated, heightUpdated, expires FROM assets WHERE assetIndex=?;");
         s.bindInt(1, static_cast<int64_t>(assetIndex));
         if (!s.step()) return false;
-        out.assetIndex = static_cast<uint64_t>(s.i64(0));
+        out.assetIndex = s.u64(0, "assets.assetIndex");
         out.assetId = s.text(1);
         out.cid = s.text(2);
         out.issueAddress = s.text(3);
         out.rules = s.blob(4);
-        out.heightCreated = static_cast<uint64_t>(s.i64(5));
-        out.heightUpdated = static_cast<uint64_t>(s.i64(6));
+        out.heightCreated = s.u64(5, "assets.heightCreated");
+        out.heightUpdated = s.u64(6, "assets.heightUpdated");
         //Database binds DigiAssetRules::getExpiry() as int64, so EXPIRE_NEVER (UINT64_MAX) is stored
         //as -1; NULL is the DigiByte row.  Anything else is a real expiry.
         out.hasExpires = !s.isNull(7) &&
@@ -175,7 +189,7 @@ namespace DSAsset {
         Stmt s(_db, "SELECT assetIndex FROM assets WHERE assetId=? ORDER BY assetIndex;");
         s.bindText(1, assetId);
         std::vector<uint64_t> out;
-        while (s.step()) out.push_back(static_cast<uint64_t>(s.i64(0)));
+        while (s.step()) out.push_back(s.u64(0, "assets.assetIndex"));
         return out;
     }
 
@@ -196,6 +210,16 @@ namespace DSAsset {
         b.bindHex(1, txid);
         b.bindInt(2, vout);
         return b.step();
+    }
+
+    bool Snapshot::prunedBelow(uint64_t& height) {
+        Stmt s(_db, "SELECT value FROM flags WHERE key='wasPrunedUTXOHistory';");
+        height = 0;
+        if (!s.step() || s.isNull(0)) return false; //never pruned
+        int64_t v = s.i64(0);
+        if (v <= 0) return false;                   //-1: never pruned
+        height = static_cast<uint64_t>(v);
+        return true;
     }
 
     bool Snapshot::isWatchAddress(const std::string& address) {

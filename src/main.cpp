@@ -15,6 +15,7 @@
 #include "IPFS.h"
 #include "Log.h"
 #include "RPC/Server.h"
+#include "DSAsset/Api.h"
 #include "DSAsset/NetworkProfile.h"
 #include "Version.h"
 #include "WebServer.h"
@@ -511,7 +512,7 @@ int main(int argc, char* argv[]) {
         DSAsset::setActiveProfile(profile);
         log->addMessage("Network profile " + profile.name + " (chain " + coreChain + ", genesis " + genesis +
                         ", asset processing from height " + to_string(profile.assetStartHeight) + ")");
-        std::string refused = db->dsBindIdentity(profile.name, genesis);
+        std::string refused = db->dsBindIdentity(profile.name, genesis, DSAsset::DECODER_SEMANTICS, DSAsset::decoderCommit());
         if (!refused.empty()) {
             log->addMessage("Refusing to start: " + refused, Log::CRITICAL);
             return -1;

@@ -8,6 +8,7 @@
 #include "PermanentStoragePool/PermanentStoragePoolList.h"
 #include "gtest/gtest.h"
 #include <cstdio>
+#include <fstream>
 
 TEST(PermanentStoragePoolList, poolAccess) {
     //pool initialization checks the database for content that needs repinning
@@ -19,8 +20,18 @@ TEST(PermanentStoragePoolList, poolAccess) {
     AppMain* appMain = AppMain::GetInstance();
     appMain->setDatabase(&db);
 
+    //isolated config (DigiScript Phase 02.1, section 6): this test checks the pool list, not
+    //subscription.  It used to read the working config.cfg, where every pool defaults to
+    //subscribed: that asks DigiByte Core's wallet for a payout address (getnewaddress, a wallet
+    //write) and starts the pools' clients against their external servers.  Without a Core it
+    //failed with "Not available"; with a developer's real config it mutated their wallet.
+    const std::string cfgPath = "pspListTest.cfg";
     {
-        PermanentStoragePoolList list("config.cfg");
+        std::ofstream cfg(cfgPath);
+        cfg << "psp0subscribe=0\npsp1subscribe=0\npsp2subscribe=0\npsp3subscribe=0\n";
+    }
+    {
+        PermanentStoragePoolList list(cfgPath);
 
         //four known pools: local(0), mctrivia(1, legacy), digistamp(2), custompool(3)
         ASSERT_EQ(list.getPoolCount(), (unsigned int) 4);
@@ -47,6 +58,7 @@ TEST(PermanentStoragePoolList, poolAccess) {
     }
 
     appMain->reset();
+    remove(cfgPath.c_str());
     remove(dbPath.c_str());
     remove((dbPath + "-wal").c_str());
     remove((dbPath + "-shm").c_str());

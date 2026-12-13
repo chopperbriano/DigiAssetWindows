@@ -235,6 +235,16 @@ public:
     // singular "address". Reads both. See tests/fixtures/chain-split-2026.
     static void extractScriptPubKeyAddresses(const Json::Value& scriptPubKey,
                                              std::vector<std::string>& out);
+    // P02-D01: the one normalizer every typed parse path uses (getblock verbose,
+    // getrawtransaction, decoderawtransaction, gettxout).  Appends plural entries then the
+    // singular one if new (the historical getblock behaviour) and reports the shape so strict
+    // verification can refuse CONFLICT (both present and different) and MALFORMED input.
+    enum class AddressShape { NONE, SINGULAR, PLURAL, BOTH_CONSISTENT, CONFLICT, MALFORMED };
+    static AddressShape normalizeScriptPubKeyAddresses(const Json::Value& scriptPubKey,
+                                                       std::vector<std::string>& out);
+    // REV-09: the same call as sendcommand, returning Core's response text unparsed so exact
+    // decimal amounts can be read without a double.  Throws DigiByteException on an RPC error.
+    std::string sendcommandRaw(const std::string& command, const Json::Value& params);
     // Test hook: parse a verbosity-2 getblock JSON into a blockinfo_t with no live
     // Core, so a captured block (e.g. a Groestl 0x00000400 block) can be replayed.
     static blockinfo_t parseVerboseBlockForTest(const Json::Value& result);

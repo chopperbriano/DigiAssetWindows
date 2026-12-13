@@ -75,6 +75,9 @@ namespace DSAsset {
         std::vector<std::string> issuanceTxids(uint64_t assetIndex);
         bool digiDollarOutpoint(const std::string& txid, uint32_t vout);
         bool isWatchAddress(const std::string& address);
+        //REV-06: true (with the height) if the indexer pruned spent outputs and block rows
+        //below that height (flags.wasPrunedUTXOHistory); false if it never pruned
+        bool prunedBelow(uint64_t& height);
     };
 
 } // namespace DSAsset

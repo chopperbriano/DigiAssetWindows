@@ -451,6 +451,7 @@ bool DigiByteTransaction::decodeAssetTX(const getrawtransaction_t& txData, int d
             return false;
         } catch (const DigiAsset::exception& e) {
             _diagnostics.assetDecodeException = true;
+            _diagnostics.assetDecodeReason = e.what();
             return false;
         } catch (const out_of_range& e) {
             _diagnostics.ruleCheckSkipped = true;

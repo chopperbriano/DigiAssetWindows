@@ -12,11 +12,20 @@
 #include <jsoncpp/json/value.h>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <string>
 
 namespace DSAsset {
 
-    constexpr const char* API_VERSION = "1";
+    //v2 (DigiScript Phase 02.1): complete anchors (REV-08), lineage-verified eligibility (REV-07),
+    //inspection profiles (REV-12), exact amounts (REV-09), checked arithmetic (REV-05),
+    //coverage and history completeness on every anchored answer (REV-06).  v1 is not served.
+    constexpr const char* API_VERSION = "2";
+    //chain.db identity schema written by this binary (dsidentity)
+    constexpr const char* SCHEMA_VERSION = "dsip0001-2";
+    //what the indexer's decoding means; changes only when DigiAsset decoding semantics change.
+    //A database indexed under other semantics is refused (DECODER_MISMATCH), never reinterpreted.
+    constexpr const char* DECODER_SEMANTICS = "digiasset-core-historical/1";
     constexpr const char* ASSET_PROFILE = "rule-free locked aggregable v3 DigiAsset transfer";
 
     //JSON-RPC error codes used by the listener
@@ -35,6 +44,7 @@ namespace DSAsset {
     constexpr size_t MAX_RAW_TX_BYTES = 100000; //Core's standard weight limit is 400000 WU
     constexpr size_t MAX_ADDRESS_CHARS = 128;
     constexpr size_t MAX_JSON_DEPTH = 16;
+    constexpr size_t MAX_LINEAGE_TXS = 64; //transactions replayed per request to prove eligibility
 
     class ApiError : public std::exception {
         std::string _what;
@@ -58,6 +68,32 @@ namespace DSAsset {
     Json::Value dispatch(const std::string& method, const Json::Value& params);
 
     std::string decoderCommit();
+
+    //the fields a client commits to; anchorId is a SHA-256 over all of them (REV-08)
+    struct AnchorFields {
+        std::string networkGenesis;
+        std::string height;
+        std::string hash;
+        std::string generation;
+        std::string dbInstanceId;
+        std::string schemaVersion;
+        std::string decoderSemantics;
+        std::string decoderCommit;
+        std::string indexedDecoderCommits;
+    };
+    std::string anchorId(const AnchorFields& fields);
+
+    //REV-10: recognized script types versus proven asset paths (published by dsasset_capabilities)
+    struct ScriptCapability {
+        bool recognized;
+        bool dgbInputs;
+        bool dgbOutputs;
+        bool assetInputs;
+        bool assetOutputs;
+        bool recovery;
+        bool contractFunding;
+    };
+    const std::map<std::string, ScriptCapability>& scriptCapabilities();
 
 } // namespace DSAsset
 

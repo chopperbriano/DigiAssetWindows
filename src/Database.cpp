@@ -1295,6 +1295,8 @@ void Database::reset() {
                       //DSIP-0001: nothing is committed any more; a new generation tells API
                       //clients that every earlier answer is void
                       "UPDATE \"dsanchor\" SET \"height\"=NULL, \"hash\"=NULL, \"generation\"=\"generation\"+1, \"rewinds\"=\"rewinds\"+1 WHERE \"id\"=1;"
+                      //Phase 02.1 (REV-08): a wiped index is a new index instance
+                      "UPDATE \"dsidentity\" SET \"value\"=lower(hex(randomblob(16))) WHERE \"key\"='instance';"
                       "COMMIT;";
 
     //its own transaction, so it takes the write gate like startTransaction does
@@ -1919,7 +1921,11 @@ void Database::dsSetCommittedAnchor(unsigned int height, const std::string& hash
     if (rc != SQLITE_DONE) throw exceptionFailedUpdate();
 }
 
-std::string Database::dsBindIdentity(const std::string& profile, const std::string& genesis) {
+std::string Database::dsBindIdentity(const std::string& profile, const std::string& genesis,
+                                    const std::string& decoderSemantics, const std::string& decoderCommit) {
+    for (char c: profile + genesis) {
+        if (!isalnum(static_cast<unsigned char>(c))) return "refusing to bind an identity with unexpected characters";
+    }
     std::map<std::string, std::string> stored;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(_db, "SELECT key, value FROM dsidentity;", -1, &stmt, nullptr) != SQLITE_OK) {
@@ -1930,31 +1936,70 @@ std::string Database::dsBindIdentity(const std::string& profile, const std::stri
                 reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
     }
     sqlite3_finalize(stmt);
-    if (!stored.empty()) {
+
+    //every value is bound, never concatenated into SQL
+    auto put = [this](const std::string& key, const std::string& value) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(_db, "INSERT OR REPLACE INTO dsidentity VALUES (?,?);", -1, &st, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, value.c_str(), -1, SQLITE_TRANSIENT);
+        bool ok = (sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+        return ok;
+    };
+    auto newInstance = [this]() {
+        std::string id;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(_db, "SELECT lower(hex(randomblob(16)));", -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+            id = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        }
+        sqlite3_finalize(st);
+        return id;
+    };
+    std::map<std::string, std::string> write;
+    if (stored.empty()) {
+        //first binding: record what the database already holds so a database indexed before it
+        //was bound (by an older binary or another chain) is never presented as covered
+        write["profile"] = profile;
+        write["genesis"] = genesis;
+        write["boundAtHeight"] = std::to_string(getBlockHeight());
+        write["schema"] = "dsip0001-2";
+        write["instance"] = newInstance();
+        write["decoderSemantics"] = decoderSemantics;
+        write["indexedDecoderCommits"] = decoderCommit;
+    } else {
         if ((stored["genesis"] != genesis) || (stored["profile"] != profile)) {
             return "chain.db is bound to profile " + stored["profile"] + " genesis " + stored["genesis"] +
                    " but DigiByte Core reports profile " + profile + " genesis " + genesis;
         }
-        return "";
+        if (stored["schema"] == "dsip0001-1") {
+            //Phase 02.1 (REV-08): a Phase 02 database never recorded which decoder indexed it.
+            //Give it an identity, but with unknown decoder semantics, so the API refuses it
+            //(DECODER_MISMATCH) until it is rebuilt.  Nothing indexed is touched.
+            write["schema"] = "dsip0001-2";
+            write["instance"] = newInstance();
+            write["decoderSemantics"] = "unknown (indexed under schema dsip0001-1)";
+            write["indexedDecoderCommits"] = "unknown";
+        } else if (stored["schema"] != "dsip0001-2") {
+            return "chain.db identity schema " + stored["schema"] + " is not understood by this binary";
+        } else {
+            //record every binary that indexes into this database; a new one changes the anchor
+            std::string commits = stored["indexedDecoderCommits"];
+            std::string tail = commits.substr(commits.rfind(',') == std::string::npos ? 0 : commits.rfind(',') + 1);
+            if (tail != decoderCommit) write["indexedDecoderCommits"] = commits.empty() ? decoderCommit : commits + "," + decoderCommit;
+        }
     }
-    //first binding: record what the database already holds so a database indexed before it
-    //was bound (by an older binary or another chain) is never presented as covered
-    std::string boundHeight = std::to_string(getBlockHeight());
-    std::string sql = "BEGIN;"
-                      "INSERT INTO dsidentity VALUES ('profile','" + profile + "');"
-                      "INSERT INTO dsidentity VALUES ('genesis','" + genesis + "');"
-                      "INSERT INTO dsidentity VALUES ('schema','dsip0001-1');"
-                      "INSERT INTO dsidentity VALUES ('boundAtHeight','" + boundHeight + "');"
-                      "COMMIT;";
-    for (char c: profile + genesis) {
-        if (!isalnum(static_cast<unsigned char>(c))) return "refusing to bind an identity with unexpected characters";
+    if (write.empty()) return "";
+    sqlite3_exec(_db, "BEGIN;", nullptr, nullptr, nullptr);
+    for (const auto& kv: write) {
+        if (kv.second.empty() || !put(kv.first, kv.second)) {
+            sqlite3_exec(_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+            return "could not bind dsidentity (" + kv.first + ")";
+        }
     }
-    char* zErrMsg = nullptr;
-    if (sqlite3_exec(_db, sql.c_str(), nullptr, nullptr, &zErrMsg) != SQLITE_OK) {
-        std::string err = zErrMsg ? zErrMsg : "unknown";
-        sqlite3_free(zErrMsg);
+    if (sqlite3_exec(_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
         sqlite3_exec(_db, "ROLLBACK;", nullptr, nullptr, nullptr);
-        return "could not bind dsidentity: " + err;
+        return "could not bind dsidentity";
     }
     return "";
 }

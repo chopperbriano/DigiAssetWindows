@@ -139,6 +139,8 @@ set(HEADER_FILES
         DSAsset/RawTx.h
         DSAsset/Snapshot.h
         DSAsset/Api.h
+        DSAsset/Checked.h
+        DSAsset/ExactJson.h
         )
 
 
@@ -215,6 +217,7 @@ set(SOURCE_FILES
         DSAsset/RawTx.cpp
         DSAsset/Snapshot.cpp
         DSAsset/Api.cpp
+        DSAsset/ExactJson.cpp
         )
 
 add_executable(DigiAssetWindows main.cpp ${SOURCE_FILES} ${HEADER_FILES} ${RPC_METHODS_FILES})

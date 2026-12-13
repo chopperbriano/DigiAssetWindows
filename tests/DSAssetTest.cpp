@@ -6,15 +6,22 @@
 
 #include "AssetWallet.h"
 #include "BitIO.h"
+#include "DSAsset/Api.h"
+#include "DSAsset/Checked.h"
+#include "DSAsset/ExactJson.h"
 #include "DSAsset/NetworkProfile.h"
 #include "DSAsset/RawTx.h"
 #include "DSAsset/Snapshot.h"
 #include "Database.h"
 #include "DigiAsset.h"
+#include "DigiByteCore.h"
 #include "DigiByteTransaction.h"
 #include "gtest/gtest.h"
 
+#include <cmath>
 #include <cstdio>
+#include <jsoncpp/json/reader.h>
+#include <limits>
 #include <string>
 
 using namespace std;
@@ -393,10 +400,10 @@ TEST_F(DSAssetDatabase, resetVoidsTheAnchor) {
 }
 
 TEST_F(DSAssetDatabase, identityBindsOnceAndRefusesOtherNetworks) {
-    EXPECT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS), "");
-    EXPECT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS), "");
-    EXPECT_NE(db->dsBindIdentity("mainnet", DSAsset::MAINNET_GENESIS), "");
-    EXPECT_NE(db->dsBindIdentity("regtest", string(64, '0')), "");
+    EXPECT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    EXPECT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    EXPECT_NE(db->dsBindIdentity("mainnet", DSAsset::MAINNET_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    EXPECT_NE(db->dsBindIdentity("regtest", string(64, '0'), DSAsset::DECODER_SEMANTICS, "c1"), "");
     DSAsset::Snapshot s(DS_DB);
     auto ident = s.identity();
     EXPECT_EQ(ident["profile"], "regtest");
@@ -428,4 +435,323 @@ TEST_F(DSAssetDatabase, expiryNeverIsNotAnExpiry) {
     ASSERT_TRUE(s.asset(expiring, b));
     EXPECT_FALSE(a.hasExpires);
     EXPECT_TRUE(b.hasExpires);
+}
+
+/*
+ * ---------- Phase 02.1: REV-05 checked arithmetic ----------
+ */
+TEST(DSAssetChecked, addSubMulNeverWrap) {
+    using namespace DSAsset::checked;
+    uint64_t out = 7;
+    const uint64_t MAXU = std::numeric_limits<uint64_t>::max();
+    EXPECT_TRUE(add(MAXU - 1, 1, out));
+    EXPECT_EQ(out, MAXU);
+    out = 7;
+    EXPECT_FALSE(add(MAXU, 1, out));
+    EXPECT_EQ(out, 7u); //untouched on failure
+    EXPECT_FALSE(sub(1, 2, out));
+    EXPECT_TRUE(sub(2, 2, out));
+    EXPECT_EQ(out, 0u);
+    EXPECT_FALSE(mul(1ULL << 32, 1ULL << 32, out));
+    EXPECT_TRUE(mul(0, MAXU, out));
+    EXPECT_EQ(out, 0u);
+}
+
+TEST(DSAssetChecked, aggregateOfValidOutputsCannotExceedMaxMoney) {
+    //the native reproduction (p21-h-before-c): eight MAX_MONEY outputs plus one that wraps the
+    //uint64 total back to a plausible value; each value alone is in range
+    using namespace DSAsset::checked;
+    const uint64_t wrapTo = 7199999799808ULL;
+    const uint64_t ninth = 1646751273709351424ULL;
+    uint64_t wrapped = 0;
+    for (int i = 0; i < 8; i++) wrapped += MAX_MONEY;
+    wrapped += ninth;
+    ASSERT_EQ(wrapped, wrapTo); //what the Phase 02 unchecked sum computed
+    uint64_t total = 0;
+    bool ok = true;
+    for (int i = 0; i < 8 && ok; i++) ok = addMoney(total, MAX_MONEY, total);
+    EXPECT_FALSE(ok); //the second MAX_MONEY already leaves the monetary range
+    EXPECT_TRUE(moneyRange(ninth));
+    EXPECT_TRUE(addMoney(MAX_MONEY - 1, 1, total));
+    EXPECT_FALSE(addMoney(MAX_MONEY, 1, total));
+    EXPECT_FALSE(addMoney(MAX_MONEY + 1, 0, total));
+}
+
+TEST(DSAssetChecked, negativeDatabaseValuesAreRefused) {
+    uint64_t out = 9;
+    EXPECT_FALSE(DSAsset::checked::nonNegative(-1, out));
+    EXPECT_EQ(out, 9u);
+    EXPECT_TRUE(DSAsset::checked::nonNegative(0, out));
+    EXPECT_EQ(out, 0u);
+}
+
+/*
+ * ---------- Phase 02.1: REV-09 exact amounts ----------
+ */
+TEST(DSAssetExactAmount, decimalParsing) {
+    using DSAsset::checked::parseDecimalAtoms;
+    uint64_t a = 0;
+    EXPECT_TRUE(parseDecimalAtoms("0.00000001", a));
+    EXPECT_EQ(a, 1u);
+    EXPECT_TRUE(parseDecimalAtoms("0", a));
+    EXPECT_EQ(a, 0u);
+    EXPECT_TRUE(parseDecimalAtoms("1.5", a));
+    EXPECT_EQ(a, 150000000u);
+    EXPECT_TRUE(parseDecimalAtoms("21000000000.00000000", a));
+    EXPECT_EQ(a, DSAsset::checked::MAX_MONEY);
+    EXPECT_TRUE(parseDecimalAtoms("90071992.54740993", a)); //2^53 + 1 atoms
+    EXPECT_EQ(a, 9007199254740993ULL);
+    for (const char* bad: {"", "-1", "+1", "1e8", "1E8", ".5", "5.", " 1", "1 ", "0x10", "1.000000001" /*sub-atom*/,
+                           "0.000000000" /*nine digits, even zeros*/, "21000000000.00000001" /*MAX_MONEY+1*/,
+                           "184467440737.09551616" /*2^64 atoms*/, "99999999999999999999999", "1..0", "1,0", "NaN", "Infinity"}) {
+        EXPECT_FALSE(parseDecimalAtoms(bad, a)) << bad;
+    }
+}
+
+TEST(DSAssetExactAmount, oneAtomDiscrepancyInvisibleToTheOldDoubleCheck) {
+    //Phase 02 jsonAmountEquals: llround(asDouble * 1e8).  Above 2^53 atoms neighbouring values
+    //collapse, so Core reporting one atom more than the bytes passed the check.
+    auto legacy = [](double d, uint64_t atoms) { return static_cast<uint64_t>(std::llround(d * 100000000.0)) == atoms; };
+    Json::Value v;
+    Json::Reader r;
+    ASSERT_TRUE(r.parse("[90071992.54740993]", v));
+    //Core prints 9007199254740993 atoms; bytes holding 9007199254740994 passed the old check
+    EXPECT_TRUE(legacy(v[0].asDouble(), 9007199254740994ULL));
+    uint64_t exact = 0;
+    ASSERT_TRUE(DSAsset::checked::parseDecimalAtoms("90071992.54740993", exact));
+    EXPECT_EQ(exact, 9007199254740993ULL);
+    EXPECT_NE(exact, 9007199254740994ULL);
+    //near 2^60 atoms two decimal strings one atom apart are the same double
+    Json::Value w;
+    ASSERT_TRUE(r.parse("[11529215046.68467969, 11529215046.68467968]", w));
+    EXPECT_EQ(w[0].asDouble(), w[1].asDouble());
+    uint64_t e1 = 0, e2 = 0;
+    ASSERT_TRUE(DSAsset::checked::parseDecimalAtoms("11529215046.68467969", e1));
+    ASSERT_TRUE(DSAsset::checked::parseDecimalAtoms("11529215046.68467968", e2));
+    EXPECT_EQ(e1, e2 + 1);
+}
+
+TEST(DSAssetExactAmount, exactJsonKeepsLiterals) {
+    DSAsset::ExactJson j = DSAsset::parseExactJson(R"({"result":{"value":90071992.54740993,"vout":[{"value":0.00010000,"n":0}]},"error":null,"id":1})");
+    const DSAsset::ExactJson* res = j.get("result");
+    ASSERT_NE(res, nullptr);
+    ASSERT_NE(res->get("value"), nullptr);
+    EXPECT_EQ(res->get("value")->text, "90071992.54740993");
+    ASSERT_NE(res->get("vout"), nullptr);
+    ASSERT_NE(res->get("vout")->at(0), nullptr);
+    EXPECT_EQ(res->get("vout")->at(0)->get("value")->text, "0.00010000");
+    EXPECT_EQ(res->get("vout")->at(1), nullptr);
+    EXPECT_EQ(j.get("error")->kind, DSAsset::ExactJson::Kind::Null);
+}
+
+TEST(DSAssetExactAmount, exactJsonRejectsAmbiguousInput) {
+    EXPECT_THROW(DSAsset::parseExactJson(R"({"value":1,"value":2})"), DSAsset::ExactJsonError);
+    EXPECT_THROW(DSAsset::parseExactJson(R"({"value":1} {})"), DSAsset::ExactJsonError);
+    EXPECT_THROW(DSAsset::parseExactJson(R"({"value":01})"), DSAsset::ExactJsonError);
+    EXPECT_THROW(DSAsset::parseExactJson(R"({"value":1.})"), DSAsset::ExactJsonError);
+    EXPECT_THROW(DSAsset::parseExactJson(std::string(100, '[') + std::string(100, ']')), DSAsset::ExactJsonError);
+    EXPECT_THROW(DSAsset::parseExactJson(R"({"a":"unterminated})"), DSAsset::ExactJsonError);
+}
+
+/*
+ * ---------- Phase 02.1: P02-D01 shared address normalization ----------
+ */
+namespace {
+    Json::Value spk(const char* json) {
+        Json::Value v;
+        Json::Reader r;
+        r.parse(json, v);
+        return v;
+    }
+} // namespace
+
+TEST(DSAssetAddresses, everyShapeNormalizes) {
+    using Shape = DigiByteCore::AddressShape;
+    std::vector<std::string> out;
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"address":"A"})"), out), Shape::SINGULAR);
+    EXPECT_EQ(out, std::vector<std::string>({"A"}));
+    out.clear();
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":["A"]})"), out), Shape::PLURAL);
+    EXPECT_EQ(out, std::vector<std::string>({"A"}));
+    out.clear();
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":["A"],"address":"A"})"), out), Shape::BOTH_CONSISTENT);
+    EXPECT_EQ(out, std::vector<std::string>({"A"}));
+    out.clear();
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":["A"],"address":"B"})"), out), Shape::CONFLICT);
+    EXPECT_EQ(out, std::vector<std::string>({"A", "B"})); //historical union kept for the indexer
+    out.clear();
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":["A","C"],"address":"A"})"), out), Shape::CONFLICT);
+    out.clear();
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"type":"nulldata"})"), out), Shape::NONE);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"address":5})"), out), Shape::MALFORMED);
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":"A"})"), out), Shape::MALFORMED);
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"({"addresses":[1]})"), out), Shape::MALFORMED);
+    EXPECT_EQ(DigiByteCore::normalizeScriptPubKeyAddresses(spk(R"("A")"), out), Shape::MALFORMED);
+    EXPECT_TRUE(out.empty());
+    //the long-standing getblock helper is the same normalizer
+    std::vector<std::string> legacy;
+    DigiByteCore::extractScriptPubKeyAddresses(spk(R"({"addresses":["A"],"address":"B"})"), legacy);
+    EXPECT_EQ(legacy, std::vector<std::string>({"A", "B"}));
+}
+
+/*
+ * ---------- Phase 02.1: REV-08 anchor identity ----------
+ */
+TEST(DSAssetAnchor, anchorIdCommitsToEveryField) {
+    DSAsset::AnchorFields base{DSAsset::REGTEST_GENESIS, "10", string(64, 'a'), "3", string(32, '1'), DSAsset::SCHEMA_VERSION,
+                               DSAsset::DECODER_SEMANTICS, "commitA", "commitA"};
+    const std::string id = DSAsset::anchorId(base);
+    EXPECT_EQ(id.size(), 64u);
+    EXPECT_EQ(DSAsset::anchorId(base), id); //deterministic
+    std::vector<std::string DSAsset::AnchorFields::*> fields = {
+            &DSAsset::AnchorFields::networkGenesis, &DSAsset::AnchorFields::height, &DSAsset::AnchorFields::hash,
+            &DSAsset::AnchorFields::generation, &DSAsset::AnchorFields::dbInstanceId, &DSAsset::AnchorFields::schemaVersion,
+            &DSAsset::AnchorFields::decoderSemantics, &DSAsset::AnchorFields::decoderCommit, &DSAsset::AnchorFields::indexedDecoderCommits};
+    for (auto f: fields) {
+        DSAsset::AnchorFields changed = base;
+        changed.*f += "x";
+        EXPECT_NE(DSAsset::anchorId(changed), id);
+    }
+    //no field boundary ambiguity
+    DSAsset::AnchorFields shifted = base;
+    shifted.decoderCommit = "commitAc";
+    shifted.indexedDecoderCommits = "ommitA";
+    EXPECT_NE(DSAsset::anchorId(shifted), id);
+}
+
+TEST_F(DSAssetDatabase, identityV2RecordsInstanceSchemaAndDecoder) {
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    std::map<std::string, std::string> first;
+    {
+        DSAsset::Snapshot s(DS_DB);
+        first = s.identity();
+    }
+    EXPECT_EQ(first["schema"], DSAsset::SCHEMA_VERSION);
+    EXPECT_EQ(first["instance"].size(), 32u);
+    EXPECT_TRUE(DSAsset::isLowerHex(first["instance"]));
+    EXPECT_EQ(first["decoderSemantics"], DSAsset::DECODER_SEMANTICS);
+    EXPECT_EQ(first["indexedDecoderCommits"], "c1");
+    //a new binary indexing into the same database is recorded (the anchor changes)
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c2"), "");
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c2"), "");
+    {
+        DSAsset::Snapshot s(DS_DB);
+        auto ident = s.identity();
+        EXPECT_EQ(ident["indexedDecoderCommits"], "c1,c2");
+        EXPECT_EQ(ident["instance"], first["instance"]); //same database instance
+    }
+    //reset wipes the index: a new instance
+    db->reset();
+    {
+        DSAsset::Snapshot s(DS_DB);
+        EXPECT_NE(s.identity()["instance"], first["instance"]);
+        EXPECT_EQ(s.identity()["instance"].size(), 32u);
+    }
+}
+
+TEST_F(DSAssetDatabase, rebuiltDatabaseIsANewInstance) {
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    std::string before;
+    {
+        DSAsset::Snapshot s(DS_DB);
+        before = s.identity()["instance"];
+    }
+    TearDown();
+    SetUp(); //delete chain.db and start again, as an operator rebuild does
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    DSAsset::Snapshot s(DS_DB);
+    EXPECT_NE(s.identity()["instance"], before);
+    EXPECT_EQ(s.anchor().generation, 0u); //generation alone could not tell the two apart
+}
+
+TEST_F(DSAssetDatabase, phase02SchemaIsUpgradedToUnknownDecoder) {
+    //a database bound by the Phase 02 binary (schema dsip0001-1, no decoder record)
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(DS_DB.c_str(), &raw), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO dsidentity VALUES ('profile','regtest');"
+                                "INSERT INTO dsidentity VALUES ('genesis','4598a0f2b823aaf9e77ee6d5e46f1edb824191dcd48b08437b7cec17e6ae6e26');"
+                                "INSERT INTO dsidentity VALUES ('schema','dsip0001-1');"
+                                "INSERT INTO dsidentity VALUES ('boundAtHeight','1');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+    ASSERT_EQ(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+    DSAsset::Snapshot s(DS_DB);
+    auto ident = s.identity();
+    EXPECT_EQ(ident["schema"], DSAsset::SCHEMA_VERSION);
+    EXPECT_EQ(ident["instance"].size(), 32u);
+    EXPECT_NE(ident["decoderSemantics"], DSAsset::DECODER_SEMANTICS); //refused by the API until rebuilt
+    EXPECT_EQ(ident["boundAtHeight"], "1");                            //nothing indexed was touched
+}
+
+TEST_F(DSAssetDatabase, unknownFutureSchemaIsRefused) {
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(DS_DB.c_str(), &raw), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO dsidentity VALUES ('profile','regtest');"
+                                "INSERT INTO dsidentity VALUES ('genesis','4598a0f2b823aaf9e77ee6d5e46f1edb824191dcd48b08437b7cec17e6ae6e26');"
+                                "INSERT INTO dsidentity VALUES ('schema','dsip0001-9');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+    EXPECT_NE(db->dsBindIdentity("regtest", DSAsset::REGTEST_GENESIS, DSAsset::DECODER_SEMANTICS, "c1"), "");
+}
+
+/*
+ * ---------- Phase 02.1: REV-05 / REV-06 snapshot integrity ----------
+ */
+TEST_F(DSAssetDatabase, negativeQuantitiesAreCorruptionNotHugeNumbers) {
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(DS_DB.c_str(), &raw), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO utxos (address, txid, vout, aout, assetIndex, amount, heightCreated) "
+                                "VALUES ('a', x'11', 0, 0, 2, -1, 5);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO utxos (address, txid, vout, aout, assetIndex, amount, heightCreated) "
+                                "VALUES ('a', x'22', 0, NULL, 1, 5, -3);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+    DSAsset::Snapshot s(DS_DB);
+    EXPECT_THROW(s.outpointRows("11", 0), DSAsset::SnapshotError);
+    EXPECT_THROW(s.rowsCreatedBy("22"), DSAsset::SnapshotError);
+}
+
+TEST_F(DSAssetDatabase, pruneHeightIsVisibleToTheSnapshot) {
+    {
+        DSAsset::Snapshot s(DS_DB);
+        uint64_t h = 123;
+        EXPECT_FALSE(s.prunedBelow(h));
+    }
+    db->pruneUTXO(4);
+    DSAsset::Snapshot s(DS_DB);
+    uint64_t h = 0;
+    EXPECT_TRUE(s.prunedBelow(h));
+    EXPECT_EQ(h, 4u);
+    std::string hash;
+    EXPECT_FALSE(s.blockHash(3, hash)); //block rows below the prune height are gone too
+    EXPECT_TRUE(s.blockHash(4, hash));
+}
+
+/*
+ * ---------- Phase 02.1: REV-10 capability truthfulness ----------
+ */
+TEST(DSAssetCapabilities, onlyProvenScriptTypesCarryAssets) {
+    const auto& m = DSAsset::scriptCapabilities();
+    for (const char* t: {"pubkeyhash", "witness_v0_keyhash"}) {
+        ASSERT_TRUE(m.count(t)) << t;
+        EXPECT_TRUE(m.at(t).assetInputs && m.at(t).assetOutputs) << t;
+    }
+    for (const char* t: {"scripthash", "witness_v0_scripthash", "witness_v1_taproot"}) {
+        ASSERT_TRUE(m.count(t)) << t;
+        EXPECT_TRUE(m.at(t).recognized) << t;
+        EXPECT_FALSE(m.at(t).assetInputs || m.at(t).assetOutputs) << t;
+    }
+    for (const auto& kv: m) {
+        EXPECT_FALSE(kv.second.contractFunding) << kv.first;
+        EXPECT_FALSE(kv.second.recovery) << kv.first;
+    }
+    EXPECT_EQ(m.count("pubkey"), 0u);
+    EXPECT_EQ(m.count("multisig"), 0u);
+    EXPECT_EQ(m.count("nonstandard"), 0u);
 }

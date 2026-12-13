@@ -112,6 +112,7 @@ endif()
 # ---- Unit Tests (no external services required) ----
 set(UNIT_TESTS
     TestEnvironmentGuard.cpp
+    HistoricalCorpusTest.cpp
     BlobUnitTests.cpp
     BlobEdgeCaseTests.cpp
     ConfigUnitTests.cpp

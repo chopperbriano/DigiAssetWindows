@@ -115,6 +115,7 @@ public:
         bool ruleFailure = false;        //an asset rule failed; outputs cleared (unintentional burn)
         bool ruleCheckSkipped = false;   //rules could not be checked (out_of_range path, kept for upstream parity)
         bool assetDecodeException = false; //DigiAsset::exception while decoding the asset payload
+        std::string assetDecodeReason;     //its what(), observational only (never alters allocations)
     };
 
     //decode a transaction that is not (necessarily) on chain, from its decoded data and the

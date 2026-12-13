@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <jsonrpccpp/client.h>
 #include <jsonrpccpp/client/connectors/httpclient.h>
+#include <jsoncpp/json/reader.h>
+#include <jsoncpp/json/writer.h>
 #include <stdexcept>
 #include <string>
 
@@ -453,17 +455,43 @@ static blockinfo_t parseVerboseBlockResult(const Value& result,
 // singular "address". Read both (deduped) so the indexer works on either. This
 // lived inline in parseVerboseBlockResult; pulled out so it is unit-testable.
 void DigiByteCore::extractScriptPubKeyAddresses(const Value& scriptPubKey, std::vector<std::string>& out) {
-    for (auto addrIt = scriptPubKey["addresses"].begin();
-         addrIt != scriptPubKey["addresses"].end(); ++addrIt) {
-        out.push_back((*addrIt).asString());
-    }
-    const Value& addr = scriptPubKey["address"];
-    if (addr) {
-        std::string addrStr = addr.asString();
-        if (std::find(out.begin(), out.end(), addrStr) == out.end()) {
-            out.push_back(addrStr);
+    normalizeScriptPubKeyAddresses(scriptPubKey, out);
+}
+
+// P02-D01 (DigiScript Phase 02.1): the single address normalizer for every typed parse path
+// (verbose getblock, getrawtransaction, decoderawtransaction, gettxout).  Appends the plural
+// entries then the singular one if not already present - exactly the long-standing getblock
+// behaviour, so historical indexing is unchanged - and reports the shape so strict callers can
+// refuse anything ambiguous.  Non-object scriptPubKeys and non-string entries are MALFORMED and
+// contribute nothing.
+DigiByteCore::AddressShape DigiByteCore::normalizeScriptPubKeyAddresses(const Value& scriptPubKey, std::vector<std::string>& out) {
+    if (!scriptPubKey.isObject()) return AddressShape::MALFORMED;
+    bool hasPlural = scriptPubKey.isMember("addresses");
+    bool hasSingular = scriptPubKey.isMember("address");
+    const Value& plural = scriptPubKey["addresses"];
+    const Value& singular = scriptPubKey["address"];
+    if ((hasPlural && !plural.isArray()) || (hasSingular && !singular.isString())) return AddressShape::MALFORMED;
+    std::vector<std::string> list;
+    if (hasPlural) {
+        for (const Value& a: plural) {
+            if (!a.isString()) return AddressShape::MALFORMED;
+            list.push_back(a.asString());
         }
     }
+    AddressShape shape = AddressShape::NONE;
+    if (hasPlural && hasSingular) {
+        shape = ((list.size() == 1) && (list[0] == singular.asString())) ? AddressShape::BOTH_CONSISTENT : AddressShape::CONFLICT;
+    } else if (hasPlural) {
+        shape = AddressShape::PLURAL;
+    } else if (hasSingular) {
+        shape = AddressShape::SINGULAR;
+    }
+    for (const std::string& a: list) out.push_back(a);
+    if (hasSingular) {
+        std::string addrStr = singular.asString();
+        if (std::find(out.begin(), out.end(), addrStr) == out.end()) out.push_back(addrStr);
+    }
+    return shape;
 }
 
 // Test hook so parseVerboseBlockResult (file-static) can be exercised on a
@@ -659,6 +687,46 @@ Value DigiByteCore::sendcommand(const string& command, const Value& params) {
     return result;
 }
 
+
+/**
+ * REV-09 (DigiScript Phase 02.1): the same JSON-RPC call as sendcommand, but the response text is
+ * returned unparsed, so a strict caller can read Core's decimal amounts exactly instead of
+ * through a double.  Core errors are still turned into DigiByteException.
+ */
+std::string DigiByteCore::sendcommandRaw(const std::string& command, const Json::Value& params) {
+    Json::Value request(Json::objectValue);
+    request["jsonrpc"] = "2.0";
+    request["id"] = 1;
+    request["method"] = command;
+    request["params"] = params;
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string body = Json::writeString(writer, request);
+    std::string response;
+    {
+        std::lock_guard<std::mutex> lock(getLock());
+        if (httpClient == nullptr) throw exceptionDigiByteCoreNotConnected();
+        _runCount++;
+        try {
+            httpClient->SendRPCMessage(body, response);
+        } catch (JsonRpcException& e) {
+            //a non-2xx answer carries Core's error object in the body
+            response = e.GetMessage();
+            Json::Value parsed;
+            Json::Reader reader;
+            if (!reader.parse(response, parsed) || !parsed.isObject() || !parsed["error"].isObject()) {
+                throw DigiByteException(e.GetCode(), e.GetMessage());
+            }
+        }
+    }
+    Json::Value parsed;
+    Json::Reader reader;
+    if (!reader.parse(response, parsed) || !parsed.isObject()) throw DigiByteException(-32700, "unparsable response from DigiByte Core");
+    if (parsed.isMember("error") && !parsed["error"].isNull()) {
+        throw DigiByteException(parsed["error"]["code"].asInt(), parsed["error"]["message"].asString());
+    }
+    return response;
+}
 
 string DigiByteCore::IntegerToString(int num) {
     std::ostringstream ss;
@@ -1697,12 +1765,16 @@ getrawtransaction_t DigiByteCore::getrawtransaction(const string& txid, bool ver
             output.scriptPubKey.reqSigs = val["scriptPubKey"]["reqSigs"].asInt();
 
             output.scriptPubKey.type = val["scriptPubKey"]["type"].asString();
-            if (!val["scriptPubKey"].isMember("addresses")) {
-                //handle 8.22
-                if (val["scriptPubKey"].isMember("address")) {
-                    _walletVersion=v8;
-                    output.scriptPubKey.addresses.push_back(val["scriptPubKey"]["address"].asString());
-                } else {
+            AddressShape shape = normalizeScriptPubKeyAddresses(val["scriptPubKey"], output.scriptPubKey.addresses);
+            if (shape != AddressShape::NONE) {
+                //v7 plural, v8+ singular (P02-D01: one shared normalizer for every parse path)
+                if (shape == AddressShape::PLURAL) {
+                    _walletVersion = v7;
+                } else if (shape == AddressShape::SINGULAR) {
+                    _walletVersion = v8;
+                }
+            } else {
+                {
                     string hex=val["scriptPubKey"]["hex"].asString();
                     string type =val["scriptPubKey"]["type"].asString();
                     if (type=="pubkey") {
@@ -1767,13 +1839,6 @@ getrawtransaction_t DigiByteCore::getrawtransaction(const string& txid, bool ver
                             cerr << "Unexpected scriptPubKey.hex format: " << hex << "\n";
                         }
                     }
-                }
-            } else {
-                //handle older versions
-                _walletVersion=v7;
-                for (ValueIterator it2 = val["scriptPubKey"]["addresses"].begin();
-                     it2 != val["scriptPubKey"]["addresses"].end(); it2++) {
-                    output.scriptPubKey.addresses.push_back((*it2).asString());
                 }
             }
             ret.vout.push_back(output);
@@ -1856,10 +1921,8 @@ decoderawtransaction_t DigiByteCore::decoderawtransaction(const string& hexStrin
         output.scriptPubKey.reqSigs = val["scriptPubKey"]["reqSigs"].asInt();
 
         output.scriptPubKey.type = val["scriptPubKey"]["type"].asString();
-        for (ValueIterator it2 = val["scriptPubKey"]["addresses"].begin();
-             it2 != val["scriptPubKey"]["addresses"].end(); it2++) {
-            output.scriptPubKey.addresses.push_back((*it2).asString());
-        }
+        //P02-D01: v9.26.7 emits only the singular "address"; this loop used to read the plural only
+        normalizeScriptPubKeyAddresses(val["scriptPubKey"], output.scriptPubKey.addresses);
 
         ret.vout.push_back(output);
     }
@@ -2045,10 +2108,8 @@ utxoinfo_t DigiByteCore::gettxout(const std::string& txid, int n, bool includeme
     ret.scriptPubKey.hex = result["scriptPubKey"]["hex"].asString();
     ret.scriptPubKey.reqSigs = result["scriptPubKey"]["reqSigs"].asInt();
     ret.scriptPubKey.type = result["scriptPubKey"]["type"].asString();
-    for (ValueIterator it = result["scriptPubKey"]["addresses"].begin();
-         it != result["scriptPubKey"]["addresses"].end(); it++) {
-        ret.scriptPubKey.addresses.push_back((*it).asString());
-    }
+    //P02-D01: v9.26.7 emits only the singular "address"; this loop used to read the plural only
+    normalizeScriptPubKeyAddresses(result["scriptPubKey"], ret.scriptPubKey.addresses);
 
     ret.version = result["version"].asInt();
     ret.coinbase = result["coinbase"].asBool();

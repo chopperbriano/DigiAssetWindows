@@ -665,7 +665,10 @@ public:
     //dsidentity (the network the database is bound to).
     void dsEnsureTables();
     void dsSetCommittedAnchor(unsigned int height, const std::string& hash); //call inside the block's transaction
-    std::string dsBindIdentity(const std::string& profile, const std::string& genesis); //"" on success, else why refused
+    //"" on success, else why refused.  Records schema, a random instance id, the decoder
+    //semantics and every decoder commit that indexed into the database (Phase 02.1, REV-08).
+    std::string dsBindIdentity(const std::string& profile, const std::string& genesis,
+                               const std::string& decoderSemantics, const std::string& decoderCommit);
     const std::string& getFileName() const { return _fileName; }
     std::vector<BlockBasics> getLastBlocks(unsigned int limit, unsigned int start = std::numeric_limits<unsigned int>::max());
 
