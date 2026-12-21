@@ -605,8 +605,10 @@
       <!-- DigiDollar. Hidden until the node reports indexed figures, so a pool whose node has trackdigidollar=0 (or is
            still running the activation backfill) shows nothing rather than a row of misleading zeros. -->
       <div class="stats" id="ddStats" style="display:none">
-        <div class="stat"><div class="num" id="statDdPrice">&mdash;</div><div class="lbl" id="statDdPriceLbl">DigiDollar price (USD/DGB)</div></div>
-        <div class="stat"><div class="num" id="statDdSupply">&mdash;</div><div class="lbl">DigiDollar supply</div></div>
+        <!-- statDdPrice is the price of ONE DGB in US dollars as signed by the DigiDollar oracles (node field usdPerDGB =
+             microUSDPerDGB / 1e6, e.g. 2183 -> $0.002183), NOT the price of a DigiDollar (which aims at $1). -->
+        <div class="stat"><div class="num" id="statDdPrice">&mdash;</div><div class="lbl" id="statDdPriceLbl">DGB price in US dollars, from the DigiDollar oracles</div></div>
+        <div class="stat"><div class="num" id="statDdSupply">&mdash;</div><div class="lbl">DigiDollars in circulation</div></div>
         <div class="stat"><div class="num" id="statDdCollateral">&mdash;</div><div class="lbl">DGB collateral locked</div></div>
         <div class="stat"><div class="num" id="statDdVaults">&mdash;</div><div class="lbl">Collateral vaults</div></div>
       </div>
@@ -884,13 +886,15 @@ psp2payout=YOUR_DGB_ADDRESS</code></pre>
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (dd) {
         if (!dd || dd.error || !dd.indexed) return;
-        document.getElementById("statDdPrice").textContent = dd.hasPrice ? ("$" + Number(dd.usdPerDGB).toFixed(6)) : "—";
-        document.getElementById("statDdSupply").textContent = (dd.supply !== undefined) ? ("$" + dd.supply) : "—";
+        document.getElementById("statDdPrice").textContent = dd.hasPrice ? ("$" + Number(dd.usdPerDGB).toFixed(6) + " per DGB") : "—";
+        // supply is DigiDollars (the node's supplyCents / 100), a count of DD, so it reads "325,840.76 DD", not "$".
+        document.getElementById("statDdSupply").textContent = (dd.supply !== undefined)
+          ? (Number(dd.supply) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " DD" : "—";
         document.getElementById("statDdCollateral").textContent = (dd.collateral !== undefined) ? fmt(Math.round(Number(dd.collateral))) : "—";
         // A count of vaults, not an amount of DGB.
         document.getElementById("statDdVaults").textContent = (Number(dd.vaults) || 0).toLocaleString();
         var lbl = document.getElementById("statDdPriceLbl");
-        if (lbl && dd.oracles !== undefined) { lbl.textContent = "DigiDollar price · " + dd.oracles + " oracles"; }
+        if (lbl && dd.oracles !== undefined) { lbl.textContent = "DGB price in US dollars, from " + dd.oracles + " DigiDollar oracle" + (Number(dd.oracles) === 1 ? "" : "s"); }
         document.getElementById("ddStats").style.display = "";
       })
       .catch(function () {});
