@@ -165,6 +165,10 @@ treasury into the pool wallet** to fund payouts — the pool can only pay from i
 own local balance. The page shows the whole funnel: `Donated in` → `In treasury`
 → (you sweep) → `Paid to hosts`.
 
+The live DigiStamp pool runs this way on purpose, with its treasury on a separate
+machine. When its payouts stop, the usual cause is an empty pool wallet that needs
+topping up. See [deploy/README.md](deploy/README.md#funding-payouts-the-live-digistamp-pool).
+
 A node is **eligible for payout** only if it was verified (reachable) within the
 last 24h, has fewer than 3 consecutive verification failures, was seen in the
 last 7 days, AND holds something: it has passed storage challenges, or, on an
