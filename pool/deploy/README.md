@@ -260,6 +260,56 @@ after a reboot is the `pool-autostart.ps1` watchdog's job (above). An older
 "backup then start" logon task (`DigiStampBoot`) still works beside it, because
 `start-digistamp.ps1` skips anything already running.
 
+## Funding payouts (the live DigiStamp pool)
+
+**The pool wallet is topped up by hand, on purpose.** DigiStamp keeps its money in two
+separate wallets on two separate machines:
+
+- **Treasury** — `dgb1qgr70fsm37c8d8dulc56whqegtqjelav6yx5754` (`pooldonationaddress`).
+  DigiStamp's products send their fees here, and donations land here too. It lives
+  in a wallet on a separate machine, **not** the pool server. The pool page shows its
+  balance by reading a public explorer.
+- **Pool wallet** — `DigiAssetWindows-Wallet` on the pool server (`poolrpcwallet`).
+  Payouts to node hosts come **only** from this wallet.
+
+The wallets are kept apart for security. The pool server is open to the internet
+and keeps its wallet unlocked for automatic payouts, so it holds only a working
+budget. The rest stays in the treasury, on a machine that isn't public. Nothing moves
+DGB between the two automatically. Don't "fix" this by pointing `pooldonationaddress`
+at a pool-wallet address.
+
+**When payouts stop, check whether the pool wallet is empty before suspecting a bug.**
+It is empty when you see any of these:
+
+- In the pool window, **Spendable: 0.0000 DGB** in red.
+- In the pool log, `Cannot execute: budget is 0 ... Fund the pool wallet (sweep DGB
+  from the treasury)`.
+- In `https://pool.digistamp.co/pool/stats.json`, `available` is 0, and `paidToHosts`
+  has stopped growing.
+
+**To top it up:**
+
+1. On the pool server, get an address in the pool wallet. Read the RPC login from
+   `config.cfg`, then:
+   ```powershell
+   $c=@{}; Get-Content C:\DigiAssetWindows\config.cfg | ? {$_ -match '^\s*([^#=]+)=(.*)$'} | % { $c[$matches[1].Trim()]=$matches[2].Trim() }
+   $h=@{Authorization='Basic '+[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("$($c.rpcuser):$($c.rpcpassword)"))}
+   (Invoke-RestMethod "http://127.0.0.1:14022/wallet/DigiAssetWindows-Wallet" -Method Post -Headers $h -ContentType 'text/plain' -Body '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":["funding"]}').result
+   ```
+   (Don't name the function `R` if you wrap this in one: `R` is PowerShell's built-in
+   shortcut for `Invoke-History`.)
+2. On the treasury machine, send a budget to that address. Send a working amount,
+   not the whole treasury.
+3. After one confirmation, the pool window's **Spendable** row shows the amount, and
+   the next hourly check makes the payout.
+
+**How fast the budget is spent:** with `poolpayoutpercent=10`, each 24-hour payout
+spends 10% of whatever is in the pool wallet, so a top-up of N DGB pays about N/10 on
+the first day, then less each day. For a steady amount instead, set
+`poolpayoutpercent=0` and `poolspendperperiod=<DGB per day>` in `pool.cfg`, then
+restart the pool server. See [../README.md](../README.md) ("Two pots") and
+[../../POOL-SETUP.md](../../POOL-SETUP.md) for the general setup.
+
 ## Adapting to Linux
 
 The `Caddyfile` itself is cross-platform. On Linux, install Caddy from the
