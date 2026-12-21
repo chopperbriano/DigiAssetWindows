@@ -281,6 +281,9 @@
     .theme-word { display: none; }
     .hero { padding: 28px 20px 26px; border-radius: 16px; }
     .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    /* Two tiles side by side on a phone: a smaller figure so "259,930,188" stays on one line instead of breaking mid-number. */
+    .stat { padding: 14px 8px; }
+    .stat .num { font-size: 1.05rem; }
     .homes, .retrieve, .legend { grid-template-columns: 1fr; }
     .btn { width: 100%; }
     .actions .textlink { width: 100%; text-align: center; }
