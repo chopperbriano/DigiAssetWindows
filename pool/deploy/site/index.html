@@ -146,6 +146,10 @@
   .btn:hover { background: var(--primary-hover); color: var(--on-primary); }
   .btn.secondary { background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); }
   .btn.secondary:hover { background: var(--sunken); color: var(--ink); }
+  .card.episode { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+  .card.episode h3 { margin: 0; }
+  .card.episode p { margin: 0; }
+  .card.episode .fine { font-size: .9rem; color: var(--ink-muted); }
   .btn.small { min-height: 44px; padding: 0 16px; font-size: .95rem; }
   .textlink { font-weight: 600; }
 
@@ -191,7 +195,7 @@
   .glyph.g-files { color: var(--c-files); } .glyph.g-record { color: var(--c-record); } .glyph.g-verify { color: var(--c-verify); border-color: var(--c-verify); }
   .glyph.g-solve { color: var(--c-files); border-color: var(--c-files); }
   .step .body { flex: 1 1 auto; min-width: 0; padding-top: 2px; }
-  .step .kicker { font-size: .72rem; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-muted); font-weight: 700; }
+  .step .kicker, .card.episode .kicker { font-size: .72rem; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-muted); font-weight: 700; }
   .step h3 { margin: 2px 0 0; font-size: 1.1rem; }
   .step p { margin: 6px 0 0; color: var(--ink-muted); }
   .homes, .retrieve { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
@@ -512,6 +516,15 @@
         </li>
       </ol>
     </div>
+    <!-- Inside DigiStamp, episode 13 (owner, 2026-12-13). A link, not a player: this page frames nothing (its CSP), and
+         the episode plays on digistamp.co, click to play from youtube-nocookie.com. -->
+    <div class="card episode">
+      <div class="kicker">Inside DigiStamp &middot; Episode 13</div>
+      <h3>Preserving Our Digital History</h3>
+      <p>A short video about this pool: how independent storage operators keep DigiAsset files alive on IPFS, and how they are paid in DigiByte.</p>
+      <p class="fine">Presented by Gina Moreau, DigiStamp&rsquo;s AI-generated virtual spokesperson.</p>
+      <a class="btn secondary" href="https://digistamp.co/learn/inside-digistamp#episode-13">Watch the episode</a>
+    </div>
   </section>
 
   <section id="getback" aria-labelledby="h-getback">
@@ -710,7 +723,7 @@ psp2payout=YOUR_DGB_ADDRESS</code></pre>
                  predates the version field);
                page = a stamp baked into this file. It changes the moment the HTML is refreshed, so a page deploy can be
                  checked on its own without waiting for a binary update. Bump it whenever this file changes. -->
-        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-13.2</span></p>
+        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-14.1</span></p>
       </div>
     </div>
   </div>
