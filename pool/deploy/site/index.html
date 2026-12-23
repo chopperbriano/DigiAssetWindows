@@ -108,8 +108,10 @@
           border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; line-height: 1.5; }
 
   /* ---- the header ---- */
-  header.top { position: sticky; top: 0; z-index: 1000; background: color-mix(in srgb, var(--surface) 92%, transparent);
-               backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  /* The header in the site's own colour (DigiStamp-Platform site-header, 2026-12-23): a faint tint and a 2 px band
+     along the bottom. The pool's colour is the DigiStamp gold. */
+  header.top { position: sticky; top: 0; z-index: 1000; background: color-mix(in srgb, var(--site-soft) 90%, transparent);
+               backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-bottom: 2px solid var(--site); }
   header.top .in { max-width: 1280px; margin: 0 auto; height: 60px; padding: 0 16px; display: flex; align-items: center; gap: 12px; }
   .wordmark { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; }
   .wordmark:hover { color: var(--ink); }
@@ -286,6 +288,9 @@
   }
   /* The site links shown in the phone panel use the strip's look. */
   .sites-panel a { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: 8px; color: var(--ink-muted); text-decoration: none; }
+  /* Each site in a soft tint of its own colour, as in the DigiStamp Sites menu (2026-12-23). */
+  .sites-panel .grid a { background: color-mix(in srgb, var(--dot, var(--premium)) 12%, var(--surface)); border: 1px solid color-mix(in srgb, var(--dot, var(--premium)) 35%, transparent); color: var(--ink); }
+  .sites-panel .grid a[aria-current="page"] { border: 2px solid var(--site); }
   .sites-panel a::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dot, var(--premium)); flex: 0 0 7px; }
   .sites-panel a[aria-current="page"] { background: var(--site-soft); color: var(--site-ink); font-weight: 600; }
   @media (prefers-reduced-motion: reduce) { svg#netmap .dot { display: none; } }
