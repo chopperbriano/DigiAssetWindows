@@ -142,6 +142,7 @@ private:
     bool _pruneVoteHistory;     //if true prune "votes
     bool _storeNonAssetUTXOs;   //if false won't bother storing NonAsset UTXOS
     bool _trackDigiDollar;      //if false won't index DigiDollar balances, vaults or oracle prices
+    int _rangeOverflowRepairFrom; //config rangeoverflowrepairfrom: first block re-read by phaseRangeOverflowRepair
     bool _verifyDatabaseWrite;  //if set to false will write without checking
     bool _showAllBlockSyncTime; //if true will not collapse blocks of 100 together when behind
     bool _pipelineSync;         //if true, prefetch the next block on a bg thread during deep bulk sync
@@ -219,6 +220,7 @@ private:
     void phaseSync();  //main catch-up/tip-follow loop: fetch, process, and store each block
     void phasePrune(); //drop history older than the prune window when it's time to prune
     void phaseDigiDollarBackfill(); //rewind to DigiDollar activation and re-scan when first enabled
+    void phaseRangeOverflowRepair(); //re-read blocks decoded before the range-transfer overflow fix, once
 
     //highest oracle epoch already recorded.  Every block in an epoch republishes the same
     //commitment, so this lets the sync loop skip fetching the coinbase 39 times out of 40.

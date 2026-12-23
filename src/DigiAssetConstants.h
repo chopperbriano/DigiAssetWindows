@@ -35,6 +35,16 @@ namespace DigiAssetConstants {
     const unsigned int THAW_DAY_HEIGHT = 24490000;
 
     /**
+     * Range-transfer overflow repair (23 Dec 2026).  Before the fix in DigiByteTransaction::decodeAssetTransfer a
+     * range transfer whose total wrapped around 2^64 credited every output with units its inputs never held.  The
+     * first such transfer found is 03df06a97170dd9c19fbef88bd6737a5d480801a615dc4d0ffd4bcd1f3a49ac3 at block
+     * 24,782,708 (locked asset La6ChqjmkfymGbEGoga85Gfb3Rwh62RE14rLbr).  Every block from here up is re-read once
+     * with the fix (ChainAnalyzer::phaseRangeOverflowRepair).  If an earlier exploit is found, lower this (or set
+     * rangeoverflowrepairfrom in config.cfg) and the repair runs again from the lower height.
+     */
+    const unsigned int RANGE_OVERFLOW_REPAIR_HEIGHT = 24782700;
+
+    /**
      * DigiDollar transactions are tagged in the low 16 bits of the transaction version so the
      * node can exempt their 0 value outputs from dust checks.  The transaction type lives in
      * the high byte:  version = (type << 24) | DIGIDOLLAR_VERSION_MARKER
