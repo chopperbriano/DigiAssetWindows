@@ -288,6 +288,25 @@
   .sites-panel a::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dot, var(--premium)); flex: 0 0 7px; }
   .sites-panel a[aria-current="page"] { background: var(--site-soft); color: var(--site-ink); font-weight: 600; }
   @media (prefers-reduced-motion: reduce) { svg#netmap .dot { display: none; } }
+
+  /* ---- "Also on DigiStamp" (DigiStamp-Platform components/more-on-digistamp.tsx, 2026-12-23): each site a tile in a
+     soft tint of its own colour, with its icon. The tint is mixed from the site's dot colour, so it follows the theme. */
+  .more { margin-top: 56px; }
+  .more .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; margin-bottom: 12px; }
+  .more h2 { font-size: 1.15rem; margin: 0; font-weight: 650; }
+  .more .all { font-size: .9rem; font-weight: 600; }
+  .more ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (min-width: 640px) { .more ul { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (min-width: 1024px) { .more ul { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  .more a.tile { display: flex; align-items: flex-start; gap: 12px; height: 100%; min-height: 56px; padding: 12px 14px; border-radius: 14px;
+    color: var(--ink); text-decoration: none; background: color-mix(in srgb, var(--dot) 12%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--dot) 35%, transparent); transition: border-color .15s; }
+  .more a.tile:hover { border-color: var(--dot); }
+  .more a.tile:hover .name { text-decoration: underline; text-underline-offset: 4px; }
+  .more .icon { font-size: 1.5rem; line-height: 1; }
+  .more .name { font-weight: 650; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .more .line { display: none; font-size: .875rem; color: var(--ink-muted); margin-top: 4px; }
+  @media (min-width: 640px) { .more .line { display: block; } }
 </style>
 </head>
 <body>
@@ -640,6 +659,24 @@ psp2payout=YOUR_DGB_ADDRESS</code></pre>
         </ol>
       </details>
     </div>
+  </section>
+
+  <!-- The rest of DigiStamp, each site in its own colour (the same tiles as DigiStamp-Platform's "Also on DigiStamp"). -->
+  <section class="more" aria-labelledby="h-more">
+    <div class="head">
+      <h2 id="h-more">Also on DigiStamp</h2>
+      <a class="all textlink" href="https://digistamp.co/">See everything <span aria-hidden="true">→</span></a>
+    </div>
+    <ul>
+      <li><a class="tile" href="https://assets.digistamp.co/" style="--dot:var(--s-assets)"><span class="icon" aria-hidden="true">🖼️</span><span><span class="name">Assets</span><span class="line">Buy, sell or make digital art and collectibles.</span></span></a></li>
+      <li><a class="tile" href="https://proof.digistamp.co/" style="--dot:var(--s-proof)"><span class="icon" aria-hidden="true">🔏</span><span><span class="name">Proof</span><span class="line">Show that a file existed by a certain date, unchanged.</span></span></a></li>
+      <li><a class="tile" href="https://signal.digistamp.co/" style="--dot:var(--s-signal)"><span class="icon" aria-hidden="true">🔥</span><span><span class="name">Signal</span><span class="line">Post a message now that opens on the date you choose.</span></span></a></li>
+      <li><a class="tile" href="https://tickets.digistamp.co/" style="--dot:var(--s-tickets)"><span class="icon" aria-hidden="true">🎫</span><span><span class="name">Tickets</span><span class="line">Sell tickets to your event, or use the ticket you bought.</span></span></a></li>
+      <li><a class="tile" href="https://contracts.digistamp.co/" style="--dot:var(--s-contracts)"><span class="icon" aria-hidden="true">📜</span><span><span class="name">Contracts</span><span class="line">Sign an agreement with someone and keep proof of it.</span></span></a></li>
+      <li><a class="tile" href="https://pay.digistamp.co/" style="--dot:var(--s-pay)"><span class="icon" aria-hidden="true">💸</span><span><span class="name">Pay</span><span class="line">Get paid in DGB, straight to your own wallet.</span></span></a></li>
+      <li><a class="tile" href="https://whisper.digistamp.co/" style="--dot:var(--s-whisper)"><span class="icon" aria-hidden="true">💬</span><span><span class="name">Whisper</span><span class="line">Send private messages to other DigiByte people.</span></span></a></li>
+      <li><a class="tile" href="https://swap.digistamp.co/" style="--dot:var(--s-swap)"><span class="icon" aria-hidden="true">🔄</span><span><span class="name">Swap <span class="soon">Soon</span></span><span class="line">Swap DGB and DigiDollar from your own wallet. Not open to everyone yet.</span></span></a></li>
+    </ul>
   </section>
 </main>
 
