@@ -185,6 +185,23 @@
 
   footer{max-width:1200px;margin:0 auto;padding:20px;color:var(--tx-mute);font-size:.78rem;
          border-top:1px solid var(--border);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  /* Also on DigiStamp: each site a tile in a soft tint of its own colour (dark site colours, as on DigiStamp). */
+  .ds-more{margin-top:28px}
+  .ds-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px;margin-bottom:12px}
+  .ds-head h2{font-size:1.1rem;font-weight:650}
+  .ds-head a{color:var(--accent);font-weight:600;font-size:.9rem}
+  .ds-more ul{list-style:none;display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  @media(min-width:640px){.ds-more ul{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(min-width:1024px){.ds-more ul{grid-template-columns:repeat(4,minmax(0,1fr))}}
+  .ds-tile{display:flex;align-items:flex-start;gap:12px;height:100%;min-height:56px;padding:12px 14px;border-radius:12px;color:var(--tx);
+    background:color-mix(in srgb,var(--dot) 14%,var(--panel));border:1px solid color-mix(in srgb,var(--dot) 40%,transparent);transition:border-color .15s}
+  .ds-tile:hover{border-color:var(--dot)}
+  .ds-tile:hover .ds-name{text-decoration:underline;text-underline-offset:4px}
+  .ds-icon{font-size:1.5rem;line-height:1}
+  .ds-name{font-weight:650;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .ds-line{display:none;font-size:.85rem;color:var(--tx-dim);margin-top:4px}
+  @media(min-width:640px){.ds-line{display:block}}
+  .ds-soon{font-size:.62rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--amber)}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -348,6 +365,21 @@
           <tbody id="recentBody"><tr><td colspan="3"><span class="empty">Waiting for node…</span></td></tr></tbody>
         </table>
       </div>
+    </div>
+    <!-- Also on DigiStamp (2026-12-23): the same coloured site tiles as pool.digistamp.co and the DigiStamp sites
+         (DigiStamp-Platform components/more-on-digistamp.tsx), in the dark site colours. Plain links, opened in a new tab. -->
+    <div class="ds-more" aria-labelledby="ds-more-h">
+      <div class="ds-head"><h2 id="ds-more-h">Also on DigiStamp</h2><a href="https://digistamp.co/" target="_blank" rel="noopener">See everything →</a></div>
+      <ul>
+        <li><a class="ds-tile" href="https://assets.digistamp.co/" target="_blank" rel="noopener" style="--dot:#5aa9ff"><span class="ds-icon" aria-hidden="true">🖼️</span><span><span class="ds-name">Assets</span><span class="ds-line">Buy, sell or make digital art and collectibles.</span></span></a></li>
+        <li><a class="ds-tile" href="https://proof.digistamp.co/" target="_blank" rel="noopener" style="--dot:#2dd4bf"><span class="ds-icon" aria-hidden="true">🔏</span><span><span class="ds-name">Proof</span><span class="ds-line">Show that a file existed by a certain date, unchanged.</span></span></a></li>
+        <li><a class="ds-tile" href="https://signal.digistamp.co/" target="_blank" rel="noopener" style="--dot:#fb923c"><span class="ds-icon" aria-hidden="true">🔥</span><span><span class="ds-name">Signal</span><span class="ds-line">Post a message now that opens on the date you choose.</span></span></a></li>
+        <li><a class="ds-tile" href="https://tickets.digistamp.co/" target="_blank" rel="noopener" style="--dot:#a78bfa"><span class="ds-icon" aria-hidden="true">🎫</span><span><span class="ds-name">Tickets</span><span class="ds-line">Sell tickets to your event, or use the ticket you bought.</span></span></a></li>
+        <li><a class="ds-tile" href="https://contracts.digistamp.co/" target="_blank" rel="noopener" style="--dot:#a3a5f2"><span class="ds-icon" aria-hidden="true">📜</span><span><span class="ds-name">Contracts</span><span class="ds-line">Sign an agreement with someone and keep proof of it.</span></span></a></li>
+        <li><a class="ds-tile" href="https://pay.digistamp.co/" target="_blank" rel="noopener" style="--dot:#4ade80"><span class="ds-icon" aria-hidden="true">💸</span><span><span class="ds-name">Pay</span><span class="ds-line">Get paid in DGB, straight to your own wallet.</span></span></a></li>
+        <li><a class="ds-tile" href="https://whisper.digistamp.co/" target="_blank" rel="noopener" style="--dot:#22d3ee"><span class="ds-icon" aria-hidden="true">💬</span><span><span class="ds-name">Whisper</span><span class="ds-line">Send private messages to other DigiByte people.</span></span></a></li>
+        <li><a class="ds-tile" href="https://swap.digistamp.co/" target="_blank" rel="noopener" style="--dot:#fbbf24"><span class="ds-icon" aria-hidden="true">🔄</span><span><span class="ds-name">Swap <span class="ds-soon">Soon</span></span><span class="ds-line">Swap DGB and DigiDollar from your own wallet.</span></span></a></li>
+      </ul>
     </div>
   </section>
 

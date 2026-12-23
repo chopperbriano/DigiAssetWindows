@@ -82,8 +82,8 @@ Get-Raw 'pool/deploy/Caddyfile'             (Join-Path $deploy 'Caddyfile')
 # Every file of the site, not just the page: a page that needs a new file (an icon, the QR script) would
 # otherwise go live without it. Add a file here when site/ gains one.
 $siteFiles = @('index.html', 'favicon.svg', 'qrcode.min.js',
-               'fonts/archivo.woff2', 'fonts/geist.woff2', 'fonts/geist-mono.woff2',
-               'fonts/OFL-archivo.txt', 'fonts/OFL-geist.txt', 'fonts/OFL-geistmono.txt')
+               'fonts/space-grotesk.woff2', 'fonts/inter.woff2', 'fonts/jetbrains-mono.woff2',
+               'fonts/OFL-spacegrotesk.txt', 'fonts/OFL-inter.txt', 'fonts/OFL-jetbrainsmono.txt')
 foreach ($f in $siteFiles) { Get-Raw "pool/deploy/site/$f" (Join-Path $deploy ("site\" + ($f -replace '/', '\'))) }
 Get-Raw 'pool/deploy/backup-digistamp.ps1'  (Join-Path $deploy 'backup-digistamp.ps1')
 Get-Raw 'pool/deploy/pool-autostart.ps1'    (Join-Path $deploy 'pool-autostart.ps1')
