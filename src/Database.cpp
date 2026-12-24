@@ -1638,11 +1638,9 @@ bool Database::getBeenPrunedNonAssetUTXOHistory() {
  *  exceptionFailedUpdate
  */
 void Database::setFlagInt(const std::string& flag, int state) {
-    try {
-        if (getFlagInt(flag) == state) return; //no need to do anything
-    } catch (const exceptionFailedSelect& e) {
-        //not set yet
-    }
+    //INT_MIN + 1 stands for "not set yet": without a default a missing flag logs a database error
+    //("no more rows available") although saving a new flag is normal
+    if (getFlagInt(flag, INT_MIN + 1) == state) return; //no need to do anything
 
     //store in database
     LockedStatement setFlag{_stmtSetFlag};
