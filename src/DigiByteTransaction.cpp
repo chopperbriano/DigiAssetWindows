@@ -596,28 +596,19 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             if (asset.isAggregable()) { //only search on aggregable
                 for (DigiAsset& assetTest: _outputs[lastOutput].assets) {
                     if (assetTest.getAssetIndex() == asset.getAssetIndex()) {
-                        //already there so add the amount (unless the sum would wrap: then a separate entry below)
-                        uint64_t sum = 0;
-                        if (SafeMath::add(assetTest.getCount(), asset.getCount(), sum)) {
-                            assetTest.setCount(sum);
-                            needAdding = false;
-                        }
+                        //already there so add the amount.  Kept exactly as DigiAsset Core does it (a sum past
+                        //2^64 wraps): every node must agree, and the whole chain's issuances add up to 0.24% of
+                        //2^64 (scan of 24 Dec 2026), so no output has ever got near it.  A wrap can only lose
+                        //units, never create them.
+                        assetTest.addCount(asset.getCount());
+                        needAdding = false;
                         break;
                     }
                 }
             }
 
             //not found so add
-            if (needAdding) {
-                //Change is never more than the inputs held, but an input already carrying a wrapped count from
-                //before this fix could make the sum overflow. That must not throw out of the decoder (one bad
-                //transaction would stall every node): keep the amounts as separate entries instead.
-                try {
-                    addAssetToOutput(lastOutput, asset);
-                } catch (const DigiAsset::exceptionInvalidTransfer&) {
-                    _outputs[lastOutput].assets.emplace_back(asset);
-                }
-            }
+            if (needAdding) addAssetToOutput(lastOutput, asset);
         }
     }
 
@@ -760,12 +751,8 @@ void DigiByteTransaction::addAssetToOutput(size_t output, const DigiAsset& asset
     if (asset.isAggregable() && (!_outputs[output].assets.empty())) {
         for (DigiAsset& existingOutput: _outputs[output].assets) {
             if (existingOutput.getAssetIndex(true) == asset.getAssetIndex(true)) {
-                //several instructions to one output must not wrap its count around either (see decodeAssetTransfer)
-                uint64_t sum = 0;
-                if (!SafeMath::add(existingOutput.getCount(), asset.getCount(), sum)) {
-                    throw DigiAsset::exceptionInvalidTransfer("Output asset count overflows");
-                }
-                existingOutput.setCount(sum);
+                //as DigiAsset Core: see the change loop in decodeAssetTransfer for why a sum is not checked
+                existingOutput.addCount(asset.getCount());
                 return;
             }
         }

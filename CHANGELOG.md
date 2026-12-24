@@ -20,6 +20,31 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.160 — the same asset rules as DigiAsset Core (block 24,900,000), safer wallet commands
+
+**DigiAssetWindows and DigiAsset Core now decode every asset transaction the same way, now and from block
+24,900,000.** Every node needs this before that block (about 11 January 2027): a node without it can disagree with
+the rest about transactions the new rules treat differently.
+
+- **Asset safety rules from block 24,900,000** (`DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT`), identical to
+  DigiAsset Core's `development` (security advisory GHSA-4j46-hmc6-g4qf, merged there on 24 Dec 2026 as `355b8c8`):
+  a transfer whose instruction data is cut short is invalid (it used to skip the asset rules), and royalty arithmetic
+  can't wrap (a rate that rounds to 0 no longer makes the royalty impossible to pay). Below that block nothing
+  changes. The range-transfer rule from win.159 still applies at every height.
+- **Adding units to an output works exactly as in DigiAsset Core again.** win.159 refused, or kept as a separate
+  entry, a sum of one asset on one output that would pass 2^64; DigiAsset Core adds it as before. Every node has to
+  agree, so this version does what DigiAsset Core does. It changes no balance: a scan of the whole chain on
+  24 Dec 2026 found that every issuance ever made adds up to 0.24% of 2^64, so no output has ever been near it, and
+  that case can only lose units, never create them.
+- **Wallet commands that choose coins themselves are no longer covered by `rpcallow*=1`:** `fundrawtransaction`,
+  `walletcreatefundedpsbt`, `bumpfee`, `psbtbumpfee`, `sendall`, and `lockunspent` (which could unlock coins a
+  protected send had just locked). They could spend a coin carrying assets as plain DGB and destroy the assets.
+  A program that needs one through the node's RPC port now needs its own line, e.g. `rpcallowfundrawtransaction=1`.
+  The pool and the node's own wallet code talk to DigiByte Core directly and are not affected.
+- **A send that went through is reported as sent** even if unlocking the protected coins afterwards fails (logged as
+  a WARNING; restarting DigiByte Core frees them). Before, the caller was told it failed and might send again.
+- Same as DigiAsset Core's advisory part 2. Tests: `AssetSafetyRulesTest`, `RpcCoreAdminBlockTest`; 200 unit tests pass.
+
 ## 0.3.3-win.159 — range transfers can no longer create asset units (security fix, 24 Dec 2026)
 
 **Update every node.** Nodes that keep their history repair themselves on the first start (about a minute).
