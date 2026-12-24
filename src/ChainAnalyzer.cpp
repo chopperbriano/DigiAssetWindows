@@ -87,6 +87,7 @@ void ChainAnalyzer::resetConfig() {
     _verifyDatabaseWrite = true;
     _showAllBlockSyncTime = false;
     _trackDigiDollar = true;
+    _rangeOverflowRepairFrom = static_cast<int>(DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT);
 }
 
 /**
@@ -124,6 +125,8 @@ void ChainAnalyzer::loadConfig() {
     setPruneVoteHistory(config.getBool("prunevotehistory", true));
     setStoreNonAssetUTXO(config.getBool("storenonassetutxo", false));
     setTrackDigiDollar(config.getBool("trackdigidollar", true));
+    _rangeOverflowRepairFrom = config.getInteger("rangeoverflowrepairfrom",
+                                                 static_cast<int>(DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT));
     _verifyDatabaseWrite = config.getBool("verifydatabasewrite", true);
     _showAllBlockSyncTime = config.getBool("showallblocksynctimes", false);
     // Opt-in: overlap block fetch (RPC) with block processing (DB) during deep
@@ -323,6 +326,9 @@ void ChainAnalyzer::startupFunction() {
 
     //rewind far enough to index the DigiDollar era if we have never done it
     phaseDigiDollarBackfill();
+
+    //re-read the blocks this node decoded before the range-transfer overflow fix, once
+    phaseRangeOverflowRepair();
 }
 
 /**
@@ -417,8 +423,13 @@ void ChainAnalyzer::phaseDigiDollarBackfill() {
                             " to " + to_string(activation - 1) + " to index it - this will take a while.",
                     Log::WARNING);
 
+    //a failed clear was rolled back: stay where we are and try again on the next start, unmarked
+    if (!db->clearBlocksAboveHeight(static_cast<int>(activation) - 1)) {
+        log->addMessage("DigiDollar rewind failed and was rolled back; it will be retried on the next start.",
+                        Log::CRITICAL);
+        return;
+    }
     _height = static_cast<int>(activation) - 1;
-    db->clearBlocksAboveHeight(_height);
     _nextHash = db->getBlockHash(_height);
     _lastOracleEpoch = 0;
 
@@ -426,6 +437,81 @@ void ChainAnalyzer::phaseDigiDollarBackfill() {
     //everything above this height, so an interruption leaves the normal sync path to finish the
     //job - re-running the rewind on the next start would throw away good work.
     db->setDigiDollarSyncHeight(activation);
+}
+
+/**
+ * Range-transfer overflow repair (23 Dec 2026).  Blocks decoded before the fix in
+ * DigiByteTransaction::decodeAssetTransfer may hold asset units a wrapped range transfer created from nothing
+ * (see DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT).  On the first run after upgrading, a node that has
+ * indexed past the repair height rewinds to just below it and the normal sync path re-reads those blocks with
+ * the fix, the same way phaseDigiDollarBackfill replays the DigiDollar era.
+ *
+ * A node whose UTXO history is pruned above the repair height cannot rewind that far (the spent outputs the
+ * re-read needs are gone).  It is told so plainly, every start, and keeps running on its current records: the
+ * operator chooses a full resync (or a snapshot made with the fix).  Nothing is rewound half way.
+ *
+ * The marker records the height the repair ran from, so lowering rangeoverflowrepairfrom runs it again.
+ */
+void ChainAnalyzer::phaseRangeOverflowRepair() {
+    AppMain* main = AppMain::GetInstance();
+    Database* db = main->getDatabase();
+    Log* log = Log::GetInstance();
+
+    if (_rangeOverflowRepairFrom <= 0) return;  //rangeoverflowrepairfrom=0 turns the repair off
+    const int from = _rangeOverflowRepairFrom;
+    const int done = db->getRangeOverflowRepairFrom();
+    if ((done > 0) && (done <= from)) return;    //already re-read from this height or lower
+
+    //never indexed that far: every block above it will be decoded with the fix anyway
+    if (_height < from) {
+        db->setRangeOverflowRepairFrom(from);
+        return;
+    }
+
+    //The re-read needs everything a rewind restores: spent UTXOs (un-spent by the clear), and the vote and
+    //exchange-rate rows the transfers above the repair height were checked against.  If any of those is pruned
+    //above it, rewinding would lose data for good, so nothing is rewound.
+    int prunedTo = db->getBeenPrunedUTXOHistory();
+    string pruned;
+    if ((prunedTo >= 0) && (prunedTo >= from)) pruned = "UTXO history is pruned to " + to_string(prunedTo);
+    int votesPrunedTo = db->getBeenPrunedVoteHistory();
+    if (pruned.empty() && (votesPrunedTo >= 0) && (votesPrunedTo >= from - 1)) {
+        pruned = "vote history is pruned to " + to_string(votesPrunedTo);
+    }
+    int ratesPrunedTo = db->getBeenPrunedExchangeHistory();
+    if (pruned.empty() && (ratesPrunedTo >= 0) &&
+        (ratesPrunedTo >= from - static_cast<int>(DigiAsset::EXCHANGE_RATE_LENIENCY))) {
+        pruned = "exchange-rate history is pruned to " + to_string(ratesPrunedTo);
+    }
+    if (!pruned.empty()) {
+        log->addMessage(
+                "Asset records may include units created by the range-transfer overflow (fixed in this version) at "
+                "or above block " + to_string(from) + ", but " + pruned +
+                        ", so those blocks cannot be re-read here.  Resync from scratch (or restore a snapshot made "
+                        "with this version) to correct them.  Set rangeoverflowrepairfrom=0 to silence this.",
+                Log::CRITICAL);
+        return;
+    }
+
+    log->addMessage("Re-reading blocks from " + to_string(from) + " to " + to_string(_height) +
+                            " with the range-transfer overflow fix.  This removes asset units that were never "
+                            "really transferred and takes a while.",
+                    Log::WARNING);
+
+    //a failed clear was rolled back: stay where we are and try again on the next start, unmarked
+    if (!db->clearBlocksAboveHeight(from - 1)) {
+        log->addMessage("Range-transfer overflow repair: the rewind failed and was rolled back; it will be retried "
+                        "on the next start.",
+                        Log::CRITICAL);
+        return;
+    }
+    _height = from - 1;
+    _nextHash = db->getBlockHash(_height);
+    _lastOracleEpoch = 0;
+
+    //Marked now, as phaseDigiDollarBackfill does: the rewind has already discarded everything above, so an
+    //interruption leaves the normal sync path to finish the replay.
+    db->setRangeOverflowRepairFrom(from);
 }
 
 /**

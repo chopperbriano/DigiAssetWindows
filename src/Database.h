@@ -658,7 +658,7 @@ public:
     std::string getBlockHash(uint height);
     uint getBlockHeight();
     bool isHeightIndexed(unsigned int height); //true if the analyzer has finished processing height
-    void clearBlocksAboveHeight(uint height);
+    bool clearBlocksAboveHeight(uint height); //false if it failed and was rolled back (nothing cleared)
     std::vector<BlockBasics> getLastBlocks(unsigned int limit, unsigned int start = std::numeric_limits<unsigned int>::max());
 
     //exchange table
@@ -715,6 +715,8 @@ public:
     unsigned int getDigiDollarLastEpoch(); //highest oracle epoch recorded, 0 if none
     unsigned int getDigiDollarSyncHeight();
     void setDigiDollarSyncHeight(unsigned int height);
+    int getRangeOverflowRepairFrom();          //height the range-overflow repair last ran from, 0 if never
+    void setRangeOverflowRepairFrom(int height);
 
     //flag table
     int getBeenPrunedExchangeHistory(); //-1 = never, above=height which anything below may be pruned

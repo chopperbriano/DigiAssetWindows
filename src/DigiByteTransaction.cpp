@@ -20,6 +20,7 @@
 #include "IPFS.h"
 #include "PermanentStoragePool/PermanentStoragePoolList.h"
 #include "DigiAssetConstants.h"
+#include "SafeMath.h"
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -471,8 +472,19 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
 
             //now that index is bounds-checked, it's safe to compute the amount
             //(percent mode reads inputs[index][0]).
+            //
+            //No 64-bit wrap-around (22 Dec 2026): (output + 1) * amount used to wrap, so a range transfer of
+            //17,979,282,722,913,793 units to 1,026 outputs took (1026 x amount) mod 2^64 = 2 units from its inputs
+            //and credited every output with the full amount: units of locked assets minted from nothing. A total
+            //that does not fit in 64 bits is an invalid transfer, handled like any other (the catch below: nothing
+            //is credited and the inputs go to change). Results that never overflowed are unchanged.
+            //The percent share keeps its original formula, wrap included: a wrapped share is always smaller than
+            //the input it comes from, so it can never credit more than it takes, and changing it would rewrite
+            //how every node already recorded those transfers.
             amount = percent ? (inputs[index][0].getCount() * percentByte / 256) : fixedAmount;
-            totalAmount = range ? (uint64_t)(output + 1) * amount : amount;
+            if (!SafeMath::transferTotal(range, output, amount, totalAmount)) {
+                throw DigiAsset::exceptionInvalidTransfer("Transfer amount overflows");
+            }
 
             //get
             uint64_t leftToRemoveFromInputs = totalAmount;
@@ -564,16 +576,28 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             if (asset.isAggregable()) { //only search on aggregable
                 for (DigiAsset& assetTest: _outputs[lastOutput].assets) {
                     if (assetTest.getAssetIndex() == asset.getAssetIndex()) {
-                        //already there so add the amount
-                        assetTest.addCount(asset.getCount());
-                        needAdding = false;
+                        //already there so add the amount (unless the sum would wrap: then a separate entry below)
+                        uint64_t sum = 0;
+                        if (SafeMath::add(assetTest.getCount(), asset.getCount(), sum)) {
+                            assetTest.setCount(sum);
+                            needAdding = false;
+                        }
                         break;
                     }
                 }
             }
 
             //not found so add
-            if (needAdding) addAssetToOutput(lastOutput, asset);
+            if (needAdding) {
+                //Change is never more than the inputs held, but an input already carrying a wrapped count from
+                //before this fix could make the sum overflow. That must not throw out of the decoder (one bad
+                //transaction would stall every node): keep the amounts as separate entries instead.
+                try {
+                    addAssetToOutput(lastOutput, asset);
+                } catch (const DigiAsset::exceptionInvalidTransfer&) {
+                    _outputs[lastOutput].assets.emplace_back(asset);
+                }
+            }
         }
     }
 
@@ -716,7 +740,12 @@ void DigiByteTransaction::addAssetToOutput(size_t output, const DigiAsset& asset
     if (asset.isAggregable() && (!_outputs[output].assets.empty())) {
         for (DigiAsset& existingOutput: _outputs[output].assets) {
             if (existingOutput.getAssetIndex(true) == asset.getAssetIndex(true)) {
-                existingOutput.addCount(asset.getCount());
+                //several instructions to one output must not wrap its count around either (see decodeAssetTransfer)
+                uint64_t sum = 0;
+                if (!SafeMath::add(existingOutput.getCount(), asset.getCount(), sum)) {
+                    throw DigiAsset::exceptionInvalidTransfer("Output asset count overflows");
+                }
+                existingOutput.setCount(sum);
                 return;
             }
         }

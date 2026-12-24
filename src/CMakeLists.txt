@@ -103,6 +103,7 @@ set(HEADER_FILES
         serialize.h
         DigiAssetTypes.h
         DigiAssetConstants.h
+        SafeMath.h
         DigiDollar.h
         DigiByteDomain.h
         Config.h
