@@ -423,8 +423,13 @@ void ChainAnalyzer::phaseDigiDollarBackfill() {
                             " to " + to_string(activation - 1) + " to index it - this will take a while.",
                     Log::WARNING);
 
+    //a failed clear was rolled back: stay where we are and try again on the next start, unmarked
+    if (!db->clearBlocksAboveHeight(static_cast<int>(activation) - 1)) {
+        log->addMessage("DigiDollar rewind failed and was rolled back; it will be retried on the next start.",
+                        Log::CRITICAL);
+        return;
+    }
     _height = static_cast<int>(activation) - 1;
-    db->clearBlocksAboveHeight(_height);
     _nextHash = db->getBlockHash(_height);
     _lastOracleEpoch = 0;
 
@@ -454,20 +459,34 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
 
     if (_rangeOverflowRepairFrom <= 0) return;  //rangeoverflowrepairfrom=0 turns the repair off
     const int from = _rangeOverflowRepairFrom;
-    const int done = db->getFlagInt("rangeOverflowRepairFrom", 0);
+    const int done = db->getRangeOverflowRepairFrom();
     if ((done > 0) && (done <= from)) return;    //already re-read from this height or lower
 
     //never indexed that far: every block above it will be decoded with the fix anyway
     if (_height < from) {
-        db->setFlagInt("rangeOverflowRepairFrom", from);
+        db->setRangeOverflowRepairFrom(from);
         return;
     }
 
+    //The re-read needs everything a rewind restores: spent UTXOs (un-spent by the clear), and the vote and
+    //exchange-rate rows the transfers above the repair height were checked against.  If any of those is pruned
+    //above it, rewinding would lose data for good, so nothing is rewound.
     int prunedTo = db->getBeenPrunedUTXOHistory();
-    if ((prunedTo >= 0) && (prunedTo >= from)) {
+    string pruned;
+    if ((prunedTo >= 0) && (prunedTo >= from)) pruned = "UTXO history is pruned to " + to_string(prunedTo);
+    int votesPrunedTo = db->getBeenPrunedVoteHistory();
+    if (pruned.empty() && (votesPrunedTo >= 0) && (votesPrunedTo >= from - 1)) {
+        pruned = "vote history is pruned to " + to_string(votesPrunedTo);
+    }
+    int ratesPrunedTo = db->getBeenPrunedExchangeHistory();
+    if (pruned.empty() && (ratesPrunedTo >= 0) &&
+        (ratesPrunedTo >= from - static_cast<int>(DigiAsset::EXCHANGE_RATE_LENIENCY))) {
+        pruned = "exchange-rate history is pruned to " + to_string(ratesPrunedTo);
+    }
+    if (!pruned.empty()) {
         log->addMessage(
                 "Asset records may include units created by the range-transfer overflow (fixed in this version) at "
-                "or above block " + to_string(from) + ", but UTXO history is pruned to " + to_string(prunedTo) +
+                "or above block " + to_string(from) + ", but " + pruned +
                         ", so those blocks cannot be re-read here.  Resync from scratch (or restore a snapshot made "
                         "with this version) to correct them.  Set rangeoverflowrepairfrom=0 to silence this.",
                 Log::CRITICAL);
@@ -479,14 +498,20 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
                             "really transferred and takes a while.",
                     Log::WARNING);
 
+    //a failed clear was rolled back: stay where we are and try again on the next start, unmarked
+    if (!db->clearBlocksAboveHeight(from - 1)) {
+        log->addMessage("Range-transfer overflow repair: the rewind failed and was rolled back; it will be retried "
+                        "on the next start.",
+                        Log::CRITICAL);
+        return;
+    }
     _height = from - 1;
-    db->clearBlocksAboveHeight(_height);
     _nextHash = db->getBlockHash(_height);
     _lastOracleEpoch = 0;
 
     //Marked now, as phaseDigiDollarBackfill does: the rewind has already discarded everything above, so an
     //interruption leaves the normal sync path to finish the replay.
-    db->setFlagInt("rangeOverflowRepairFrom", from);
+    db->setRangeOverflowRepairFrom(from);
 }
 
 /**

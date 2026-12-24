@@ -27,23 +27,26 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   On mainnet a range transfer of 17,979,282,722,913,793 units to 1,026 outputs took (1026 × amount) mod 2^64 = **2**
   units and credited each of the 1,026 outputs with 17,979,282,722,913,793: units of *locked* assets created from
   nothing (`La6ChqjmkfymGbEGoga85Gfb3Rwh62RE14rLbr`, `La5hRP2jBxTyjTSj1FBVWKwGS6VH5JWR22tGDb`,
-  `La3cy4DFrf4q6WiPrDRU4zpj6YWTjy1hiuLtSt`; first found in
-  `03df06a97170dd9c19fbef88bd6737a5d480801a615dc4d0ffd4bcd1f3a49ac3`, block 24,782,708). Hundreds of addresses
+  `La3cy4DFrf4q6WiPrDRU4zpj6YWTjy1hiuLtSt`; four such
+  transactions, the first `3b57f6bd430be307a6ceec5f20b4ea23ab5ef7e7f657c232a35b63c674372214` at block 24,782,330;
+  a scan of the whole chain found none earlier). Hundreds of addresses
   now show those counts. Found by DigiStamp's daily audit when imports of these units reached its marketplace.
 - **The fix.** New `src/SafeMath.h`. A transfer total that does not fit in 64 bits is an invalid transfer and is
-  handled like every other invalid transfer (nothing credited, the inputs go to change). The percent-mode share is
-  computed without its intermediate product overflowing (same result wherever the old one did not overflow), and
-  adding several instructions' units to one output, or change, cannot wrap either (change never throws out of the
-  decoder). Every transfer that never overflowed decodes exactly as before.
+  handled like every other invalid transfer (nothing credited, the inputs go to change). Adding several
+  instructions' units to one output, or change, cannot wrap either (change never throws out of the decoder). The
+  percent-mode share keeps its original formula: a wrapped share is always smaller than its input, so it cannot
+  create units, and changing it would rewrite history every node already agrees on. Every transfer that never
+  overflowed decodes exactly as before.
 - **Repairing a node's records.** On the first start after upgrading, `ChainAnalyzer::phaseRangeOverflowRepair`
-  rewinds to just below `DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT` (24,782,700) and re-reads those blocks
+  rewinds to just below `DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT` (24,782,330) and re-reads those blocks
   with the fix, once (marker `rangeOverflowRepairFrom`; `rangeoverflowrepairfrom=<height>` in config.cfg moves it
-  lower and runs it again, `0` turns it off). **A node whose UTXO history is pruned above that height (the default
-  `pruneage`) cannot rewind that far**: it logs a CRITICAL message every start and keeps running; correct it with a
-  full resync, or by restoring a snapshot made with this version.
+  lower and runs it again, `0` turns it off). **A node whose UTXO, vote or exchange-rate history is pruned above that
+  height (the default `pruneage`) cannot rewind that far**: it logs a CRITICAL message every start and keeps running;
+  correct it with a full resync, or by restoring a snapshot made with this version. A rewind that fails is rolled
+  back and retried on the next start instead of being marked done (the DigiDollar backfill had the same gap).
 - **Tests.** `tests/RangeTransferOverflowTest.cpp` (Unit_Tests_run, needs nothing running): the on-chain amount
   bytes `ff e0 0f f8 03 fe 01` decode to 17,979,282,722,913,793; the old arithmetic wrapped to 2; those totals are
-  now refused; ordinary totals and every percent share are unchanged.
+  now refused; ordinary totals are unchanged.
 - **Upstream.** The same code is in DigiAsset Core (mctrivia). To be reported privately before anything is public.
 
 ## Unreleased — pool watchdog starts the whole stack (pool-autostart 1.1.0, stop-node 1.6.0)

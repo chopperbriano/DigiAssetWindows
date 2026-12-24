@@ -1825,10 +1825,9 @@ bool Database::isHeightIndexed(unsigned int height) {
 /**
  * Clears all blocks above a specific height.
  * Used when rolling back data
- * Possible Errors:
- *  exceptionFailedDelete
+ * @return true if cleared; false if a statement failed and everything was rolled back
  */
-void Database::clearBlocksAboveHeight(uint height) {
+bool Database::clearBlocksAboveHeight(uint height) {
     int rc;
     char* zErrMsg = nullptr;
     string lineEnd = to_string(height) + ";";
@@ -1874,6 +1873,7 @@ void Database::clearBlocksAboveHeight(uint height) {
     }
     if (ownTx) sqlite3_exec(_db, failed ? "ROLLBACK" : "COMMIT", nullptr, nullptr, nullptr);
     if (ownTx) txGateLeave();
+    return !failed;
 }
 
 /**
@@ -3065,6 +3065,14 @@ unsigned int Database::getDigiDollarSyncHeight() {
 
 void Database::setDigiDollarSyncHeight(unsigned int height) {
     setFlagInt("ddSyncHeight", static_cast<int>(height));
+}
+
+int Database::getRangeOverflowRepairFrom() {
+    return getFlagInt("rangeOverflowRepairFrom", 0);
+}
+
+void Database::setRangeOverflowRepairFrom(int height) {
+    setFlagInt("rangeOverflowRepairFrom", height);
 }
 
 /*

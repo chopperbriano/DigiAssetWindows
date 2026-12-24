@@ -32,15 +32,6 @@ namespace SafeMath {
     }
 
     /**
-     * floor(count * numerator / 256) without the intermediate product overflowing (the percent-mode share of a
-     * transfer; numerator is 1..256). Exactly equal to the plain formula whenever that one does not overflow:
-     * count = 256q + r, so count*n/256 = q*n + r*n/256.
-     */
-    inline uint64_t shareOf256(uint64_t count, uint32_t numerator) {
-        return (count / 256) * numerator + ((count % 256) * numerator) / 256;
-    }
-
-    /**
      * The units a transfer instruction takes from its inputs: amount for a single output, (lastOutput + 1) * amount
      * for a range (outputs 0..lastOutput each receive amount). False if that total does not fit in 64 bits: the
      * instruction is then invalid, never wrapped.

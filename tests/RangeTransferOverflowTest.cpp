@@ -4,7 +4,7 @@
 // transfer and credited each output with amount. In 64-bit arithmetic that product wrapped: on mainnet a range
 // transfer of 17,979,282,722,913,793 units to 1,026 outputs took 2 units and credited 1,026 outputs with
 // 17,979,282,722,913,793 each, creating units of locked assets from nothing (La6Chqjmkfym..., La5hRP2j...,
-// La3cy4DF...; first seen in 03df06a97170dd9c19fbef88bd6737a5d480801a615dc4d0ffd4bcd1f3a49ac3, block 24,782,708).
+// La3cy4DF...; first seen in 3b57f6bd430be307a6ceec5f20b4ea23ab5ef7e7f657c232a35b63c674372214, block 24,782,330).
 // The decoder now uses SafeMath and treats a total that does not fit as an invalid transfer.
 // Needs nothing running.
 
@@ -71,15 +71,3 @@ TEST(RangeTransferOverflow, MultiplyAndAddReportOverflow) {
     EXPECT_EQ(out, 9u);
 }
 
-// Percent mode: the same result as count * n / 256 wherever that did not overflow, and no wrap where it did.
-TEST(RangeTransferOverflow, PercentShareMatchesTheOldFormulaAndNeverWraps) {
-    const std::vector<uint64_t> counts = {0, 1, 2, 255, 256, 257, 1000, 123456789, 72057594037927935ULL};
-    for (uint64_t c: counts) {
-        for (uint32_t n = 1; n <= 256; n++) {
-            ASSERT_EQ(SafeMath::shareOf256(c, n), c * n / 256) << "count " << c << " numerator " << n;
-        }
-    }
-    EXPECT_EQ(SafeMath::shareOf256(MAX, 256), MAX);
-    EXPECT_EQ(SafeMath::shareOf256(MAX, 128), MAX / 2);
-    EXPECT_EQ(SafeMath::shareOf256(EXPLOIT_AMOUNT * 100, 1), EXPLOIT_AMOUNT * 100 / 256);
-}

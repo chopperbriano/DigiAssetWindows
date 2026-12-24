@@ -478,7 +478,10 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             //and credited every output with the full amount: units of locked assets minted from nothing. A total
             //that does not fit in 64 bits is an invalid transfer, handled like any other (the catch below: nothing
             //is credited and the inputs go to change). Results that never overflowed are unchanged.
-            amount = percent ? SafeMath::shareOf256(inputs[index][0].getCount(), percentByte) : fixedAmount;
+            //The percent share keeps its original formula, wrap included: a wrapped share is always smaller than
+            //the input it comes from, so it can never credit more than it takes, and changing it would rewrite
+            //how every node already recorded those transfers.
+            amount = percent ? (inputs[index][0].getCount() * percentByte / 256) : fixedAmount;
             if (!SafeMath::transferTotal(range, output, amount, totalAmount)) {
                 throw DigiAsset::exceptionInvalidTransfer("Transfer amount overflows");
             }
