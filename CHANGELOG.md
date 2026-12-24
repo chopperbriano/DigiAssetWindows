@@ -20,7 +20,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## 0.3.3-win.162 — the node keeps the maintenance script current itself
+## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
 
 - **Nodes stuck on an old maintenance script get unstuck automatically.** setup 2.39.0 to 2.47.0 (installed before
   win.157) assigned `$tmp = Join-Path $Tmp ...`; PowerShell names ignore case, so that overwrote the temp-folder
@@ -40,6 +40,15 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   never leave the node trusting a different key than the scripts.
 - **The "Asset fix" dashboard row no longer wraps.** The NEEDS RESYNC sentence was wider than the console and
   overwrote the next row; the dashboard shows a short text now (the web console and status.json keep the full one).
+- **setup 2.51.1:** the "Repair asset records by itself?" question is asked with the other install questions,
+  before any download (in 2.51.0 it came near the end, although the installer promises nothing interrupts after the
+  first questions). The comments in `example.cfg` and in the `config.cfg` setup writes no longer claim `rpcallow*=1`
+  allows everything: since win.160 the coin-picking wallet commands, like Core's key and node-control commands,
+  each need their own `rpcallow<method>=1` line.
+- **Docs brought up to date:** the front page, node and pool setup guides, cheat sheet, contributing and release
+  notes, snapshot and pool READMEs and the architecture notes (the new install question, the Asset fix and
+  Maintenance dashboard rows, `rangeOverflowFix` in status.json, `rangeoverflowrepairfrom`, every node on win.160+
+  before block 24,900,000, upstream now maintained by chopperbriano and RenzoDD, and a number of stale facts).
 - Tests: `ScriptSelfUpdateTest` (a real release's signature is accepted and a tampered one refused, versions compare
   as numbers, checksum lines), `RangeOverflowStatus.DashboardTextFitsTheRow`.
 
