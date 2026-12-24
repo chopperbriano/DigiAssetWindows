@@ -70,6 +70,15 @@ public:
     static const int REWINDING = 3;
     static const int BUSY = 4;
 
+    //What phaseRangeOverflowRepair found on this start (shown by the dashboard, the web console and
+    ///api/status.json - see RangeOverflowStatus.h; the maintenance task restores a snapshot on NEEDS_RESYNC)
+    static const int RANGE_REPAIR_UNKNOWN = 0;      //not checked yet (still starting)
+    static const int RANGE_REPAIR_DONE = 1;         //re-read (or never indexed past the height on old code)
+    static const int RANGE_REPAIR_NEEDS_RESYNC = 2; //pruned above the repair height: cannot re-read here
+    static const int RANGE_REPAIR_OFF = 3;          //rangeoverflowrepairfrom=0
+    static const int RANGE_REPAIR_RETRYING = 4;     //the rewind failed and was rolled back; retried next start
+    int getRangeOverflowRepairState() const { return _rangeRepairState.load(); }
+
     //get state
     int getSync() const;
     unsigned int getSyncHeight() const;
@@ -131,6 +140,7 @@ private:
 
     //state(for defaults see resetConfig() )
     std::atomic<int> _state{STOPPED}; // atomic: written by the analyzer thread AND the RPC/stats path
+    std::atomic<int> _rangeRepairState{RANGE_REPAIR_UNKNOWN}; //read by the dashboard and web threads
     int _height;
     std::string _nextHash;
 

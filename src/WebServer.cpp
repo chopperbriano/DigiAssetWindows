@@ -20,6 +20,7 @@
 #include "Log.h"
 #include "utils.h"  // toDecimalString for the display-only amount fields
 #include "NodeStats.h"
+#include "RangeOverflowStatus.h"
 #include "Version.h"
 #include <jsoncpp/json/value.h>
 #include <jsoncpp/json/writer.h>
@@ -366,6 +367,9 @@ std::string WebServer::statusJson() {
     }
     assets["recent"] = recent;
     root["assets"] = assets;
+
+    // ---- Range-transfer overflow repair (win.159): state + the exploited assets' totals ----
+    root["rangeOverflowFix"] = RangeOverflowStatus::toJson();
 
     // ---- IPFS / bitswap + coverage (cached in NodeStats by the dashboard) --
     auto snap = NodeStats::instance().snapshot();

@@ -72,7 +72,12 @@ more than its input holds, so it was already invalid and created nothing.)
    - `Re-reading blocks from 24782330 to …` means your node is repairing itself. Wait for "Fully Synced". On the
      snapshot node this took 31 seconds.
    - A CRITICAL message that mentions a resync means your node is pruned. Resync it from scratch, or restore a
-     snapshot made with win.159 or later.
+     snapshot made with win.159 or later. **From win.161 the maintenance task does this by itself** (unless you
+     answered No at install): it replaces `chain.db` from the published snapshot and keeps the old one as
+     `chain.db.pre-resync`.
+3. From win.161 the node shows the result itself: the dashboard's **Asset fix** line, the web console's
+   "Asset fix: range-transfer overflow" card (with the four assets' totals), and `rangeOverflowFix` in
+   `/api/status.json`. "repaired" means its records are correct; "NEEDS RESYNC" means they still hold the fake units.
 
 **If you run a site, wallet or marketplace that reads asset balances**
 - Until your node runs win.159 and has repaired (or resynced), it still shows the fake units. Suspend the four

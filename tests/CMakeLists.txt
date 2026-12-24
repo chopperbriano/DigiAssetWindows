@@ -140,7 +140,9 @@ set(UNIT_TESTS
     # Core key/file/node-control commands are not covered by rpcallow*.
     RpcCoreAdminBlockTest.cpp
     # Asset transfer safety rules (ASSET_SAFETY_RULES_HEIGHT), below and above the height.
-    AssetSafetyRulesTest.cpp)
+    AssetSafetyRulesTest.cpp
+    # The range-overflow repair status shown by the dashboard, web console and status.json.
+    RangeOverflowStatusTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)

@@ -457,14 +457,21 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
     Database* db = main->getDatabase();
     Log* log = Log::GetInstance();
 
-    if (_rangeOverflowRepairFrom <= 0) return;  //rangeoverflowrepairfrom=0 turns the repair off
+    if (_rangeOverflowRepairFrom <= 0) { //rangeoverflowrepairfrom=0 turns the repair off
+        _rangeRepairState = RANGE_REPAIR_OFF;
+        return;
+    }
     const int from = _rangeOverflowRepairFrom;
     const int done = db->getRangeOverflowRepairFrom();
-    if ((done > 0) && (done <= from)) return;    //already re-read from this height or lower
+    if ((done > 0) && (done <= from)) { //already re-read from this height or lower
+        _rangeRepairState = RANGE_REPAIR_DONE;
+        return;
+    }
 
     //never indexed that far: every block above it will be decoded with the fix anyway
     if (_height < from) {
         db->setRangeOverflowRepairFrom(from);
+        _rangeRepairState = RANGE_REPAIR_DONE;
         return;
     }
 
@@ -490,6 +497,7 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
                         ", so those blocks cannot be re-read here.  Resync from scratch (or restore a snapshot made "
                         "with this version) to correct them.  Set rangeoverflowrepairfrom=0 to silence this.",
                 Log::CRITICAL);
+        _rangeRepairState = RANGE_REPAIR_NEEDS_RESYNC;
         return;
     }
 
@@ -503,6 +511,7 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
         log->addMessage("Range-transfer overflow repair: the rewind failed and was rolled back; it will be retried "
                         "on the next start.",
                         Log::CRITICAL);
+        _rangeRepairState = RANGE_REPAIR_RETRYING;
         return;
     }
     _height = from - 1;
@@ -512,6 +521,7 @@ void ChainAnalyzer::phaseRangeOverflowRepair() {
     //Marked now, as phaseDigiDollarBackfill does: the rewind has already discarded everything above, so an
     //interruption leaves the normal sync path to finish the replay.
     db->setRangeOverflowRepairFrom(from);
+    _rangeRepairState = RANGE_REPAIR_DONE; //the normal sync path now re-reads the blocks above
 }
 
 /**
