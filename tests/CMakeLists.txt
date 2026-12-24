@@ -138,7 +138,9 @@ set(UNIT_TESTS
     # Range transfers must not wrap their total around 2^64 (23 Dec 2026; needs nothing running).
     RangeTransferOverflowTest.cpp
     # Core key/file/node-control commands are not covered by rpcallow*.
-    RpcCoreAdminBlockTest.cpp)
+    RpcCoreAdminBlockTest.cpp
+    # Asset transfer safety rules (ASSET_SAFETY_RULES_HEIGHT), below and above the height.
+    AssetSafetyRulesTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)

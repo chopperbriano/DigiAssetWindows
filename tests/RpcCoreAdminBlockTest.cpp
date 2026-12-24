@@ -18,6 +18,14 @@ TEST(RpcCoreAdminBlock, NodeControlCommandsAreBlocked) {
     }
 }
 
+//They choose coins themselves, so they could spend asset coins as plain DGB.
+TEST(RpcCoreAdminBlock, CoinPickingWalletCommandsAreBlocked) {
+    for (const char* m: {"fundrawtransaction", "walletcreatefundedpsbt", "bumpfee", "psbtbumpfee", "sendall",
+                         "lockunspent"}) {
+        EXPECT_TRUE(RPC::Server::isCoreAdminMethod(m)) << m;
+    }
+}
+
 TEST(RpcCoreAdminBlock, EverydayCommandsAreNotBlocked) {
     for (const char* m: {"getblockcount", "getblock", "getrawtransaction", "listunspent", "getbalance",
                          "getnewaddress", "sendtoaddress", "send", "sendmany", "validateaddress"}) {

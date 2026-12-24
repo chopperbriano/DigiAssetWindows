@@ -23,6 +23,7 @@
 #include "SafeMath.h"
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <iostream>
 
 using namespace std;
@@ -440,20 +441,50 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
         inputs.emplace_back(vin.assets); //copy the assets
     }
 
+    //An invalid instruction undoes every instruction before it: nothing reaches the outputs and
+    //all the input assets fall through to change below, where the asset rules are checked.
+    auto abandonInstructions = [&]() {
+        //remove any assets that where already applied
+        for (AssetUTXO& vout: _outputs) {
+            vout.assets.clear();
+        }
+
+        //reset inputs
+        inputs.clear();
+        for (const AssetUTXO& vin: inputAssets) {
+            if (vin.assets.empty()) continue;
+            inputs.emplace_back(vin.assets); //copy the assets
+        }
+    };
+    const bool safetyRules = (_height >= DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT);
+
     //read transfer instructions
     size_t footerBitCount = (type == DIGIASSET_ISSUANCE) ? 8 : 0;
     while (dataStream.getNumberOfBitLeft() > footerBitCount) {
         //read the instruction
-        bool skip = dataStream.getBits(1);
-        bool range = dataStream.getBits(1);
-        bool percent = dataStream.getBits(1);
-        uint16_t output = range ? dataStream.getBits(13) : dataStream.getBits(5);
-        // Read the amount bits now (to keep the bitstream aligned) but DEFER the
-        // percent-mode inputs[index][0] dereference until after the index bounds
-        // check inside the try below - a bare operator[] OOB is UB and is NOT
-        // caught by the catch at the bottom of this loop. (audit MUST-FIX #1)
-        uint32_t percentByte = percent ? (dataStream.getBits(8) + 1) : 0; //0xff=100%, 0x00=0.39%
-        uint64_t fixedAmount = percent ? 0 : dataStream.getFixedPrecision();
+        bool skip, range, percent;
+        uint16_t output;
+        uint32_t percentByte;
+        uint64_t fixedAmount;
+        try {
+            skip = dataStream.getBits(1);
+            range = dataStream.getBits(1);
+            percent = dataStream.getBits(1);
+            output = range ? dataStream.getBits(13) : dataStream.getBits(5);
+            // Read the amount bits now (to keep the bitstream aligned) but DEFER the
+            // percent-mode inputs[index][0] dereference until after the index bounds
+            // check inside the try below - a bare operator[] OOB is UB and is NOT
+            // caught by the catch at the bottom of this loop. (audit MUST-FIX #1)
+            percentByte = percent ? (dataStream.getBits(8) + 1) : 0; //0xff=100%, 0x00=0.39%
+            fixedAmount = percent ? 0 : dataStream.getFixedPrecision();
+        } catch (const out_of_range&) {
+            //Before the safety rules this escaped to decodeAssetTX, which returned with the
+            //earlier instructions' assets still on the outputs and no asset rule checked: one
+            //valid instruction followed by a stray byte moved a royalty/KYC/signer asset freely.
+            if (!safetyRules) throw;
+            abandonInstructions();
+            break;
+        }
         uint64_t amount = 0;
         uint64_t totalAmount = 0;
 
@@ -546,18 +577,7 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
                 allowSkip = true;
             }
         } catch (const std::exception& e) {
-            //remove any assets that where already applied
-            for (AssetUTXO& vout: _outputs) {
-                vout.assets.clear();
-            }
-
-            //reset inputs
-            inputs.clear();
-            for (const AssetUTXO& vin: inputAssets) {
-                if (vin.assets.empty()) continue;
-                inputs.emplace_back(vin.assets); //copy the assets
-            }
-
+            abandonInstructions();
             break; //breaks the while (dataStream.getNumberOfBitLeft() > footerBitCount) loop
         }
     }
@@ -576,28 +596,19 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             if (asset.isAggregable()) { //only search on aggregable
                 for (DigiAsset& assetTest: _outputs[lastOutput].assets) {
                     if (assetTest.getAssetIndex() == asset.getAssetIndex()) {
-                        //already there so add the amount (unless the sum would wrap: then a separate entry below)
-                        uint64_t sum = 0;
-                        if (SafeMath::add(assetTest.getCount(), asset.getCount(), sum)) {
-                            assetTest.setCount(sum);
-                            needAdding = false;
-                        }
+                        //already there so add the amount.  Kept exactly as DigiAsset Core does it (a sum past
+                        //2^64 wraps): every node must agree, and the whole chain's issuances add up to 0.24% of
+                        //2^64 (scan of 24 Dec 2026), so no output has ever got near it.  A wrap can only lose
+                        //units, never create them.
+                        assetTest.addCount(asset.getCount());
+                        needAdding = false;
                         break;
                     }
                 }
             }
 
             //not found so add
-            if (needAdding) {
-                //Change is never more than the inputs held, but an input already carrying a wrapped count from
-                //before this fix could make the sum overflow. That must not throw out of the decoder (one bad
-                //transaction would stall every node): keep the amounts as separate entries instead.
-                try {
-                    addAssetToOutput(lastOutput, asset);
-                } catch (const DigiAsset::exceptionInvalidTransfer&) {
-                    _outputs[lastOutput].assets.emplace_back(asset);
-                }
-            }
+            if (needAdding) addAssetToOutput(lastOutput, asset);
         }
     }
 
@@ -740,12 +751,8 @@ void DigiByteTransaction::addAssetToOutput(size_t output, const DigiAsset& asset
     if (asset.isAggregable() && (!_outputs[output].assets.empty())) {
         for (DigiAsset& existingOutput: _outputs[output].assets) {
             if (existingOutput.getAssetIndex(true) == asset.getAssetIndex(true)) {
-                //several instructions to one output must not wrap its count around either (see decodeAssetTransfer)
-                uint64_t sum = 0;
-                if (!SafeMath::add(existingOutput.getCount(), asset.getCount(), sum)) {
-                    throw DigiAsset::exceptionInvalidTransfer("Output asset count overflows");
-                }
-                existingOutput.setCount(sum);
+                //as DigiAsset Core: see the change loop in decodeAssetTransfer for why a sum is not checked
+                existingOutput.addCount(asset.getCount());
                 return;
             }
         }

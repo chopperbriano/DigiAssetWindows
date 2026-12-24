@@ -45,7 +45,9 @@ more than its input holds, so it was already invalid and created nothing.)
 
 - **The rule.** `src/SafeMath.h` checks the multiplication. A range transfer whose total does not fit in 64 bits is
   an invalid transfer: nothing is credited to the outputs and the units stay with the sender, as for every other
-  invalid transfer. Adding several instructions' units to one output, or to change, can no longer wrap either.
+  invalid transfer. (win.159 also refused a sum of one asset on one output past 2^64; win.160 adds it exactly
+  as DigiAsset Core does, so every node agrees. No output has ever been near that: all issuances on the chain add
+  up to 0.24% of 2^64.)
 - **Every height.** The rule applies to all blocks, not from a future block, because only the old, wrong reading
   ever gave these outputs any units. A transfer that never overflowed reads exactly as before, so nothing else
   in history changes. Our before/after measurement of all 5,979 assets confirms it.
