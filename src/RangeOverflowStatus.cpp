@@ -104,6 +104,21 @@ namespace RangeOverflowStatus {
         }
     }
 
+    std::string stateShortText(int state) {
+        switch (state) {
+            case ChainAnalyzer::RANGE_REPAIR_DONE:
+                return "repaired";
+            case ChainAnalyzer::RANGE_REPAIR_NEEDS_RESYNC:
+                return "NEEDS RESYNC - restore the snapshot";
+            case ChainAnalyzer::RANGE_REPAIR_OFF:
+                return "repair turned off";
+            case ChainAnalyzer::RANGE_REPAIR_RETRYING:
+                return "rewind failed - retried next start";
+            default:
+                return "checking...";
+        }
+    }
+
     Json::Value toJson() {
         Json::Value root;
         int current = state();

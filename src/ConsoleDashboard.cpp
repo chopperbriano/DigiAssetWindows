@@ -1023,7 +1023,8 @@ void ConsoleDashboard::render() {
                             (repairState == ChainAnalyzer::RANGE_REPAIR_NEEDS_RESYNC) ? FG_RED :
                             (repairState == ChainAnalyzer::RANGE_REPAIR_UNKNOWN)      ? DIM : FG_YELLOW;
         std::string lp = std::string("Asset fix:") + std::string(COL1_LABEL_W - 10, ' ');
-        out << ERASE_LINE << "  " << lp << color << RangeOverflowStatus::stateText(repairState)
+        //the short text: a row wider than the console wraps and overwrites the row below
+        out << ERASE_LINE << "  " << lp << color << RangeOverflowStatus::stateShortText(repairState)
             << RESET << DIM << " (range-transfer overflow)" << RESET << "\n";
         totalRows++;
     }

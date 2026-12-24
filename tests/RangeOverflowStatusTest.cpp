@@ -28,6 +28,14 @@ TEST(RangeOverflowStatus, StateNamesAreStable) {
     EXPECT_STREQ(RangeOverflowStatus::stateName(ChainAnalyzer::RANGE_REPAIR_UNKNOWN), "unknown");
 }
 
+//The dashboard row is "  Asset fix:      <text> (range-transfer overflow)": wider than the console, it wraps
+//and overwrites the row below (seen on a pruned node running win.161).
+TEST(RangeOverflowStatus, DashboardTextFitsTheRow) {
+    for (int state = ChainAnalyzer::RANGE_REPAIR_UNKNOWN; state <= ChainAnalyzer::RANGE_REPAIR_RETRYING; state++) {
+        EXPECT_LE(RangeOverflowStatus::stateShortText(state).size(), 40u) << state;
+    }
+}
+
 TEST(RangeOverflowStatus, ExploitedAssetsAreTheFour) {
     EXPECT_STREQ(RangeOverflowStatus::EXPLOITED_ASSETS[0], "La6ChqjmkfymGbEGoga85Gfb3Rwh62RE14rLbr");
     EXPECT_STREQ(RangeOverflowStatus::EXPLOITED_ASSETS[3], "La5sxpCsyJx6CiJfq4F3ioGZDtSMHNF4BofNQN");
