@@ -20,6 +20,24 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.161 — every node shows whether its asset records are repaired; pruned nodes repair themselves (setup 2.51.0)
+
+- **The node shows its range-transfer overflow repair status** (win.159): a new **Asset fix** line on the console
+  dashboard ("repaired" in green, "NEEDS RESYNC" in red), an "Asset fix" card in the web console with the four
+  exploited assets' current totals and holders, and `rangeOverflowFix` in `/api/status.json`
+  (`state`: `repaired` / `needsResync` / `retrying` / `off` / `unknown`). `ChainAnalyzer` records the state when
+  the repair step runs; `src/RangeOverflowStatus.cpp` serves all three, so they can't disagree. Totals are counted
+  exactly even past 2^64 (an unrepaired node holds more than that), recounted at most every 5 minutes.
+- **Maintenance restores the asset records of a pruned node by itself** (setup 2.51.0,
+  `Repair-AssetRecordsFromSnapshot`). When `/api/status.json` says `needsResync`, it pauses the supervisor, stops
+  the node, moves `chain.db` aside as `chain.db.pre-resync`, and restores `chain.db` from the published snapshot
+  (checksum-verified, same code as a fresh install's fast-sync). The DigiByte wallet and blockchain are not touched.
+  A failed download puts the old `chain.db` back and tries again next run. Each snapshot is restored at most once:
+  if the node still needs a resync afterwards, it waits for a newer snapshot instead of looping.
+- **Asked on screen at install:** "Repair asset records by itself? (Y/n)". `-NoAutoResync` pre-answers No.
+  Existing installs, which never saw the question, have it on.
+- Tests: `RangeOverflowStatusTest` (exact totals past 2^64, the state names maintenance relies on).
+
 ## 0.3.3-win.160 — the same asset rules as DigiAsset Core (block 24,900,000), safer wallet commands
 
 **DigiAssetWindows and DigiAsset Core now decode every asset transaction the same way, now and from block

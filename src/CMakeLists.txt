@@ -104,6 +104,7 @@ set(HEADER_FILES
         DigiAssetTypes.h
         DigiAssetConstants.h
         SafeMath.h
+        RangeOverflowStatus.h
         DigiDollar.h
         DigiByteDomain.h
         Config.h
@@ -175,6 +176,7 @@ set(SOURCE_FILES
         ConsoleDashboard.cpp
         NodeStats.cpp
         WebServer.cpp
+        RangeOverflowStatus.cpp
         AssetWallet.cpp
         EventBroadcaster.cpp
         UniqueTaskQueue.cpp

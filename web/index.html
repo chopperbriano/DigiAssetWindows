@@ -305,6 +305,14 @@
         <div class="row"><span class="k">Wallet name</span><span class="v" id="walName">—</span></div>
       </div>
 
+      <!-- Range-transfer overflow repair (win.159) -->
+      <div class="card span12">
+        <h2>Asset fix: range-transfer overflow</h2>
+        <div style="margin-bottom:9px"><span class="pill gray" id="rofPill"><span class="pd"></span><span>—</span></span></div>
+        <div class="sub" id="rofText" style="margin-bottom:9px">Four transactions from block 24,782,330 created units of these assets from nothing. A repaired node shows only the real units.</div>
+        <div id="rofAssets"></div>
+      </div>
+
       <!-- DigiDollar -->
       <div class="card span12">
         <h2>DigiDollar</h2>
@@ -518,6 +526,22 @@ function applyStatus(d){
   document.getElementById('covHave').textContent=fmt(c.have);
   document.getElementById('covTracked').textContent=fmt(c.tracked);
   document.getElementById('covMissing').textContent=fmt(c.missing);
+
+  // Range-transfer overflow repair
+  var rf=d.rangeOverflowFix||{};
+  var rfCls={repaired:'green',needsResync:'red',retrying:'amber',off:'amber'}[rf.state]||'gray';
+  var rfTxt={repaired:'Repaired',needsResync:'Needs resync',retrying:'Retrying',off:'Repair off'}[rf.state]||'Checking…';
+  setPill('rofPill',rfCls,rfTxt);
+  if(rf.text) document.getElementById('rofText').textContent=rf.text.charAt(0).toUpperCase()+rf.text.slice(1)+'.';
+  var rfBox=document.getElementById('rofAssets'); rfBox.textContent='';
+  (rf.assets||[]).forEach(function(a){
+    var row=document.createElement('div'); row.className='row';
+    var k=document.createElement('span'); k.className='k'; k.textContent=a.assetId;
+    var v=document.createElement('span'); v.className='v';
+    v.textContent=String(a.total).replace(/\B(?=(\d{3})+(?!\d))/g,',')+' units, '+fmt(a.holders)+' holder'+(a.holders===1?'':'s')+(a.overLimit?' (impossible: not repaired)':'');
+    if(a.overLimit) v.style.color='var(--red)';
+    row.appendChild(k); row.appendChild(v); rfBox.appendChild(row);
+  });
 
   // Node
   var n=d.node||{};
