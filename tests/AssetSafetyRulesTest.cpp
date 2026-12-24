@@ -78,12 +78,22 @@ namespace {
     }
 }
 
-TEST(AssetSafetyRules, RangeOverflowMintedBeforeTheHeight) {
+//The range-overflow rule is not gated: it was exploited on mainnet before ASSET_SAFETY_RULES_HEIGHT.
+TEST(AssetSafetyRules, RangeOverflowIsInvalidBeforeTheHeightToo) {
     AssetSafetyRulesHarness h(BEFORE, WRAPPED_TOTAL, 2);
     h.decode(instruction(true, 1, HUGE_AMOUNT));
-    //the old arithmetic: both outputs get the huge amount - this is what the rule stops
-    EXPECT_EQ(countOn(h.outputs()[0]), HUGE_AMOUNT);
-    EXPECT_EQ(countOn(h.outputs()[1]), HUGE_AMOUNT);
+    EXPECT_EQ(countOn(h.outputs()[0]), 0u);
+    EXPECT_EQ(countOn(h.outputs()[1]), WRAPPED_TOTAL);
+}
+
+//The mainnet exploit: 17,979,282,722,913,793 to outputs 0..1025 wrapped to a total of 2.
+TEST(AssetSafetyRules, MainnetRangeOverflowIsInvalid) {
+    const uint64_t amount = 17979282722913793ULL;
+    EXPECT_EQ(static_cast<uint64_t>(1026) * amount, 2u); //what the old arithmetic took from the inputs
+    AssetSafetyRulesHarness h(DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT, 2, 1027);
+    h.decode(instruction(true, 1025, amount));
+    for (size_t i = 0; i < 1026; i++) ASSERT_EQ(countOn(h.outputs()[i]), 0u) << "output " << i;
+    EXPECT_EQ(countOn(h.outputs()[1026]), 2u); //the 2 real units go back to change
 }
 
 TEST(AssetSafetyRules, RangeOverflowIsInvalidFromTheHeight) {
