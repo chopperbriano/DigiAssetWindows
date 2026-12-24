@@ -22,6 +22,9 @@ namespace ScriptSelfUpdate {
     /** Stops it and waits for it (shutdown). */
     void stop();
 
+    /** One check of the script at scriptPath, now (what the background check does; used by the network test). */
+    void checkScript(const std::string& scriptPath);
+
     /**
      * For the dashboard: empty while the maintenance script is fine, otherwise one short line, e.g.
      * "setup 2.45.0 is too old to update itself - see the log".

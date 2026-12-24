@@ -60,3 +60,35 @@ TEST(ScriptSelfUpdate, AcceptsARealReleaseSignatureAndNothingElse) {
     EXPECT_FALSE(ScriptSelfUpdate::verifyReleaseSignature(RELEASE_161_SUMS, ""));
 }
 #endif
+
+#ifdef _WIN32
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+//End to end against the live GitHub release (needs internet, so not part of the normal run):
+//  Unit_Tests_run --gtest_also_run_disabled_tests --gtest_filter=ScriptSelfUpdate.DISABLED_*
+TEST(ScriptSelfUpdate, DISABLED_UpdatesAStuckScriptFromTheLatestRelease) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "digiasset-scriptupdate-test";
+    fs::create_directories(dir);
+    fs::path script = dir / "setup-digiasset.ps1";
+    auto write = [&](const std::string& text) { std::ofstream(script, std::ios::binary | std::ios::trunc) << text; };
+    auto read = [&]() { std::ifstream in(script, std::ios::binary); std::ostringstream s; s << in.rdbuf(); return s.str(); };
+
+    //a stuck 2.45.0 is replaced by the release's (newer) copy
+    write("$SCRIPT_VERSION = '2.45.0'\n");
+    ScriptSelfUpdate::checkScript(script.string());
+    std::string updated = read();
+    EXPECT_TRUE(ScriptSelfUpdate::isNewer(ScriptSelfUpdate::scriptVersion(updated), "2.50.0")) << updated.substr(0, 200);
+    EXPECT_NE(updated.find("$ReleasePublicKey"), std::string::npos);
+    EXPECT_FALSE(fs::exists(dir / "setup-digiasset.ps1.new"));
+
+    //a newer copy (a canary) is never downgraded
+    write("$SCRIPT_VERSION = '99.0.0'\n");
+    ScriptSelfUpdate::checkScript(script.string());
+    EXPECT_EQ(read(), "$SCRIPT_VERSION = '99.0.0'\n");
+
+    fs::remove_all(dir);
+}
+#endif

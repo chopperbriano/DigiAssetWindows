@@ -274,9 +274,8 @@ namespace ScriptSelfUpdate {
             return true;
         }
 
-        void checkOnce() {
+        void checkOnce(const std::string& scriptPath) {
             Log* log = Log::GetInstance();
-            const std::string scriptPath = exeDirectory() + "\\setup-digiasset.ps1";
             std::string installed;
             if (!readFile(scriptPath, installed)) { //not installed by setup: nothing to keep current
                 setWarning("");
@@ -378,6 +377,14 @@ namespace ScriptSelfUpdate {
 #endif
     }
 
+    void checkScript(const std::string& scriptPath) {
+#ifdef _WIN32
+        checkOnce(scriptPath);
+#else
+        (void) scriptPath;
+#endif
+    }
+
     void start() {
 #ifdef _WIN32
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -392,7 +399,7 @@ namespace ScriptSelfUpdate {
             if (!waitFor(std::chrono::minutes(3))) return; //let the node finish starting first
             do {
                 try {
-                    checkOnce();
+                    checkOnce(exeDirectory() + "\\setup-digiasset.ps1");
                 } catch (const std::exception& e) {
                     Log::GetInstance()->addMessage(std::string("Maintenance script check failed: ") + e.what(), Log::WARNING);
                 } catch (...) {}
