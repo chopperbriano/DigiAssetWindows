@@ -41,6 +41,12 @@ re-run this if it's ever exposed.
 - One always-on box with a **fully-synced** DigiByte wallet **and** DigiAsset node
   (the "indexed wallet" box). Standard layout: DigiByte in `C:\DigiByte`
   (blockchain in `C:\DigiByte\Data`), node in `C:\DigiAssetWindows`.
+- The node on that box runs **win.159 or later** and its dashboard shows **Asset
+  fix: repaired** (or `rangeOverflowFix.state` is `repaired` in
+  http://localhost:8090/api/status.json). Since win.161, pruned nodes that can't
+  repair themselves replace their `chain.db` from this snapshot, so a `chain.db` that
+  still holds the units the range-transfer overflow created must never be published.
+  See [the incident write-up](../docs/incident-2026-12-range-transfer-overflow.md).
 - The one-time R2 setup above (installs rclone + configures the `r2` remote).
 - `tar.exe` (built into Windows 10 1803+ / 11).
 
@@ -56,7 +62,7 @@ them, uploads everything, refreshes `snapshot.json`, and verifies it's live.
 ### Already built the archives? Publish without recompressing
 If a build succeeded but the publish didn't — you ran `make-snapshot.ps1` directly,
 an upload failed, or you cancelled partway — don't spend another 20-60 minutes
-recompressing the same ~34 GB. This uploads what's already in `C:\DigiAssetSnapshots`,
+recompressing the same 35-40 GB. This uploads what's already in `C:\DigiAssetSnapshots`,
 rebuilds `snapshot.json`, and verifies it live:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\publish-snapshot.ps1 -SkipBuild
@@ -101,7 +107,7 @@ don't run a separate "keep syncing" step — normal autostart is it.
 same height, so daily vs weekly is just how fresh a new node's starting point is.
 You **cannot** refresh `chain.db` more often than the DigiByte chain — that would
 put `chain.db` ahead of the wallet, which the manifest step rejects as unsafe.
-DigiByte is ~30 GB (20–60 min to compress, during which the wallet is down), so
+The DigiByte archive is most of the 35-40 GB (20–60 min to compress, during which the wallet is down), so
 **weekly is the practical sweet spot**; use **daily** only if you want the freshest
 possible starting point and don't mind the daily compress window + re-upload.
 
@@ -123,6 +129,11 @@ The installer's `$DefaultSnapshotUrl` points at `…/snapshot.json`. On a fresh
 install it downloads + SHA256-verifies + extracts the DigiByte archive into
 `C:\DigiByte\Data` and `chain.db` into `C:\DigiAssetWindows` — only if those are
 empty. So keep `-BaseUrl` here in sync with the installer's baked-in URL.
+
+The maintenance task also uses it after install (win.161 and later): when a node
+reports that its asset records need a resync, it replaces that node's `chain.db` from
+the `chain.db` archive here (unless the owner turned that off at install), keeping the
+old file as `chain.db.pre-resync`.
 
 ## Seed a standalone DigiByte wallet (any user)
 `seed-digibyte.ps1` is the only script here a **regular user** runs — it fast-syncs

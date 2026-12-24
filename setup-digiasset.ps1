@@ -9,7 +9,9 @@
       * DigiAsset for Windows node         -> C:\DigiAssetWindows  (the node + dashboard)
 
 .DESCRIPTION
-    THREE MODES in one file: Install, Service (maintenance) and LaunchNode (logon).
+    One file, nine modes. The three main ones are Install, Service (maintenance) and
+    LaunchNode (logon); Check, Repair, SetPorts, Restart, BackupWallet and Uninstall are
+    the operator tools (see -Mode below and CHEATSHEET.md).
 
     -Mode Install  (default, run it yourself the first time - and safe to re-run)
         ALL QUESTIONS UP FRONT, then walk away. Four things are asked before any

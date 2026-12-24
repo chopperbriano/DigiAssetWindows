@@ -26,14 +26,14 @@ Paths on an installed machine: DigiByte in `C:\DigiByte` (blockchain in
 
 ## Build on Windows
 
-This fork builds a Windows version with Visual Studio and MSVC in the main branch, with upstream tracking in the `upstream-master` branch. Upstream changes from [DigiAsset-Core/DigiAsset_Core](https://github.com/DigiAsset-Core/DigiAsset_Core) are merged periodically.
+This fork builds a Windows version with Visual Studio and MSVC in the `master` branch, with upstream tracking in the `upstream-master` branch. Upstream changes from [DigiAsset-Core/DigiAsset_Core](https://github.com/DigiAsset-Core/DigiAsset_Core) (created by Matthew Cornelisse, now maintained by chopperbriano and RenzoDD) are merged periodically.
 
 Most dependencies (libcurl, OpenSSL, SQLite3, libjsonrpccpp) are replaced by vendored source files or Windows-native stubs (WinHTTP), so no vcpkg or external package manager is needed beyond the jsoncpp and libjson-rpc-cpp subprojects that are already in the repo.
 
 ### Prerequisites
 
 - **Visual Studio 2022 or later** (Community or higher) with the "Desktop development with C++" workload
-- **CMake 3.20+** (included with VS — select "C++ CMake tools for Windows" in the installer)
+- **CMake 3.24+** (included with VS — select "C++ CMake tools for Windows" in the installer)
 
 ### Clone the Repository
 

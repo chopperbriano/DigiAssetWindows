@@ -68,6 +68,32 @@ if (count < 1) count = 1;                // but never charge for fewer than one 
   is 1 and a royalty is genuinely owed.  `burnasset` no more adds that output than `sendasset`
   does, so an unguarded partial burn destroys the remainder.
 
+### Rules added in December 2026
+
+Both follow the "activation height" principle above, and both are identical to upstream DigiAsset
+Core.  Details: [the incident write-up](incident-2026-12-range-transfer-overflow.md) and the
+CHANGELOG entries for win.159 and win.160.
+
+- **Range-transfer overflow — every height (win.159).**  A range transfer whose total
+  (`(lastOutput + 1) × amount`) does not fit in 64 bits is an invalid transfer
+  (`SafeMath::transferTotal()`, `decodeAssetTransfer`): nothing is credited and the inputs go to
+  change, like any other invalid instruction.  It applies at every height because only the old,
+  wrapped reading ever gave those outputs units; a transfer that never overflowed reads as before.
+- **Asset safety rules — from block 24,900,000 (win.160).**
+  `DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT`, about 11 January 2027.  Below it every
+  transaction decodes exactly as before.  From it on:
+  - a transfer whose instruction data is cut short is invalid: all input assets go to change and
+    the asset rules are checked on that (before, the earlier instructions' assets stayed on the
+    outputs and no rule was checked);
+  - royalty arithmetic cannot wrap: a `count × amount × rate` that does not fit in 64 bits cannot
+    be paid, so the rule fails (the complete-burn case above is unchanged), and an exchange rate
+    that is not a finite number in range fails it too;
+  - a rate that rounds the royalty to 0 means nothing is owed, instead of a minimum that wrapped
+    to the maximum and made the royalty impossible to pay.
+
+  Nodes without these rules can disagree with nodes that have them about the transactions they
+  affect, so **every node must run win.160 or later before block 24,900,000.**
+
 ---
 
 ## Where assets get burned

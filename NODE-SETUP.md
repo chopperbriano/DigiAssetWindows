@@ -13,7 +13,7 @@ Open **PowerShell as Administrator** (click Start, type `PowerShell`, right-clic
 iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setup-digiasset.ps1 -OutFile "$env:TEMP\setup-digiasset.ps1" -UseBasicParsing; powershell -ExecutionPolicy Bypass -File "$env:TEMP\setup-digiasset.ps1"
 ```
 
-It asks three things up front, then runs on its own:
+It asks four things up front, then runs on its own:
 
 1. **Your DGB payout address** — where you want to be paid. Press ENTER and it
    creates one in the local wallet. On a re-run, ENTER keeps the payout address you
@@ -21,12 +21,17 @@ It asks three things up front, then runs on its own:
    Taproot (dgb1p...). Both are in the same wallet behind the same keys, so neither
    is safer. The pool pays either.
 2. **Windows auto-login** — optional; see [below](#auto-start--running-it-unattended).
-3. **Wallet encryption** — a passphrase needed to spend. Receiving works without one.
+3. **Repair asset records by itself?** — press ENTER (yes) and, if the node ever
+   reports that its asset records need a resync, the maintenance task replaces them
+   from the published snapshot (see [Asset fix says NEEDS RESYNC](#troubleshooting)).
+   Your DigiByte wallet and blockchain are never touched. `-NoAutoResync` answers no.
+4. **Wallet encryption** — a passphrase needed to spend. Receiving works without one.
 
 Then it:
 
 - installs the **DigiByte Core GUI wallet** (9.26.7) into `C:\DigiByte` and writes its config,
-- installs **IPFS Desktop** (the tray app) for your user,
+- installs **IPFS Desktop** (the tray app) for all users, in Program Files, with its
+  own entry in Settings > Apps,
 - downloads the latest **DigiAsset for Windows** node into `C:\DigiAssetWindows` and writes its config,
 - installs the **Visual C++ runtime** the node needs, if it's missing,
 - **opens your local firewall** and pre-approves the apps (so you don't get scary popups),
@@ -37,6 +42,8 @@ Then it:
 - installs a background **maintenance task** that, on every boot and every 6 hours,
   **updates DigiByte Core and the node** and re-checks health — logging to
   `C:\DigiAssetWindows\logs` and alerting you only if something needs your attention.
+  If you said yes to question 3, it also restores the asset records (`chain.db`) from
+  the snapshot when the node reports it needs a resync.
 
 **Fast-sync is automatic.** On a fresh install it downloads, verifies and extracts
 the newest published snapshot (~37 GB download, needs ~90 GB free). If there isn't
@@ -137,6 +144,10 @@ Other quick checks:
   issuances, IPFS serving, permanent-storage coverage, **DigiByte network + wallet**
   (balance, peers, verification %), and your **pool status + payout**. A second
   tab is a searchable **RPC Reference** with copy-paste examples for every method.
+  The **Asset fix: range-transfer overflow** card shows whether this node's asset
+  records are repaired, with the four exploited assets' totals. The same state is in
+  http://localhost:8090/api/status.json as `rangeOverflowFix` (`state` is `repaired`,
+  `needsResync`, `retrying`, `off` or `unknown`).
   (Loopback-only — it stays on your machine; never forward port 8090.)
 - **In the app:** in the `DigiAssetWindows.exe` window press **`P`** (re-tests port
   4001) or **`N`** (lists pool nodes; yours is marked `<-- YOU`).
@@ -222,7 +233,10 @@ You normally never edit files by hand (to change ports, use
 (`C:\DigiAssetWindows`) and `digibyte.conf` (`C:\DigiByte`) can be edited in
 Notepad by the Windows user the node was installed for; other users are kept out
 because the files hold the RPC password. Restart DigiByte / the node after a change.
-Every `config.cfg` key is documented in [example.cfg](example.cfg).
+Every `config.cfg` key is documented in [example.cfg](example.cfg), except
+`rangeoverflowrepairfrom`: the block the range-transfer overflow repair re-reads from
+(default 24782330; a lower height runs the repair again from there, `0` turns it off).
+Leave it alone unless you are told otherwise.
 
 ## What "working" looks like
 
@@ -230,6 +244,7 @@ Every `config.cfg` key is documented in [example.cfg](example.cfg).
 - **IPFS Desktop** is running (tray icon).
 - The **DigiAsset dashboard** shows **PSP Pool: Hosting pool files** and, once the
   pool has you verified, the **Payment** row goes active.
+- The dashboard's **Asset fix:** row says **repaired**.
 - Port 4001 tests as **open**.
 
 That's it — leave it running and you'll be paid from the pool for the content you host.
@@ -315,3 +330,26 @@ if you want them gone too.
   screen — don't let it start a new blockchain download.
 - **PowerShell blocked / "cannot be loaded":** make sure you opened PowerShell
   **as Administrator**; the one-liner already passes `-ExecutionPolicy Bypass`.
+- **Asset fix says NEEDS RESYNC:** the node's history is pruned too far back to
+  re-read the blocks of the December 2026 range-transfer overflow fix, so its asset
+  records still hold units the exploit created (see
+  [the incident write-up](docs/incident-2026-12-range-transfer-overflow.md)). If you
+  said yes to question 3 at install (the default, and what older installs have), the
+  maintenance task fixes it within 6 hours: it stops the node, keeps the old records
+  as `C:\DigiAssetWindows\chain.db.pre-resync`, restores `chain.db` from the published
+  snapshot and starts the node again. Your DigiByte wallet and blockchain are not
+  touched. It restores each snapshot at most once; if the row still says NEEDS RESYNC,
+  it waits for a newer snapshot. Delete `chain.db.pre-resync` once the row says
+  **repaired**. If you answered no (or installed with `-NoAutoResync`), do it by hand:
+  run `stop-node.ps1`, rename `C:\DigiAssetWindows\chain.db` (for example to
+  `chain.db.old`), then re-run the one-line install, which restores a missing
+  `chain.db` from the snapshot.
+- **A red "Maintenance:" row on the dashboard:** the maintenance script on this PC
+  (setup 2.39 to 2.47) can't update itself, and the node could not update it either
+  (it tries 3 minutes after it starts and then every 6 hours; the reason is in the
+  log). Replace it by hand from an Administrator PowerShell, then run the maintenance
+  task:
+
+  ```powershell
+  iwr https://github.com/chopperbriano/DigiAssetWindows/releases/latest/download/setup-digiasset.ps1 -OutFile C:\DigiAssetWindows\setup-digiasset.ps1 -UseBasicParsing; Start-ScheduledTask DigiStampMaintenance
+  ```
