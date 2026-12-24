@@ -6,8 +6,10 @@ This folder sets up a public front end for `DigiAssetPoolServer.exe` using
 - a **static landing page** (`site/index.html`) served at `https://<domain>/`
   that explains what the pool does and links to the GitHub repo, and
 - an automatic **HTTPS reverse proxy** that forwards the pool's API routes
-  (`/permanent/*`, `/list/*`, `/keepalive`, `/nodes.json`, `/map.json`,
-  `/bad.json`) to the local pool exe on port 14028.
+  (`/permanent/*`, `/list/*`, `/keepalive`, `/proof`, `/identity`, `/nodes.json`,
+  `/map.json`, `/bad.json`, `/pool/stats.json`, `/peer/*`) to the local pool exe on
+  port 14028, and `/pool/digidollar.json` to the node on the same box (its
+  public `/api/digidollar.json`; nothing else of the node's web console is exposed).
 
 Caddy obtains and renews the TLS certificate for you, so clients can use a clean
 `https://pool.digistamp.co` URL instead of `http://host:14028`.
@@ -22,8 +24,11 @@ the domain see a friendly page instead of a 404 from the API.
 
 ```
 browser / node ──HTTPS :443──► Caddy ──┬── "/" and other paths ──► site/index.html
-                                        └── /permanent, /list,  ──► 127.0.0.1:14028
-                                            /keepalive, *.json       (pool exe)
+                                        ├── /permanent, /list,  ──► 127.0.0.1:14028
+                                        │   /keepalive, /proof,      (pool exe)
+                                        │   /identity, /peer,
+                                        │   *.json
+                                        └── /pool/digidollar.json ► the node's web port
 ```
 
 ## Prerequisites

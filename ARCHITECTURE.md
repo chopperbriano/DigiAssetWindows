@@ -1,7 +1,7 @@
 # DigiAsset for Windows — Architecture
 
-A Windows-native port of DigiAsset Core (credit: upstream **DigiAsset Core** by
-mctrivia). It packages a full DigiAsset node — and an optional Permanent Storage
+A Windows-native port of DigiAsset Core (credit: upstream **DigiAsset Core**, created
+by Matthew Cornelisse (mctrivia), now maintained by chopperbriano and RenzoDD). It packages a full DigiAsset node — and an optional Permanent Storage
 Pool server — into one-command Windows installers, GUI-first dashboards, and
 fast-sync snapshots so an ordinary Windows PC can host DigiAsset content for the
 DigiByte network.
@@ -22,8 +22,8 @@ the historical dead-ends that are called out inline so you don't chase them.
 - **Fast-synced from hosted snapshots.** A fresh install normally does *not* wait
   the ~week it takes to sync DigiByte from genesis. Instead it downloads,
   SHA256-verifies, and extracts a pre-synced blockchain + `chain.db` from a
-  hosted **Cloudflare R2** snapshot (`snapshot.json` manifest). A secondary
-  bootstrap path pulls `chain.db` over IPFS from a pinned CID.
+  hosted **Cloudflare R2** snapshot (`snapshot.json` manifest). (The old IPFS
+  bootstrap path, which pulled `chain.db` from a pinned CID, was removed in win.137.)
 - **Self-healing.** The same script re-runs on every boot in `-Mode Service`
   (as SYSTEM): it checks GitHub/IPFS for newer component versions, updates them
   with verified downloads and graceful restarts, health-checks the whole stack,
@@ -56,12 +56,13 @@ DigiByte Core  →  ChainAnalyzer  →  chain.db (SQLite)  →  asset/UTXO model
 
 - **`src/main.cpp`** — the node exe (`DigiAssetWindows.exe`) entry point. On
   first launch it runs an interactive **config wizard** that writes `config.cfg`.
-  Then, in dependency order, it: optionally bootstraps `chain.db` from IPFS
-  (with retry/fallback to sync-from-scratch), connects to DigiByte Core (retry
-  loop, waits for the wallet to reach bootstrap height), opens the Database,
-  starts the IPFS handler, the Permanent Storage Pool list, the RPC cache, the
-  Chain Analyzer, the RPC server (own thread), and the Web server — then idles
-  until Ctrl+C / SIGTERM / dashboard quit key and tears down.
+  Then, in dependency order, it: connects to DigiByte Core (retry loop), opens
+  the Database, starts the IPFS handler (unpinning the retired IPFS bootstrap
+  images; the IPFS `chain.db` bootstrap was removed in win.137), the Permanent
+  Storage Pool list, the RPC cache, the RPC server (own thread), the Web server,
+  the maintenance-script updater (`src/ScriptSelfUpdate.cpp`, Windows only, since
+  win.162) and the Chain Analyzer — then idles until Ctrl+C / SIGTERM / dashboard
+  quit key and tears down.
 - **`src/AppMain.*`** — thread-safe **singleton service locator**. Holds (does
   not own) pointers to the long-lived subsystems (Database, IPFS, DigiByteCore,
   PSP list, ChainAnalyzer, RPC cache/server, WebServer) so any code can reach
@@ -270,7 +271,8 @@ node at a locally-run `DigiAssetPoolServer.exe`, set
 
 - **Build system:** CMake (`CMakeLists.txt`), MSVC on Windows. Options:
   `BUILD_CLI` (on by default), `BUILD_WEB`, `BUILD_TEST` (off by default); the pool server builds
-  automatically on `WIN32 AND MSVC`. C++11 for the node, C++17 for the pool.
+  automatically on `WIN32 AND MSVC`. C++20 for the node on MSVC (and in the Linux
+  build, `linux/CMakeLists.txt`), C++17 for the pool.
   Dependencies (jsoncpp, libjson-rpc-cpp) are built into `*/install` prefixes and
   found via `CMAKE_PREFIX_PATH`; real Boost + SQLite come from `packages/`.
 - **Versioning:** upstream version is `MAJOR.MINOR.PATCH` (kept in sync with
@@ -278,12 +280,17 @@ node at a locally-run `DigiAssetPoolServer.exe`, set
   for the Windows port build number (the `win.<N>` release tag). It is substituted
   into `src/Version.h.in` → the generated (gitignored) `src/Version.h`. Bump
   `WIN_BUILD` per release; never hand-edit the generated header.
-- **Helper scripts:** `_build_now.bat`, `setup_and_build.bat`,
-  `config*.bat`/`install-dependencies.bat` (dependency setup), `run_tests.bat`.
+- **Helper scripts:** `config*.bat`/`install-dependencies.bat` (dependency setup),
+  `run_tests.bat`.
 - **One-liner install layout:** `setup-digiasset.ps1` is fetched via
   `iwr <raw.githubusercontent.com>/.../setup-digiasset.ps1` and run with
-  `-ExecutionPolicy Bypass`. Modes: **Install** (interactive first run) and
-  **Service** (SYSTEM, on boot, self-updating/self-healing). It lays down the
+  `-ExecutionPolicy Bypass`. Modes: **Install** (interactive first run, safe to
+  re-run), **Service** (SYSTEM, at boot and every 6 hours, self-updating/self-healing),
+  **LaunchNode** (the logon task: starts the wallet, IPFS Desktop and the node),
+  **Repair** (DigiByte launch and file-permission fixes only), **SetPorts** (change the
+  IPFS and DigiByte P2P ports everywhere they live), **Check** (read-only report),
+  **Uninstall**, **Restart** (apply edited settings) and **BackupWallet** (the last
+  three are the Settings > Apps and Start-menu entries). It lays down the
   `C:\DigiByte` and `C:\DigiAssetWindows` trees described in §4, restores the
   fast-sync snapshot, and registers boot/logon scheduled tasks. `setup-pool.ps1`
   is the parallel one-command installer for a pool operator's box. Snapshot

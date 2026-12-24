@@ -37,6 +37,9 @@ namespace RangeOverflowStatus {
     /** One line for people, e.g. "repaired" or "NEEDS RESYNC - restore a snapshot made with win.159 or later". */
     std::string stateText(int state);
 
+    /** At most 40 characters, for the console dashboard row (the web console shows stateText). */
+    std::string stateShortText(int state);
+
     /** {"state":..., "text":..., "repairFrom":..., "assets":[{"assetId","total","overLimit","holders"}]} */
     Json::Value toJson();
 

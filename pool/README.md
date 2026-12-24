@@ -119,6 +119,14 @@ from the working directory. Keys:
 | `pooldonationaddress` | *(unset)* | DGB address published on the pool web page for donations/fees. May live in **any** wallet (e.g. a separate treasury/cold wallet). Its balance + received total are read from a public explorer (see `pooladdrapiprefix`), so it does **not** need to be in the pool node's wallet. |
 | `pooladdrapiprefix` | `https://digiexplorer.info/api/address/` | Esplora-style address API used to read the treasury address's balance + received total for the stats page. Full URL is `<prefix><address>`. |
 | `poolexplorertxprefix` | `https://digiexplorer.info/tx/` | Base URL the web ledger links payout txids to. |
+| `poolidentity` | `1` | Identity proof (`POST /identity`): the pool hands out nonces and accepts proofs that a node holds its IPFS key. `0` turns it off (and with it `poolrequireidentity`). |
+| `poolrequireidentity` | `1` | Only nodes that proved their identity are paid. Nodes registered before the pool first required it are paid unproven for 30 days while they update; the clock starts the first time the pool runs with both keys on, and starts again if this is turned off and on. `0` = proof accepted but not required for payouts. |
+| `poolpeers` | *(unset)* | Comma-separated base URLs of peer pools this pool works with (`/peer/*` calls, payout dedupe). Unset = no peer pools. |
+| `poolpeertoken` | *(unset)* | Shared secret both peer pools present on `/peer/*` calls. Both pools must use the **same** value. |
+| `poolpeerpayoutdedupe` | `1` | Skip an address a peer pool already paid within this payout period, so an operator served by both pools isn't paid twice. A peer that can't be reached is ignored (this pool still pays). `0` turns it off. |
+| `poolpublicurl` | *(unset)* | This pool's own public URL, so it can announce itself in the open pool directory. Unset = not listed. |
+| `poolseed` | `https://pool.digistamp.co` | The pool asked first for the pool directory. `poolseed=` (empty) turns that off; it is ignored when it equals `poolpublicurl`. |
+| `poolonchain` | `1` | On-chain discovery: the pool announces its URL in a DigiByte OP_RETURN (weekly, a tiny fee from the pool wallet, unlocked with `poolwalletpassphrase` if encrypted) and scans blocks for other pools. `0` turns it off. |
 
 The pool talks to a **local** DigiByte Core over RPC at `127.0.0.1:<rpcport>`
 using these credentials, so DigiByte Core must be running with `server=1` and a

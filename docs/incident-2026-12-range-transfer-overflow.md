@@ -78,6 +78,12 @@ more than its input holds, so it was already invalid and created nothing.)
 3. From win.161 the node shows the result itself: the dashboard's **Asset fix** line, the web console's
    "Asset fix: range-transfer overflow" card (with the four assets' totals), and `rangeOverflowFix` in
    `/api/status.json`. "repaired" means its records are correct; "NEEDS RESYNC" means they still hold the fake units.
+4. Nodes installed before win.157 may run a maintenance script (setup 2.39 to 2.47) that could never update itself,
+   so the win.161 automatic restore never reached them. **From win.162 the node fixes that by itself:** it updates
+   `setup-digiasset.ps1` from the signed release, and the next maintenance run does the restore. Only if it can't,
+   the dashboard shows a red **Maintenance:** row; see [NODE-SETUP.md](../NODE-SETUP.md#troubleshooting).
+5. Run win.160 or later before block 24,900,000 (about 11 January 2027), when the asset safety rules shared with
+   DigiAsset Core start; see [asset-rules-and-burns.md](asset-rules-and-burns.md).
 
 **If you run a site, wallet or marketplace that reads asset balances**
 - Until your node runs win.159 and has repaired (or resynced), it still shows the fake units. Suspend the four
@@ -102,10 +108,12 @@ outputs, installed the fixed build, let it repair, and measured again:
 | Date | |
 |---|---|
 | about 22 Dec | The four transactions, blocks 24,782,330 to 24,782,708. |
-| 23 Dec | DigiStamp's audit flags the units. Cause found, fix written, whole chain scanned, private report to DigiAsset Core's maintainer updated. |
-| 24 Dec | Fixed build tested on the snapshot node (all checks above passed). win.159 released. Fix merged into DigiAsset Core `development` with the maintainer's agreement. |
+| 23 Dec | DigiStamp's audit flags the units. Cause found, fix written, whole chain scanned, private report to DigiAsset Core's maintainer (mctrivia) updated. |
+| 24 Dec | Fixed build tested on the snapshot node (all checks above passed). win.159 released. Fix merged into DigiAsset Core `development` with Matthew Cornelisse's agreement. The same day he handed maintenance of DigiAsset Core to chopperbriano and RenzoDD. |
 
 ## Credit and upstream
 
-DigiAsset Core is the work of mctrivia and contributors; this port follows it. The same flaw was in DigiAsset Core,
-and the fix there is the same rule and repair. The advisory is published when the maintainer decides.
+DigiAsset Core was created by Matthew Cornelisse (mctrivia) and is now maintained by chopperbriano and RenzoDD;
+this port follows it. The same flaw was in DigiAsset Core, and the fix there is the same rule and repair. Security
+advisory GHSA-4j46-hmc6-g4qf is merged into DigiAsset Core's `development` branch (`355b8c8`); its publication is
+pending.

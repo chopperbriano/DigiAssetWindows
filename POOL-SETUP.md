@@ -182,7 +182,7 @@ picks who is paid and how much (`poolmaxpaidnodes`, `poolreplicas`; see
   reported but not required for the pool; add them only with
   `-Fix -IncludeServiceIndexes`, which triggers a **one-time background index build
   (not a `-reindex`)** — Core stays online while it catches up. Never run a full
-  `-reindex` on the 23M-block chain to add an index; you don't need to.
+  `-reindex` on the nearly 25M-block chain to add an index; you don't need to.
 - **Auto-updates** — because `DigiAssetPoolServer.exe` lives in `C:\DigiAssetWindows`, the
   node's maintenance task keeps it **in sync with the node**: when a new release
   ships, it stops the pool, swaps the exe, and restarts it (the pool + node are

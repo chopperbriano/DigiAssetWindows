@@ -9,10 +9,12 @@
       * DigiAsset for Windows node         -> C:\DigiAssetWindows  (the node + dashboard)
 
 .DESCRIPTION
-    THREE MODES in one file: Install, Service (maintenance) and LaunchNode (logon).
+    One file, nine modes. The three main ones are Install, Service (maintenance) and
+    LaunchNode (logon); Check, Repair, SetPorts, Restart, BackupWallet and Uninstall are
+    the operator tools (see -Mode below and CHEATSHEET.md).
 
     -Mode Install  (default, run it yourself the first time - and safe to re-run)
-        ALL QUESTIONS UP FRONT, then walk away. Three things are asked before any
+        ALL QUESTIONS UP FRONT, then walk away. Four things are asked before any
         download starts, because only you can answer them:
           * payout address    - press ENTER to have one created in the DigiByte
                                 wallet this sets up on your PC (on a re-run, ENTER
@@ -23,6 +25,10 @@
                                 pre-answers that.
           * auto-login        - offers Sysinternals Autologon so the node comes back
                                 after a reboot. Optional; -SkipAutologon skips it.
+          * asset records     - may the maintenance task replace the asset
+                                records (chain.db) from the published snapshot by
+                                itself if the node ever needs a resync? Default
+                                yes; -NoAutoResync pre-answers no.
           * wallet encryption - offered with the passphrase collected now and
                                 applied near the end, once a wallet exists.
                                 -EncryptWallet pre-answers yes, -NoEncryptPrompt
@@ -149,7 +155,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.51.0'
+$SCRIPT_VERSION = '2.51.1'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -1532,10 +1538,13 @@ function Get-InstallAnswers {
     # --- 2. Auto-login (so the node survives a reboot) ------------------------
     Request-Autologon
 
-    # --- 3. Wallet encryption ----------------------------------------------
+    # --- 3. Asset records: may maintenance restore them from the snapshot? ---
+    $script:AutoResyncAnswer = Get-AutoResyncChoice
+
+    # --- 4. Wallet encryption ----------------------------------------------
     if ($NoEncryptPrompt) { return }
     Write-Host ''
-    Write-Host '3) Encrypt the DigiByte wallet on this PC?' -ForegroundColor White
+    Write-Host '4) Encrypt the DigiByte wallet on this PC?' -ForegroundColor White
     Write-Host '   A passphrase is then needed to SPEND earnings, so someone with access to this PC' -ForegroundColor Gray
     Write-Host '   cannot drain it. RECEIVING payouts still works normally either way.' -ForegroundColor Gray
     Write-Host '   WRITE THE PASSPHRASE DOWN. If you lose it the coins are GONE - there is no reset,' -ForegroundColor Yellow
@@ -2859,7 +2868,10 @@ function Write-NodeConfig($rpc) {
         '#   With no rpcallow lines the node refuses every method. These let the bundled',
         '#   tools work: monitor-node.ps1 (sync state, IPFS backlog) and a clean',
         '#   `DigiAssetWindows-cli shutdown` (used by the snapshot scripts).',
-        '#   rpcallow*=1 would allow everything, including wallet sends - not recommended.'
+        '#   rpcallow*=1 would allow most methods, including wallet sends - not recommended.',
+        '#   Even then, DigiByte Core key, wallet-file and node-control commands, and wallet',
+        '#   commands that pick coins themselves (fundrawtransaction, sendall, bumpfee,',
+        '#   lockunspent...), each need their own rpcallow<method>=1 line.'
     ) + ($NodeToolRpc | ForEach-Object { "rpcallow$_=1" })
     Set-Content -Path $NodeConfig -Value $lines -Encoding ASCII
     Log "  + config.cfg (documented; pool=$PoolServer, payout=$PayoutAddress)" 'OK'
@@ -3909,7 +3921,8 @@ function Invoke-Install {
     # Who the logon tasks run as, so the SYSTEM maintenance task can recreate them.
     $state.user         = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $state.startOnLogon = "$(-not $NoStartOnLogon)"
-    $state.autoResync   = "$(Get-AutoResyncChoice)"
+    # answered up front by Get-InstallAnswers; an unattended install never asked (yes, or -NoAutoResync)
+    $state.autoResync   = "$(if ($null -ne $script:AutoResyncAnswer) { $script:AutoResyncAnswer } else { Get-AutoResyncChoice })"
     Write-State $state
     Register-MaintenanceTask
     Log "  maintenance task '$TaskMaint' registered (boot + every 6h)." 'OK'
@@ -4812,13 +4825,14 @@ function Repair-AssetRecordsFromSnapshot($state) {
     }
 }
 
-# Asked on screen at install (-NoAutoResync pre-answers No): may maintenance replace the asset
-# records from the snapshot by itself when the node needs a resync? Unattended: yes.
+# Asked on screen with the other install questions, before any download (Get-InstallAnswers;
+# -NoAutoResync pre-answers No): may maintenance replace the asset records from the snapshot by
+# itself when the node needs a resync? Unattended: yes.
 function Get-AutoResyncChoice {
     if ($NoAutoResync) { return $false }
     if (-not [Environment]::UserInteractive) { return $true }
     Write-Host ''
-    Write-Host 'Repair asset records by itself?' -ForegroundColor White
+    Write-Host '3) Repair asset records by itself?' -ForegroundColor White
     Write-Host '   If this node ever reports that its asset records need a resync (as pruned nodes did after' -ForegroundColor Gray
     Write-Host '   the December 2026 asset fix), the maintenance task can replace them from the published' -ForegroundColor Gray
     Write-Host '   snapshot. Your DigiByte wallet and blockchain are never touched, and the old records are kept.' -ForegroundColor Gray

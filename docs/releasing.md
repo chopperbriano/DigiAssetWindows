@@ -31,7 +31,8 @@ workflow, and that is deliberate — see [Why there is no CI release](#why-there
    powershell -ExecutionPolicy Bypass -File .\tools\stage-release.ps1
    ```
 
-   This checks that the three scripts carrying the release key agree on it, collects the
+   This checks that the four places carrying the release key agree on it (three scripts and
+   the node's `src\ScriptSelfUpdate.cpp`), collects the
    published assets (the exes, `example.cfg`, `seed-digibyte.ps1`, and the scripts nodes
    update themselves from), **regenerates `web.zip` from `web\`**, scans every staged script
    with Windows Defender (AMSI) and stops if one is flagged, writes `SHA256SUMS` over the
@@ -115,12 +116,20 @@ exes, `web.zip`, the pool server, and the scripts the maintenance task runs as S
 - If the key is lost, nodes can't be updated automatically any more; each would need setup
   re-run by hand with a script carrying a new public key. Keep the backup.
 - `tools\release-key.ps1 -Verify release-staging\SHA256SUMS` checks a signature by hand.
-- `setup-digiasset.ps1`, `node/update-binaries.ps1` and `node/update-node.ps1` must carry the
-  **same** `$ReleasePublicKey`. `release-key.ps1 -Sign` (and `-CheckKeys`, which
-  `stage-release.ps1` runs first) refuses when they differ.
+- `setup-digiasset.ps1`, `node/update-binaries.ps1`, `node/update-node.ps1` and
+  `src\ScriptSelfUpdate.cpp` (the node exe's copy, `RELEASE_PUBLIC_KEY`) must carry the
+  **same** key. `release-key.ps1 -Sign` (and `-CheckKeys`, which `stage-release.ps1` runs
+  first) refuses when they differ. A key change must update all four and rebuild the exe.
 - Script changes reach nodes **with the next release**: the maintenance task self-updates
   from the signed release, no longer from `master`. The one-line installer still fetches
   `master` (that first download is the trust anchor).
+- Since win.162 the node exe also keeps `setup-digiasset.ps1` current
+  (`src/ScriptSelfUpdate.cpp`): 3 minutes after it starts and then every 6 hours it
+  downloads the latest release's `SHA256SUMS` and `SHA256SUMS.sig`, checks the signature
+  with the release key, downloads `setup-digiasset.ps1` from that release, checks its hash,
+  and replaces the installed copy only with a newer version. It exists because setup 2.39
+  to 2.47 could never update itself (`$tmp` overwrote `$Tmp`). So a release must always
+  carry `setup-digiasset.ps1`, and its `$SCRIPT_VERSION` must go up when it changes.
 
 ## Release line (win.156 and later)
 
@@ -187,3 +196,6 @@ a NuGet Boost, and the workflow's Linux and macOS jobs have no meaning for a Win
 `windows-build.yml` remains as the CI guardrail — it builds node + CLI + pool on MSVC and
 runs the unit suite on every push and PR. It mirrors the documented local build, including
 applying `patches/libjson-rpc-cpp-cmp0042.patch`, so CI and a developer machine stay in step.
+`linux-build.yml` builds the node + CLI with gcc from `linux/CMakeLists.txt` and runs the
+unit suite too (plus a sanitizer build); it is separate from the Windows build and never
+produces release assets.

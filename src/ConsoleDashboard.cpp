@@ -19,6 +19,7 @@
 #include "Log.h"
 #include "NodeStats.h"
 #include "RangeOverflowStatus.h"
+#include "ScriptSelfUpdate.h"
 #include "PermanentStoragePool/pools/mctrivia.h"
 #include "Version.h"
 #include <iostream>
@@ -1023,9 +1024,21 @@ void ConsoleDashboard::render() {
                             (repairState == ChainAnalyzer::RANGE_REPAIR_NEEDS_RESYNC) ? FG_RED :
                             (repairState == ChainAnalyzer::RANGE_REPAIR_UNKNOWN)      ? DIM : FG_YELLOW;
         std::string lp = std::string("Asset fix:") + std::string(COL1_LABEL_W - 10, ' ');
-        out << ERASE_LINE << "  " << lp << color << RangeOverflowStatus::stateText(repairState)
+        //the short text: a row wider than the console wraps and overwrites the row below
+        out << ERASE_LINE << "  " << lp << color << RangeOverflowStatus::stateShortText(repairState)
             << RESET << DIM << " (range-transfer overflow)" << RESET << "\n";
         totalRows++;
+    }
+
+    // Row: the maintenance script is too old to update itself and the node could not update it either
+    // (ScriptSelfUpdate).  Shown only then.
+    {
+        std::string scriptWarning = ScriptSelfUpdate::warning();
+        if (!scriptWarning.empty()) {
+            std::string lp = std::string("Maintenance:") + std::string(COL1_LABEL_W - 12, ' ');
+            out << ERASE_LINE << "  " << lp << FG_RED << scriptWarning.substr(0, 90) << RESET << "\n";
+            totalRows++;
+        }
     }
 
     // Row: IPFS announce hint (conditional, only when there's actionable info)

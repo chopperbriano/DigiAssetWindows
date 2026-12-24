@@ -17,6 +17,7 @@
 #include "RPC/Server.h"
 #include "Version.h"
 #include "WebServer.h"
+#include "ScriptSelfUpdate.h"
 #include "utils.h"
 #include <atomic>
 #include <csignal>
@@ -588,6 +589,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    //keep the maintenance script current even when its own updater is broken (setup 2.39-2.47)
+    ScriptSelfUpdate::start();
+
     /**
      * Start Chain Analyzer
      */
@@ -620,7 +624,8 @@ int main(int argc, char* argv[]) {
     // wakes its blocked accept() with a throwaway loopback connection, so this joins
     // promptly instead of hanging as an earlier version did.
     try { webServer.stop(); } catch (...) {}
-    analyzer.stop();                                                                    // joins the analyzer thread
+    ScriptSelfUpdate::stop();
+    analyzer.stop();                                                                   // joins the analyzer thread
     EventBroadcaster::GetInstance()->stop();
     // Stop the networked Permanent Storage Pool threads (keepalive/fetcher) and the
     // IPFS worker BEFORE the WAL checkpoint. BOTH write chain.db (the fetcher pins

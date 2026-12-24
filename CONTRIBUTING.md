@@ -4,15 +4,15 @@ This document provides guidelines and instructions for working with this Windows
 
 ## Project Focus
 
-This fork is specifically focused on making the upstream DigiAsset Core compile and work on Windows using Visual Studio and MSVC. We do not intend to develop new features, but rather maintain compatibility with the upstream project while ensuring it works properly on Windows.
+This fork makes the upstream DigiAsset Core compile and work on Windows using Visual Studio and MSVC. Around the node it adds an installer and maintenance scripts, a console dashboard and web console, a Permanent Storage Pool server, and fast-sync snapshots. Anything that decides how the chain and its assets are read (protocol and consensus rules) is kept identical to upstream DigiAsset Core.
 
 ## Windows-Specific Changes
 
 The following modifications were made to port DigiAsset Core to Windows:
 
 ### Compiler and Language Standard Compatibility
-- Made the codebase strictly C++11 compliant for MSVC compatibility
-- Removed C++20 designated initializers which were allowed as extensions in GCC/Clang but not in MSVC
+- MSVC builds at C++20 (root `CMakeLists.txt`), because upstream uses designated initializers, which MSVC accepts only at C++20; `/Zc:char8_t-` keeps `u8""` literals as `const char[]`
+- The Linux build (`linux/CMakeLists.txt`) also builds at C++20
 - Ensured ABI compatibility between the project and its dependencies by maintaining consistent C++ standard usage
 - This was critical as MSVC doesn't maintain ABI compatibility between different C++ standards (e.g., Json::String had different memory layouts when compiled with different standards)
 - Resolved compiler and platform specific warnings and errors
@@ -25,7 +25,7 @@ The following modifications were made to port DigiAsset Core to Windows:
 ### External Dependencies
 - Compiled our own version of jsoncpp in order to control the installed "include" path
 - Forked and modified libjson-rpc-cpp to ensure Windows compatibility
-- Configured vcpkg for managing Windows dependencies
+- Replaced libcurl, OpenSSL, SQLite3 and similar libraries with vendored sources or Windows-native code (WinHTTP), so no vcpkg or other package manager is needed (see [BUILDING.md](BUILDING.md))
 - Ensured all dependencies build properly with MSVC
 
 When contributing to this project, please ensure that any changes maintain compatibility with both the upstream codebase and Windows build environment. If you're modifying code that interacts with the operating system, make sure to test it thoroughly on Windows.
@@ -34,7 +34,7 @@ When contributing to this project, please ensure that any changes maintain compa
 
 This fork maintains two primary branches:
 
-- **main**: Contains the Windows-specific implementation using Visual Studio and MSVC
+- **master**: Contains the Windows-specific implementation using Visual Studio and MSVC
 - **upstream-master**: Tracks the upstream DigiAsset Core repository
 
 ## Getting Started
@@ -44,7 +44,7 @@ This fork maintains two primary branches:
 For development work, clone the complete repository history:
 
 ```cmd
-git clone --no-single-branch --recurse-submodules https://github.com/l0stman/DigiAsset_Core.git
+git clone --no-single-branch --recurse-submodules https://github.com/chopperbriano/DigiAssetWindows.git
 ```
 
 This ensures you have access to both branches and all commit history, which is essential for working with upstream changes.
@@ -70,13 +70,13 @@ First, ensure you have a tracking branch set up that follows the upstream reposi
    git pull
    ```
 
-### Merging Upstream Changes into Main
+### Merging Upstream Changes into Master
 
 This workflow is specifically for maintainers of this repository who need to incorporate upstream changes into the Windows implementation.
 
 ```cmd
-# Create a development branch from main
-git checkout -b dev main
+# Create a development branch from master
+git checkout -b dev master
 
 # Rebase the development branch onto upstream-master
 git rebase upstream-master
@@ -84,11 +84,11 @@ git rebase upstream-master
 # Make any necessary adjustments or fixes to resolve conflicts
 # Continue working on the dev branch until everything is working correctly
 
-# Rebase dev onto main (in case main has changed)
-git rebase main
+# Rebase dev onto master (in case master has changed)
+git rebase master
 
-# Merge the development branch into main (should be a fast-forward merge)
-git checkout main
+# Merge the development branch into master (should be a fast-forward merge)
+git checkout master
 git merge dev
 
 # Optionally, delete the development branch when done
@@ -97,17 +97,17 @@ git branch -d dev
 
 **Important:** Do not push the dev branch to the public repository. Keep it private as it might require force pushing during the rebase process. You don't want others to base their work on this temporary branch.
 
-This workflow allows you to integrate upstream changes through rebasing, test and fix any issues on a separate branch, preserve the history of main, and create a clean merge into main.
+This workflow allows you to integrate upstream changes through rebasing, test and fix any issues on a separate branch, preserve the history of master, and create a clean merge into master.
 
 ## Development Workflow
 
-1. Make Windows-specific changes to the `main` branch
+1. Make Windows-specific changes on a branch from `master`
 2. Test thoroughly on Windows
 3. Submit a pull request if appropriate
 
 ## Building for Development
 
-Follow the build instructions in the README.md file, but use the full repository clone command to ensure you have access to all branches and history.
+Follow the build instructions in [BUILDING.md](BUILDING.md) (Linux: [linux/README.md](linux/README.md)), but use the full repository clone command to ensure you have access to all branches and history.
 
 ## Testing
 
@@ -125,7 +125,7 @@ Before submitting changes, ensure:
 ## Submitting Changes
 
 1. Push your changes to your feature branch
-2. Create a pull request against the `main` branch
+2. Create a pull request against the `master` branch
 3. Provide a clear description of the changes and their purpose
 
 ## Questions and Support

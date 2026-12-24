@@ -20,6 +20,38 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
+
+- **Nodes stuck on an old maintenance script get unstuck automatically.** setup 2.39.0 to 2.47.0 (installed before
+  win.157) assigned `$tmp = Join-Path $Tmp ...`; PowerShell names ignore case, so that overwrote the temp-folder
+  variable and every self-update looked for `tmp\setup-latest.ps1\SHA256SUMS` and failed. Those nodes kept updating
+  the exe but stayed on their old setup for good, so the win.161 automatic repair of asset records never reached
+  them. (setup 2.50.0 fixed the bug, but a stuck node could not download the fix.)
+- **The node now updates `setup-digiasset.ps1` itself** (`src/ScriptSelfUpdate.cpp`, Windows only): a few minutes
+  after start and then every 6 hours it downloads the latest release's `SHA256SUMS` and `SHA256SUMS.sig`, checks
+  the signature with the release key (RSA-SHA256 through Windows CNG, the same check the scripts make), downloads
+  `setup-digiasset.ps1` from that same release, checks its hash, and replaces the installed copy only when the
+  release's is a **newer** version (never a downgrade; a newer canary copy stays). The maintenance task's next run
+  uses it. Program updates reached even the stuck nodes, so this reaches them too, and the script can never lock
+  itself out of updates again.
+- **The dashboard says so when it can't:** a red "Maintenance:" row appears only when the installed script is one of
+  the stuck versions and the node could not update it either (no internet, GitHub unreachable...). Details in the log.
+- `tools/release-key.ps1 -CheckKeys` now also checks the node's copy of the release public key, so a key change can
+  never leave the node trusting a different key than the scripts.
+- **The "Asset fix" dashboard row no longer wraps.** The NEEDS RESYNC sentence was wider than the console and
+  overwrote the next row; the dashboard shows a short text now (the web console and status.json keep the full one).
+- **setup 2.51.1:** the "Repair asset records by itself?" question is asked with the other install questions,
+  before any download (in 2.51.0 it came near the end, although the installer promises nothing interrupts after the
+  first questions). The comments in `example.cfg` and in the `config.cfg` setup writes no longer claim `rpcallow*=1`
+  allows everything: since win.160 the coin-picking wallet commands, like Core's key and node-control commands,
+  each need their own `rpcallow<method>=1` line.
+- **Docs brought up to date:** the front page, node and pool setup guides, cheat sheet, contributing and release
+  notes, snapshot and pool READMEs and the architecture notes (the new install question, the Asset fix and
+  Maintenance dashboard rows, `rangeOverflowFix` in status.json, `rangeoverflowrepairfrom`, every node on win.160+
+  before block 24,900,000, upstream now maintained by chopperbriano and RenzoDD, and a number of stale facts).
+- Tests: `ScriptSelfUpdateTest` (a real release's signature is accepted and a tampered one refused, versions compare
+  as numbers, checksum lines), `RangeOverflowStatus.DashboardTextFitsTheRow`.
+
 ## 0.3.3-win.161 — every node shows whether its asset records are repaired; pruned nodes repair themselves (setup 2.51.0)
 
 - **The node shows its range-transfer overflow repair status** (win.159): a new **Asset fix** line on the console

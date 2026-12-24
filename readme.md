@@ -1,6 +1,6 @@
 # DigiAsset for Windows
 
-> **This is a Windows port of [DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core) originally created by [mctrivia](https://github.com/mctrivia).** All core logic, chain analysis, RPC methods, and DigiAsset protocol implementation are their work. This repository only adds Windows (MSVC) build support, platform-specific stubs, and a console dashboard UI.
+> **This is a Windows port of [DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core) created by Matthew Cornelisse ([mctrivia](https://github.com/mctrivia)) and now maintained by chopperbriano and RenzoDD.** All core logic, chain analysis, RPC methods, and DigiAsset protocol implementation are their work. This repository only adds Windows (MSVC) build support, platform-specific stubs, and a console dashboard UI.
 
 **One-liners:** [Install a node](#quick-install-recommended) ·
 [Update & maintain a node](#update--maintain-an-existing-node) ·
@@ -25,6 +25,11 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
   local wallet: a standard address (dgb1q...), or type T for a Taproot one (dgb1p...).
 - It offers **Windows auto-login**, so the node comes back by itself after a
   reboot. Optional.
+- It asks **Repair asset records by itself?** Answer Y (the default) and the
+  maintenance task replaces the node's asset records (`chain.db`) from the published
+  snapshot if the node ever reports it needs a resync, keeping the old file as
+  `chain.db.pre-resync`. Your DigiByte wallet and blockchain are never touched.
+  `-NoAutoResync` answers No.
 - **Forward TCP 4001** on your router to this PC. That is how the pool verifies
   you and pays you.
 - **Walk away.** It installs DigiByte Core, IPFS Desktop and the node, fast-syncs
@@ -55,6 +60,11 @@ run a pool. Full walkthrough: **[NODE-SETUP.md](NODE-SETUP.md)**.
 > 9.26.6 is the oldest release that follows the Thaw Day rules at mainnet block
 > **24,490,000** (about Nov 1 2026); on anything older the node refuses to index past
 > that block. The installer and the maintenance task install 9.26.7 for you.
+
+> **Asset safety rules.** Every node must run **win.160 or later** before mainnet block
+> **24,900,000** (about Jan 11 2027), when the asset safety rules start (the same rules
+> as upstream DigiAsset Core). The node dashboard's **Asset fix:** row should read
+> *repaired*; see [the range-transfer overflow incident](docs/incident-2026-12-range-transfer-overflow.md).
 
 ## Update & maintain an existing node
 
@@ -234,7 +244,7 @@ Reference: [pool/README.md](pool/README.md) (every `pool.cfg` key, verification,
 
 ## Credits
 
-This project is a Windows port of **[DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core)** by **[mctrivia](https://github.com/mctrivia)** and contributors. The core DigiAsset protocol implementation, chain analyzer, RPC interface, database schema, and all blockchain logic are entirely their work.
+This project is a Windows port of **[DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core)** created by **Matthew Cornelisse ([mctrivia](https://github.com/mctrivia))**, now maintained by chopperbriano and RenzoDD, and its contributors. The core DigiAsset protocol implementation, chain analyzer, RPC interface, database schema, and all blockchain logic are entirely their work.
 
 Matthew Cornelisse (mctrivia) also created the original DigiAsset Permanent Storage
 Pool and its protocol. This fork's pool server builds on that design so the

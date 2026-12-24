@@ -88,6 +88,15 @@ New-Item -ItemType Directory -Force C:\snapshots | Out-Null; $b='https://raw.git
 |---|---|
 | **Install / repair / update everything** (fast-sync is automatic on a fresh install) | `.\setup-digiasset.ps1 -PayoutAddress D_YOUR_ADDR` |
 | Install with a new **Taproot** (dgb1p...) payout address made in the wallet | `.\setup-digiasset.ps1 -PayoutAddressType Taproot` |
+| Install without the auto-login offer | `.\setup-digiasset.ps1 -SkipAutologon` |
+| Install, answering No to "Repair asset records by itself?" | `.\setup-digiasset.ps1 -NoAutoResync` |
+| Install on other ports (a second node behind the same router) | `.\setup-digiasset.ps1 -IpfsPort 4002 -DigiBytePort 12025` |
+| **Check this PC** (read-only, changes nothing) | `.\setup-digiasset.ps1 -Mode Check` |
+| Fix DigiByte settings and file permissions only | `.\setup-digiasset.ps1 -Mode Repair` |
+| **Change the ports** on an installed node (asks for them) | `.\setup-digiasset.ps1 -Mode SetPorts` |
+| Restart the node to apply edited settings (asks about DigiByte) | `.\setup-digiasset.ps1 -Mode Restart` |
+| Back up the wallet to Documents\DigiByte Wallet Backup | `.\setup-digiasset.ps1 -Mode BackupWallet` |
+| Uninstall the node (keeps the wallet and blockchain; asks about the rest) | `.\setup-digiasset.ps1 -Mode Uninstall` |
 | **Update the binaries** to latest release | `node\update-binaries.ps1` |
 | **Is it healthy?** (one look) | `node\monitor-node.ps1` |
 | Watch health live | `node\monitor-node.ps1 -Watch` |
@@ -98,8 +107,8 @@ New-Item -ItemType Directory -Force C:\snapshots | Out-Null; $b='https://raw.git
 > On an installed node the installer keeps these helpers directly in `C:\DigiAssetWindows`
 > (e.g. `C:\DigiAssetWindows\update-binaries.ps1`). The maintenance task already updates
 > DigiByte Core and the binaries every 6 h and at boot.
-> `config.cfg` and `digibyte.conf` are locked to Administrators: edit them in Notepad
-> opened with **Run as administrator**.
+> `config.cfg` and `digibyte.conf` can be opened only by the account the node runs under
+> and Administrators, because they hold the RPC password. Edit them in Notepad.
 
 ---
 
