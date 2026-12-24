@@ -20,14 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased — range transfers can no longer create asset units (security fix, 23 Dec 2026)
+## 0.3.3-win.159 — range transfers can no longer create asset units (security fix, 24 Dec 2026)
+
+**Update every node.** Nodes that keep their history repair themselves on the first start (about a minute).
+Pruned nodes (the default) log a CRITICAL "resync" message and need a full resync or a fresh snapshot.
+The whole story, in plain words: [docs/incident-2026-12-range-transfer-overflow.md](docs/incident-2026-12-range-transfer-overflow.md).
 
 - **What was wrong.** `DigiByteTransaction::decodeAssetTransfer` took `(lastOutput + 1) × amount` units from the
   inputs of a range transfer and credited every output with `amount`, in 64-bit arithmetic that wrapped silently.
   On mainnet a range transfer of 17,979,282,722,913,793 units to 1,026 outputs took (1026 × amount) mod 2^64 = **2**
   units and credited each of the 1,026 outputs with 17,979,282,722,913,793: units of *locked* assets created from
   nothing (`La6ChqjmkfymGbEGoga85Gfb3Rwh62RE14rLbr`, `La5hRP2jBxTyjTSj1FBVWKwGS6VH5JWR22tGDb`,
-  `La3cy4DFrf4q6WiPrDRU4zpj6YWTjy1hiuLtSt`; four such
+  `La3cy4DFrf4q6WiPrDRU4zpj6YWTjy1hiuLtSt`, `La5sxpCsyJx6CiJfq4F3ioGZDtSMHNF4BofNQN`, one per transaction; four such
   transactions, the first `3b57f6bd430be307a6ceec5f20b4ea23ab5ef7e7f657c232a35b63c674372214` at block 24,782,330;
   a scan of the whole chain found none earlier). Hundreds of addresses
   now show those counts. Found by DigiStamp's daily audit when imports of these units reached its marketplace.
@@ -47,9 +51,17 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 - **Tests.** `tests/RangeTransferOverflowTest.cpp` (Unit_Tests_run, needs nothing running): the on-chain amount
   bytes `ff e0 0f f8 03 fe 01` decode to 17,979,282,722,913,793; the old arithmetic wrapped to 2; those totals are
   now refused; ordinary totals are unchanged.
-- **Upstream.** The same code is in DigiAsset Core (mctrivia). To be reported privately before anything is public.
+- **Tested on a real node.** The snapshot box (synced, unpruned) re-read blocks 24,782,330 to 24,792,792 in 31
+  seconds. Before and after, every asset's total holdings were measured over RPC: the four assets above went back to
+  what really exists (for example `La5sxp…`: 18,446,744,073,709,551,618 = 1,026 × the sprayed amount, back to
+  17,979,282,722,913,793), none of the 3,059 sprayed outputs still unspent holds units, and none of the other 5,975
+  assets changed. A range transfer never changes an asset's total, so that comparison is exact.
+- **Also:** saving a database flag for the first time no longer logs "no more rows available" (harmless, but it
+  appeared next to the repair message).
+- **Upstream.** The same code is in DigiAsset Core (mctrivia). Reported privately in security advisory
+  GHSA-4j46-hmc6-g4qf; the fix is merged into DigiAsset Core's `development` branch with Matthew's agreement.
 
-## Unreleased — pool watchdog starts the whole stack (pool-autostart 1.1.0, stop-node 1.6.0)
+## win.159 — pool watchdog starts the whole stack (pool-autostart 1.1.0, stop-node 1.6.0)
 
 - **A pool box set up without `setup-digiasset.ps1` came back only partly after a
   reboot.** That kind of box has no `DigiStampWallet` / `DigiStampNode` tasks, so
