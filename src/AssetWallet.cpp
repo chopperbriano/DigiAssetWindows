@@ -7,6 +7,7 @@
 #include "Database.h"
 #include "DigiAssetRules.h"
 #include "DigiByteCore.h"
+#include "Log.h"
 #include "RPC/Server.h" //for the RPC_ error code constants
 #include <algorithm>
 #include <chrono>
@@ -387,14 +388,25 @@ namespace AssetWallet {
         bool lockedUnconfirmed;
         vector<txout_t> toLock = coinsToProtect(dgb, main->getDatabase(), nullptr, lockedUnconfirmed);
         if (!toLock.empty()) dgb->lockunspent(false, toLock);
+        Json::Value result;
         try {
-            Json::Value result = dgb->sendcommand(method, params);
-            if (!toLock.empty()) dgb->lockunspent(true, toLock);
-            return result;
+            result = dgb->sendcommand(method, params);
         } catch (...) {
             if (!toLock.empty()) dgb->lockunspent(true, toLock);
             throw;
         }
+        //The send has gone through: report it as sent even if the unlock fails, or the caller is
+        //told it failed and may send again.  A coin left locked is safe and freed by restarting Core.
+        if (!toLock.empty()) {
+            try {
+                dgb->lockunspent(true, toLock);
+            } catch (const std::exception& e) {
+                Log::GetInstance()->addMessage(method + " was sent, but unlocking the asset coins afterwards failed (" +
+                                                       e.what() + "); restart DigiByte Core to release them",
+                                               Log::WARNING);
+            }
+        }
+        return result;
     }
 
     uint64_t estimateMinerFee(const DigiByteTransaction& tx) {

@@ -804,7 +804,10 @@ namespace RPC {
      */
     bool Server::isCoreAdminMethod(const string& method) {
         //DigiByte Core commands that give away keys, read or write files on the Core machine,
-        //swap or reconfigure the wallet, or take the node or its network down.  Forwarded only
+        //swap or reconfigure the wallet, or take the node or its network down - and the wallet
+        //commands that choose coins themselves, which could spend a coin carrying assets as plain
+        //DGB and destroy them (send, sendtoaddress and sendmany are wrapped by this project's own
+        //methods instead, with every asset coin locked first).  Forwarded only
         //when the config names them one by one (rpcallow<method>=1); "allow all"(rpcallow*=1,
         //which the first-run setup offers) does not reach them.  Nothing this node or its scripts
         //run needs them through this port: the scripts that back up or load wallets talk to
@@ -822,7 +825,11 @@ namespace RPC {
                 //node and network control
                 "stop", "setban", "clearbanned", "addnode", "disconnectnode", "setnetworkactive",
                 "invalidateblock", "reconsiderblock", "preciousblock", "pruneblockchain", "logging",
-                "setmocktime", "submitblock", "submitheader", "generatetoaddress", "generateblock"};
+                "setmocktime", "submitblock", "submitheader", "generatetoaddress", "generateblock",
+                //wallet commands that pick coins themselves (asset coins are not protected there),
+                //and lockunspent, which could unlock the coins a protected send just locked
+                "fundrawtransaction", "walletcreatefundedpsbt", "bumpfee", "psbtbumpfee", "sendall",
+                "lockunspent"};
         return (methods.find(method) == methods.end()) && (adminMethods.count(method) > 0);
     }
 
