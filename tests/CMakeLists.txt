@@ -142,7 +142,9 @@ set(UNIT_TESTS
     # Asset transfer safety rules (ASSET_SAFETY_RULES_HEIGHT), below and above the height.
     AssetSafetyRulesTest.cpp
     # The range-overflow repair status shown by the dashboard, web console and status.json.
-    RangeOverflowStatusTest.cpp)
+    RangeOverflowStatusTest.cpp
+    # The node keeps the maintenance script current itself (signature, versions, checksums).
+    ScriptSelfUpdateTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)
