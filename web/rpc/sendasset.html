@@ -17,7 +17,7 @@
 <tbody valign="top">
 <tr><td>1</td><td>address</td><td>string</td><td>required</td><td>Recipient address or DigiByte domain.</td></tr>
 <tr><td>2</td><td>asset</td><td>string or numeric</td><td>required</td><td>Asset to send, given as an assetId (string) or assetIndex (integer). Assets with more than one index (unlocked assets whose id does not start with "Ua") must be identified by assetIndex.</td></tr>
-<tr><td>3</td><td>amount</td><td>numeric or string</td><td>required</td><td>Amount to send in display units (an integer, decimal number, or numeric string).</td></tr>
+<tr><td>3</td><td>amount</td><td>numeric or string</td><td>required</td><td>Amount to send in display units (an integer, decimal number, or numeric string). A number must be an exact count of units (no more decimals than the asset has, at most 15 digits) or it is refused, never rounded; send a string to be safe.</td></tr>
 <tr><td>4</td><td>options</td><td>object</td><td>optional</td><td>Object with optional members: "changeAddress" (string) the address asset change should go to, defaulting to a new wallet change address; "dryrun" (bool, default false) build the transaction and return the cost breakdown WITHOUT broadcasting.</td></tr>
 </tbody>
 </table>
