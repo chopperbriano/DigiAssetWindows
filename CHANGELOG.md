@@ -20,6 +20,14 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased
+
+- **An asset amount given as a number is never rounded.** `sendasset`, `sendmanyassets`, `burnasset`, `issueasset`
+  and `reissueasset` rounded a JSON number to the asset's decimals, so `1.5` of an asset with no decimals sent 2.
+  A number that is not an exact count of units, or that needs more than 15 digits, is now refused, and the error
+  suggests sending it as a string. Strings were always exact, and the desktop app sends strings. Same fix as
+  DigiAsset Core (PR #30).
+
 ## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
 
 - **Nodes stuck on an old maintenance script get unstuck automatically.** setup 2.39.0 to 2.47.0 (installed before
