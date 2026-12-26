@@ -32,7 +32,10 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   it removes, that it runs once, that it retries after a failure, that it leaves a pruned node alone), using a small
   fake DigiByte Core (`tests/FakeDigiByteCore.h`). `AssetSafetyRulesTest` adds royalty arithmetic below and at block
   24,900,000 and issuance rules that point outside the transaction; `MalformedChainDataTest` adds unreadable
-  OP_RETURNs in each decoder. No program change.
+  OP_RETURNs in each decoder.
+- An empty binary value read from the database (SQLite hands it back as a null pointer) was copied with `memcpy`
+  from null, which is undefined even for 0 bytes. Never seen to misbehave; found by the Linux sanitizer build running
+  the new tests. `Blob` now copies only when there is something to copy.
 
 ## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
 
