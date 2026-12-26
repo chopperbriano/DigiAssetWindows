@@ -241,6 +241,7 @@ private:
     void processTX(const std::string& txid, unsigned int height);//parse one tx, store it, note changed addresses
 
     friend class Database; //so database can modify state
+    friend class RangeOverflowRepairHarness; //tests/RangeOverflowReplayTest.cpp runs the start up and one transaction
 
 protected:
     //watchdog controls.  Protected rather than private only so the tests can drive them without

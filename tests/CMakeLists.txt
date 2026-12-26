@@ -144,7 +144,10 @@ set(UNIT_TESTS
     # The range-overflow repair status shown by the dashboard, web console and status.json.
     RangeOverflowStatusTest.cpp
     # The node keeps the maintenance script current itself (signature, versions, checksums).
-    ScriptSelfUpdateTest.cpp)
+    ScriptSelfUpdateTest.cpp
+    # The four mainnet range-overflow transactions replayed through decoder and database, and the
+    # one-time repair run against them (from DigiAsset Core; a fake DigiByte Core, needs nothing running).
+    RangeOverflowReplayTest.cpp FakeDigiByteCore.h)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)

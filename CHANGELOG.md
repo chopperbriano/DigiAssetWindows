@@ -20,13 +20,19 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased
+## 0.3.3-win.163 — asset amounts are never rounded
 
 - **An asset amount given as a number is never rounded.** `sendasset`, `sendmanyassets`, `burnasset`, `issueasset`
   and `reissueasset` rounded a JSON number to the asset's decimals, so `1.5` of an asset with no decimals sent 2.
   A number that is not an exact count of units, or that needs more than 15 digits, is now refused, and the error
   suggests sending it as a string. Strings were always exact, and the desktop app sends strings. Same fix as
   DigiAsset Core (PR #30).
+- Tests from DigiAsset Core (PR #30): `RangeOverflowReplayTest` replays the four mainnet range-overflow
+  transactions from RPC reply through the decoder into the database, then runs the one-time repair against them (what
+  it removes, that it runs once, that it retries after a failure, that it leaves a pruned node alone), using a small
+  fake DigiByte Core (`tests/FakeDigiByteCore.h`). `AssetSafetyRulesTest` adds royalty arithmetic below and at block
+  24,900,000 and issuance rules that point outside the transaction; `MalformedChainDataTest` adds unreadable
+  OP_RETURNs in each decoder. No program change.
 
 ## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
 
