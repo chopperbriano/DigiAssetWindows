@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 class FakeDigiByteCore {
     using tcp = boost::asio::ip::tcp;
@@ -30,13 +31,23 @@ class FakeDigiByteCore {
     std::mutex _mutex;
     std::map<std::string, Json::Value> _transactions;
     std::set<unsigned int> _failBlockHash;
+    std::map<unsigned int, std::vector<std::string>> _blockTransactions;
+    unsigned int _tip = 30000000;
+    std::map<std::string, Json::Value> _replies;
+    std::map<std::string, std::vector<Json::Value>> _calls;
     std::thread _thread; //last, so everything above exists before it runs
 
     ///@return false if the command should be answered with an error
     bool answer(const std::string& method, const Json::Value& params, Json::Value& result) {
         std::lock_guard<std::mutex> lock(_mutex);
+        _calls[method].push_back(params);
+        auto reply = _replies.find(method);
+        if (reply != _replies.end()) {
+            result = reply->second;
+            return true;
+        }
         if (method == "getblockcount") {
-            result = 30000000;
+            result = _tip;
             return true;
         }
         if (method == "listwallets") {
@@ -47,6 +58,17 @@ class FakeDigiByteCore {
             unsigned int height = params[0].asUInt();
             result = blockHash(height);
             return (_failBlockHash.count(height) == 0);
+        }
+        if (method == "getblock") {
+            unsigned int height = std::stoul(params[0].asString());
+            result["hash"] = blockHash(height);
+            result["height"] = height;
+            result["confirmations"] = _tip - height + 1;
+            result["time"] = 1797963309;
+            result["tx"] = Json::arrayValue;
+            for (const auto& txid: _blockTransactions[height]) result["tx"].append(txid);
+            if (height < _tip) result["nextblockhash"] = blockHash(height + 1);
+            return true;
         }
         if (method == "getrawtransaction") {
             auto it = _transactions.find(params[0].asString());
@@ -140,6 +162,29 @@ public:
     void addTransaction(const Json::Value& tx) {
         std::lock_guard<std::mutex> lock(_mutex);
         _transactions[tx["txid"].asString()] = tx;
+    }
+
+    ///Put a transaction in a block, whether or not the fake can answer for it
+    void addToBlock(unsigned int height, const std::string& txid) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _blockTransactions[height].push_back(txid);
+    }
+
+    void setTip(unsigned int height) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _tip = height;
+    }
+
+    ///Always answer method with result, for wallet commands a test only needs to see happen
+    void setReply(const std::string& method, const Json::Value& result) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _replies[method] = result;
+    }
+
+    ///Parameters of every call made to method so far
+    std::vector<Json::Value> calls(const std::string& method) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _calls[method];
     }
 
     void failBlockHash(unsigned int height, bool fail) {

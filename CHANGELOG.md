@@ -20,6 +20,16 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased
+
+- **A chain reorganisation is noticed after a restart or a sync error.** The node compares its own record of its
+  newest block with DigiByte Core's to see that the chain was reorganised. After a restart or an error it took both from
+  DigiByte Core, so they always matched. If two or more blocks had been replaced meanwhile, what the replaced blocks
+  below the newest one had recorded stayed in the database. It now uses its own record, as DigiAsset Core does
+  (PR #36). This does not correct records an earlier version already left behind.
+- Tests: `ReorgRecoveryTest` covers a reorganisation while the node was stopped and during an error, and that no
+  block is skipped after an error. `tests/FakeDigiByteCore.h` is brought up to date with DigiAsset Core's.
+
 ## 0.3.3-win.163 — asset amounts are never rounded
 
 - **An asset amount given as a number is never rounded.** `sendasset`, `sendmanyassets`, `burnasset`, `issueasset`
