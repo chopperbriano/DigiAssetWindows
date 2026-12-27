@@ -155,7 +155,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.51.1'
+$SCRIPT_VERSION = '2.51.2'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -3401,10 +3401,33 @@ function Get-DgbRpcPort {
     return $RpcPort
 }
 
+# Windows services that really run kubo. Judged by the program the service starts, not its name:
+# Intel's driver package installs "ipfsvc" (Intel(R) Innovation Platform Framework Service,
+# ipf_uf.exe) on many PCs, and matching names on "ipfs" took it for an IPFS node and stopped the
+# install. A service wrapper (NSSM) is looked through to the program it runs; any other wrapper
+# counts only when the service is named ipfs/kubo as a whole word.
+function Get-KuboServices {
+    $isKubo = { param([string]$exe) $leaf = [IO.Path]::GetFileName($exe); ($leaf -match '^(ipfs|kubo)(\.exe)?$') -or ($exe -match '\\(kubo|go-ipfs)\\') }
+    $found = @()
+    foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+        $cmd = "$($s.PathName)".Trim()
+        $exe = if ($cmd -match '^"([^"]+)"') { $Matches[1] } elseif ($cmd -match '^(.+?\.exe)\b') { $Matches[1] } else { $cmd }
+        $leaf = [IO.Path]::GetFileName($exe)
+        $kubo = & $isKubo $exe
+        if (-not $kubo -and $leaf -ieq 'nssm.exe') {
+            try { $app = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)\Parameters" -ErrorAction Stop).Application; $kubo = & $isKubo "$app" } catch {}
+        } elseif (-not $kubo -and $exe -notmatch '\\Windows\\') {
+            $kubo = ($s.Name -match '\b(ipfs|kubo)\b') -or ($s.DisplayName -match '\b(ipfs|kubo)\b')
+        }
+        if ($kubo) { $found += (Get-Service -Name $s.Name -ErrorAction SilentlyContinue) }
+    }
+    return @($found | Where-Object { $_ })
+}
+
 # A kubo that is NOT IPFS Desktop's: ipfs.exe run by hand or as a Windows service.
 function Find-ExternalKubo {
     $procs = @(Get-Process ipfs -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ($_.Path -notmatch '\\IPFS Desktop\\') } catch { $false } })
-    $svc = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'ipfs|kubo' -or $_.DisplayName -match 'ipfs|kubo' })
+    $svc = @(Get-KuboServices)
     $apiUp = Test-IpfsUp
     $desktop = Test-IpfsDesktopInstalled
     $ext = ($procs.Count -gt 0) -or ($svc.Count -gt 0) -or ($apiUp -and -not $desktop)
@@ -3787,7 +3810,15 @@ function Invoke-Install {
         $how = if ($kubo.Service) { "the Windows service '$($kubo.Service.Name)'" } elseif ($kubo.Path) { $kubo.Path } else { "the IPFS answering at $(Get-IpfsApi)" }
         Log "  using the IPFS already on this PC ($how, kubo $($kubo.Version)) - IPFS Desktop is not installed beside it." 'OK'
         if ($kubo.Path) { Add-ProgramAllowRule 'IPFS (kubo)' $kubo.Path }
-        if (-not $kubo.ApiUp) { throw "the IPFS on this PC is not answering at $(Get-IpfsApi) - start it (or set its API to that address) and run the installer again." }
+        # A kubo service that is merely stopped is started (starting is not taking it over; it is still never stopped from here).
+        if (-not $kubo.ApiUp -and $kubo.Service -and $kubo.Service.Status -ne 'Running') {
+            Log "  the IPFS service '$($kubo.Service.Name)' is not running - starting it..." 'STEP'
+            try { Start-Service -Name $kubo.Service.Name -ErrorAction Stop } catch { Log "  could not start it: $($_.Exception.Message)" 'WARN' }
+            for ($i = 0; $i -lt 20 -and -not (Test-IpfsUp); $i++) { Start-Sleep -Seconds 3 }
+            $kubo.ApiUp = Test-IpfsUp
+            if ($kubo.ApiUp) { try { $kubo.Version = (Invoke-RestMethod -Uri ((Get-IpfsApi) + 'version') -Method Post -TimeoutSec 10).Version } catch {} }
+        }
+        if (-not $kubo.ApiUp) { throw "the IPFS on this PC ($how) is not answering at $(Get-IpfsApi) - start it (or set its API to that address) and run the installer again." }
         if ($kubo.Version -and (Test-Newer '0.25.0' $kubo.Version)) {
             Log "  kubo $($kubo.Version) can't sign the pool's identity check (0.25 or newer can). Update it, or the pool stops paying this node once its grace period ends." 'WARN'
         }
