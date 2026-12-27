@@ -281,7 +281,6 @@ void ChainAnalyzer::startupFunction() {
     _state = INITIALIZING;
     AppMain* main = AppMain::GetInstance();
     Database* db = main->getDatabase();
-    DigiByteCore* dgb = main->getDigiByteCore();
 
     //find block we left off at
     _height = db->getBlockHeight();
@@ -305,7 +304,9 @@ void ChainAnalyzer::startupFunction() {
     db->disableWriteVerification();
     _writeVerificationRestored = false;
 
-    _nextHash = dgb->getBlockHash(_height);
+    //our own record of that block, not the node's: phaseRewind() compares it to the node's to notice a
+    //reorganisation that happened while we were not running
+    _nextHash = db->getBlockHash(_height);
 
     //clear the block we left off on just in case it was partially processed
     log->addMessage("Repairing database from shutdown");
@@ -563,7 +564,6 @@ void ChainAnalyzer::mainFunction() {
             _errorCount++;
             AppMain* main = AppMain::GetInstance();
             Database* db = main->getDatabase();
-            DigiByteCore* dgb = main->getDigiByteCore();
             // Explain WHAT failed, WHY, and HOW we recovered - "Recovered from
             // error" alone tells the operator nothing. Log this BEFORE the recovery
             // DB/RPC calls so that if THOSE throw (a persistent DB/RPC fault) the
@@ -600,7 +600,7 @@ void ChainAnalyzer::mainFunction() {
             }
 
             _height = db->getBlockHeight();          // last fully-committed block (good)
-            _nextHash = dgb->getBlockHash(_height);
+            _nextHash = db->getBlockHash(_height);   // ours, so phaseRewind() still notices a reorg
             db->clearBlocksAboveHeight(_height);     // discard the partially-written failed block
         }
         _lastPassFailed = false;   //a pass that reaches here did not throw

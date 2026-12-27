@@ -242,6 +242,7 @@ private:
 
     friend class Database; //so database can modify state
     friend class RangeOverflowRepairHarness; //tests/RangeOverflowReplayTest.cpp runs the start up and one transaction
+    friend class ReorgHarness; //tests/ReorgRecoveryTest.cpp runs the start up and single passes
 
 protected:
     //watchdog controls.  Protected rather than private only so the tests can drive them without

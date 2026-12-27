@@ -147,7 +147,9 @@ set(UNIT_TESTS
     ScriptSelfUpdateTest.cpp
     # The four mainnet range-overflow transactions replayed through decoder and database, and the
     # one-time repair run against them (from DigiAsset Core; a fake DigiByte Core, needs nothing running).
-    RangeOverflowReplayTest.cpp FakeDigiByteCore.h)
+    RangeOverflowReplayTest.cpp FakeDigiByteCore.h
+    # A chain reorganisation while the node was stopped or recovering from an error (same fake).
+    ReorgRecoveryTest.cpp)
 
 add_executable(Unit_Tests_run ${UNIT_TESTS})
 target_link_libraries(Unit_Tests_run digiasset_core_lib)
