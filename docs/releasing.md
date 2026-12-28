@@ -137,7 +137,7 @@ The first line of `SHA256SUMS` names the release it belongs to, and is covered b
 signature:
 
 ```
-# release v0.3.3-win.156
+# release v1.0.0-win.165
 <sha256>  DigiAssetPoolServer.exe
 ...
 ```

@@ -1,6 +1,8 @@
+<img src="bin/images/logo.svg" alt="DigiAsset Core logo" width="96">
+
 # DigiAsset for Windows
 
-> **This is a Windows port of [DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core) created by Matthew Cornelisse ([mctrivia](https://github.com/mctrivia)) and now maintained by chopperbriano and RenzoDD.** All core logic, chain analysis, RPC methods, and DigiAsset protocol implementation are their work. This repository only adds Windows (MSVC) build support, platform-specific stubs, and a console dashboard UI.
+> **This is a Windows port of [DigiAsset Core](https://github.com/DigiAsset-Core/DigiAsset_Core) v1.0.0 created by Matthew Cornelisse ([mctrivia](https://github.com/mctrivia)) and now maintained by chopperbriano and RenzoDD.** All core logic, chain analysis, RPC methods, and DigiAsset protocol implementation are their work. This repository only adds Windows (MSVC) build support, platform-specific stubs, and a console dashboard UI.
 
 **One-liners:** [Install a node](#quick-install-recommended) ·
 [Update & maintain a node](#update--maintain-an-existing-node) ·
@@ -35,7 +37,8 @@ iwr https://raw.githubusercontent.com/chopperbriano/DigiAssetWindows/master/setu
 - **Walk away.** It installs DigiByte Core, IPFS Desktop and the node, fast-syncs
   from the published snapshot, and keeps itself updated.
 - The three apps go in **Start > DigiAsset for Windows**. On Windows 11 they are also
-  pinned to the taskbar from your next sign-in.
+  pinned to the taskbar from your next sign-in. The same folder has *Node Console
+  (opens in your browser)*: the live dashboard at http://localhost:8090.
 - The wallet is set to open every time DigiByte starts, and a **backup is saved to
   Documents\DigiByte Wallet Backup** (it offers to copy it to a USB stick). Copy it
   off the PC.

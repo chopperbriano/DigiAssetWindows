@@ -139,7 +139,8 @@ to fix.
 
 Other quick checks:
 
-- **In your browser — the Node Console:** open **http://localhost:8090**. It's a
+- **In your browser — the Node Console:** open **http://localhost:8090** (or Start >
+  DigiAsset for Windows > *Node Console*). It's a
   live dashboard of your node: sync progress, DigiAssets indexed + latest
   issuances, IPFS serving, permanent-storage coverage, **DigiByte network + wallet**
   (balance, peers, verification %), and your **pool status + payout**. A second

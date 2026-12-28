@@ -16,10 +16,10 @@
 #define STRINGIFY(x) #x
 #define TO_STRING(x) STRINGIFY(x)
 
-// Full version string: "0.3.0-win.1"
+// Full version string: "1.0.0-win.165"
 #define VERSION_STRING (TO_STRING(MAJOR_VERSION) "." TO_STRING(MINOR_VERSION) "." TO_STRING(PATCH_VERSION) "-win." TO_STRING(WIN_BUILD))
 
-// Upstream-only version string: "0.3.0"
+// Upstream-only version string: "1.0.0"
 #define UPSTREAM_VERSION_STRING (TO_STRING(MAJOR_VERSION) "." TO_STRING(MINOR_VERSION) "." TO_STRING(PATCH_VERSION))
 
 // Product name
