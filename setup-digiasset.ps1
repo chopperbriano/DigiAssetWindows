@@ -155,7 +155,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.51.2'
+$SCRIPT_VERSION = '2.51.3'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -2517,7 +2517,7 @@ function Start-Node {
 # its web thread needs a few seconds to bind the socket, so we poll the port for
 # readiness first and don't open a dead tab. Port comes from config.cfg's webport
 # (default 8090). Never fatal - a failure here just means the user opens it by hand.
-function Open-WebConsole {
+function Get-WebConsolePort {
     $port = 8090
     try {
         if (Test-Path $NodeConfig) {
@@ -2525,6 +2525,10 @@ function Open-WebConsole {
             if ($m) { $port = [int]$m.Matches[0].Groups[1].Value }
         }
     } catch {}
+    return $port
+}
+function Open-WebConsole {
+    $port = Get-WebConsolePort
     $url = "http://localhost:$port"
 
     # Poll for the web server (up to ~20s) so the browser lands on a live page.
@@ -4374,7 +4378,14 @@ function Set-ToolShortcuts {
             $lnk.TargetPath = $t.exe; $lnk.Arguments = $t.args; $lnk.WorkingDirectory = $DigiAssetDir; $lnk.IconLocation = $t.icon
             $lnk.Save(); $n++
         }
-        if ($n) { Log "  + Start menu: DigiAsset for Windows > settings, restart, status, wallet backup, uninstall ($n added)." 'OK' }
+        # The web console (dashboard + RPC reference) as an internet shortcut with the
+        # node's logo. Rewritten when the port in config.cfg changes.
+        $url = "http://localhost:$(Get-WebConsolePort)"
+        $web = Join-Path $AppFolder 'Node Console (opens in your browser).url'
+        $want = "[InternetShortcut]`r`nURL=$url`r`nIconFile=$NodeExe`r`nIconIndex=0`r`n"
+        $have = ''; if (Test-Path $web) { $have = [IO.File]::ReadAllText($web) }
+        if ($have -ne $want) { [IO.File]::WriteAllText($web, $want, [Text.Encoding]::ASCII); $n++ }
+        if ($n) { Log "  + Start menu: DigiAsset for Windows > node console, settings, restart, status, wallet backup, uninstall ($n added)." 'OK' }
     } catch { Log "  (could not create the Start-menu tools: $($_.Exception.Message))" 'WARN' }
 }
 
