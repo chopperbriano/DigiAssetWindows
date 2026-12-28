@@ -20,7 +20,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
-## Unreleased
+## 0.3.3-win.164 — a chain reorganisation is noticed after a restart; installs on PCs with Intel's ipfsvc (setup 2.51.2)
 
 - **Install no longer stops on PCs with Intel's "ipfsvc" service (setup 2.51.2).** Setup took any Windows service
   whose name contained "ipfs" for an IPFS node already on the PC, skipped IPFS Desktop, and then stopped with
@@ -28,7 +28,7 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
   Service* as `ipfsvc` on many recent PCs. A service now counts as IPFS only when the program it runs is kubo
   (`ipfs.exe`, also behind NSSM), or it is named ipfs/kubo as a whole word. A real kubo service that is merely
   stopped is started before setup gives up, and the error names the service. The one-line installer fetches setup
-  from master, so new installs have the fix at once; nodes get 2.51.2 with the next release.
+  from master, so new installs had the fix at once; nodes get 2.51.2 with this release.
 
 - **A chain reorganisation is noticed after a restart or a sync error.** The node compares its own record of its
   newest block with DigiByte Core's to see that the chain was reorganised. After a restart or an error it took both from
