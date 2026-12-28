@@ -155,7 +155,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.51.3'
+$SCRIPT_VERSION = '2.51.4'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -469,7 +469,7 @@ function Test-Newer($latest, $current) {
     if ([string]::IsNullOrWhiteSpace($latest))  { return $false }
     if ([string]::IsNullOrWhiteSpace($current)) { return $true }
     $l = $latest.TrimStart('v'); $c = $current.TrimStart('v')
-    # Our own tags, 0.3.3-win.156: version first, then the win.<N> build number.
+    # Our own tags, 1.0.0-win.165: version first, then the win.<N> build number.
     # [version] can't parse them, and "different means update" would take a node
     # that was moved ahead by hand (a pre-release canary) back to the older latest.
     $lm = [regex]::Match($l, '^(\d+(?:\.\d+){1,3})-win\.(\d+)$')

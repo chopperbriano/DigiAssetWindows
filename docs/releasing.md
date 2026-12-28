@@ -51,7 +51,7 @@ workflow, and that is deliberate — see [Why there is no CI release](#why-there
 5. **Canary.** Install it on your own node and the pool box first:
 
    ```
-   powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\update-binaries.ps1 -Tag v0.3.3-win.<N>
+   powershell -ExecutionPolicy Bypass -File C:\DigiAssetWindows\update-binaries.ps1 -Tag v1.0.0-win.<N>
    ```
 
    (add `-IncludePool` on the pool box). Leave it running for a day: node log, dashboard,
@@ -60,7 +60,7 @@ workflow, and that is deliberate — see [Why there is no CI release](#why-there
 6. **Promote it.** When it's been quiet, mark it as the latest release:
 
    ```
-   gh release edit v0.3.3-win.<N> --repo chopperbriano/DigiAssetWindows --prerelease=false --latest
+   gh release edit v1.0.0-win.<N> --repo chopperbriano/DigiAssetWindows --prerelease=false --latest
    ```
 
    Every node's maintenance task picks it up within about 6 hours. If something went wrong
@@ -137,7 +137,7 @@ The first line of `SHA256SUMS` names the release it belongs to, and is covered b
 signature:
 
 ```
-# release v0.3.3-win.156
+# release v1.0.0-win.165
 <sha256>  DigiAssetPoolServer.exe
 ...
 ```

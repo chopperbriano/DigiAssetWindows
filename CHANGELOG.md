@@ -16,12 +16,16 @@ source copy, so the project builds and runs without any external `vcpkg` or
 system packages beyond a standard Visual Studio 2022 installation plus the
 Boost NuGet package.
 
-Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
+Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to win.164 the upstream part was 0.3.3.
 
 ---
 
 ## Unreleased
 
+- **Version 1.0.0.** DigiAsset Core upstream is now v1.0.0, so DigiAsset for Windows follows: the next release is
+  `1.0.0-win.165` (tag `v1.0.0-win.165`) instead of `0.3.3-win.165`. The `win.<N>` build number carries on.
+  Nodes take it as an update as usual: setup compares the upstream version first, so 1.0.0 is newer than 0.3.3.
+  The readme, release docs, RPC reference pages and code comments show the new version.
 - **The DigiAsset Core logo on Windows.** `DigiAssetWindows.exe`, `DigiAssetWindows-cli.exe` and
   `DigiAssetPoolServer.exe` now carry the upstream logo (`docs/images/logo.svg`) as their icon, in sizes from
   16 to 256 px. It shows in Explorer, on the taskbar pin, in Task Manager and on the console window, where

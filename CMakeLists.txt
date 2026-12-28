@@ -88,14 +88,13 @@ else()
 endif()
 
 # Set version number
-# Upstream version. Deliberately held at 0.3.3 even though this carries the
-# upstream asset_features (which upstream calls v1.0.0) and the new PSPs. This
-# fork stays on the 0.3.3-win.<N> scheme by choice - the WIN_BUILD counter below
-# is the real per-release version and just keeps incrementing. Not adopting a
-# 1.0.0 label. (Upstream is now on 1.0.1; still not adopted.)
-SET(MAJOR_VERSION 0)
-SET(MINOR_VERSION 3)
-SET(PATCH_VERSION 3)
+# Upstream version: DigiAsset Core v1.0.0 (tagged 2026-12). Releases are
+# <upstream>-win.<N>; the WIN_BUILD counter below is the real per-release version
+# and keeps incrementing across upstream versions. Nodes compare the upstream part
+# first (setup's Test-Newer), so 1.0.0-win.<N> is newer than any 0.3.3-win.<N>.
+SET(MAJOR_VERSION 1)
+SET(MINOR_VERSION 0)
+SET(PATCH_VERSION 0)
 SET(SO_VERSION    0)
 
 # Windows port build number (increment for each Windows-specific release).

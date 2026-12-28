@@ -276,7 +276,7 @@ node at a locally-run `DigiAssetPoolServer.exe`, set
   Dependencies (jsoncpp, libjson-rpc-cpp) are built into `*/install` prefixes and
   found via `CMAKE_PREFIX_PATH`; real Boost + SQLite come from `packages/`.
 - **Versioning:** upstream version is `MAJOR.MINOR.PATCH` (kept in sync with
-  DigiAsset Core), and **`WIN_BUILD`** in `CMakeLists.txt` is the source of truth
+  DigiAsset Core; 1.0.0 from win.165, 0.3.3 before), and **`WIN_BUILD`** in `CMakeLists.txt` is the source of truth
   for the Windows port build number (the `win.<N>` release tag). It is substituted
   into `src/Version.h.in` → the generated (gitignored) `src/Version.h`. Bump
   `WIN_BUILD` per release; never hand-edit the generated header.
