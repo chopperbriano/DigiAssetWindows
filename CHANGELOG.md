@@ -20,6 +20,16 @@ Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
 
 ---
 
+## Unreleased
+
+- **The DigiAsset Core logo on Windows.** `DigiAssetWindows.exe`, `DigiAssetWindows-cli.exe` and
+  `DigiAssetPoolServer.exe` now carry the upstream logo (`docs/images/logo.svg`) as their icon, in sizes from
+  16 to 256 px. It shows in Explorer, on the taskbar pin, in Task Manager and on the console window, where
+  there used to be the plain Windows console icon. The web Node Console shows the logo in its official colours
+  and uses it as the browser-tab icon.
+- **A Node Console entry in the Start menu (setup 2.51.3).** Start > DigiAsset for Windows > *Node Console
+  (opens in your browser)* opens the local dashboard and RPC reference at the `webport` in config.cfg.
+
 ## 0.3.3-win.164 — a chain reorganisation is noticed after a restart; installs on PCs with Intel's ipfsvc (setup 2.51.2)
 
 - **Install no longer stops on PCs with Intel's "ipfsvc" service (setup 2.51.2).** Setup took any Windows service

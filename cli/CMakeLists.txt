@@ -49,6 +49,8 @@ if(WIN32 AND MSVC)
         )
 
   add_executable(DigiAssetWindows-cli main.cpp ${SOURCE_FILES} ${HEADER_FILES})
+  # The DigiAsset Core logo as the program's icon (Explorer, taskbar, console window).
+  target_sources(DigiAssetWindows-cli PRIVATE "${CMAKE_SOURCE_DIR}/bin/images/digiasset.rc")
 
   target_link_libraries(DigiAssetWindows-cli PRIVATE "${CMAKE_SOURCE_DIR}/jsoncpp/install/lib/jsoncpp_static.lib")
   target_link_libraries(DigiAssetWindows-cli PRIVATE "${CMAKE_SOURCE_DIR}/libjson-rpc-cpp/install/lib/jsonrpccpp-common.lib")
