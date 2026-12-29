@@ -613,6 +613,7 @@ void ChainAnalyzer::mainFunction() {
             }
 
             _height = db->getBlockHeight();          // last fully-committed block (good)
+            DigiByteCore* dgb = AppMain::GetInstance()->getDigiByteCore(); //P03-D02 (declaration lost in the win.165 merge)
             //P03-D02: after a reorganisation to a chain with FEWER blocks than the index, Core has
             //no block at _height and getblockhash threw here forever. phaseRewind walks it back.
             //P031-D01: otherwise the stored hash, compared with Core in phaseRewind (see startupFunction)
