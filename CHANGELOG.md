@@ -20,10 +20,10 @@ Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to w
 
 ---
 
-## Unreleased
+## 1.0.0-win.165 — version 1.0.0 to match DigiAsset Core; the DigiAsset Core logo (setup 2.51.4)
 
-- **Version 1.0.0.** DigiAsset Core upstream is now v1.0.0, so DigiAsset for Windows follows: the next release is
-  `1.0.0-win.165` (tag `v1.0.0-win.165`) instead of `0.3.3-win.165`. The `win.<N>` build number carries on.
+- **Version 1.0.0.** DigiAsset Core upstream is now v1.0.0, so DigiAsset for Windows follows: this release is
+  `1.0.0-win.165` (tag `v1.0.0-win.165`), not `0.3.3-win.165`. The `win.<N>` build number carries on.
   Nodes take it as an update as usual: setup compares the upstream version first, so 1.0.0 is newer than 0.3.3.
   The readme, release docs, RPC reference pages and code comments show the new version.
 - **The DigiAsset Core logo on Windows.** `DigiAssetWindows.exe`, `DigiAssetWindows-cli.exe` and
@@ -31,8 +31,8 @@ Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to w
   16 to 256 px. It shows in Explorer, on the taskbar pin, in Task Manager and on the console window, where
   there used to be the plain Windows console icon. The web Node Console shows the logo in its official colours
   and uses it as the browser-tab icon.
-- **A Node Console entry in the Start menu (setup 2.51.3).** Start > DigiAsset for Windows > *Node Console
-  (opens in your browser)* opens the local dashboard and RPC reference at the `webport` in config.cfg.
+- **A Node Console entry in the Start menu (setup 2.51.3; this release ships 2.51.4).** Start > DigiAsset for
+  Windows > *Node Console (opens in your browser)* opens the local dashboard and RPC reference at the `webport` in config.cfg.
 
 ## 0.3.3-win.164 — a chain reorganisation is noticed after a restart; installs on PCs with Intel's ipfsvc (setup 2.51.2)
 
