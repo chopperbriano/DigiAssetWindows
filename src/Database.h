@@ -658,7 +658,7 @@ public:
     std::string getBlockHash(uint height);
     uint getBlockHeight();
     bool isHeightIndexed(unsigned int height); //true if the analyzer has finished processing height
-    void clearBlocksAboveHeight(uint height);
+    bool clearBlocksAboveHeight(uint height); //false if it failed and was rolled back (nothing cleared)
 
     //DigiScript asset API (DSIP-0001) support.  Two additive tables, created idempotently and
     //never part of the dbVersion migration chain: dsanchor (the committed index position) and
@@ -728,6 +728,8 @@ public:
     unsigned int getDigiDollarLastEpoch(); //highest oracle epoch recorded, 0 if none
     unsigned int getDigiDollarSyncHeight();
     void setDigiDollarSyncHeight(unsigned int height);
+    int getRangeOverflowRepairFrom();          //height the range-overflow repair last ran from, 0 if never
+    void setRangeOverflowRepairFrom(int height);
 
     //flag table
     int getBeenPrunedExchangeHistory(); //-1 = never, above=height which anything below may be pruned

@@ -16,9 +16,193 @@ source copy, so the project builds and runs without any external `vcpkg` or
 system packages beyond a standard Visual Studio 2022 installation plus the
 Boost NuGet package.
 
-Version format: `{upstream_version}-win.{build}` (e.g. `0.3.0-win.4`)
+Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to win.164 the upstream part was 0.3.3.
 
 ---
+
+## 1.0.0-win.165 — version 1.0.0 to match DigiAsset Core; the DigiAsset Core logo (setup 2.51.4)
+
+- **Version 1.0.0.** DigiAsset Core upstream is now v1.0.0, so DigiAsset for Windows follows: this release is
+  `1.0.0-win.165` (tag `v1.0.0-win.165`), not `0.3.3-win.165`. The `win.<N>` build number carries on.
+  Nodes take it as an update as usual: setup compares the upstream version first, so 1.0.0 is newer than 0.3.3.
+  The readme, release docs, RPC reference pages and code comments show the new version.
+- **The DigiAsset Core logo on Windows.** `DigiAssetWindows.exe`, `DigiAssetWindows-cli.exe` and
+  `DigiAssetPoolServer.exe` now carry the upstream logo (`docs/images/logo.svg`) as their icon, in sizes from
+  16 to 256 px. It shows in Explorer, on the taskbar pin, in Task Manager and on the console window, where
+  there used to be the plain Windows console icon. The web Node Console shows the logo in its official colours
+  and uses it as the browser-tab icon.
+- **A Node Console entry in the Start menu (setup 2.51.3; this release ships 2.51.4).** Start > DigiAsset for
+  Windows > *Node Console (opens in your browser)* opens the local dashboard and RPC reference at the `webport` in config.cfg.
+
+## 0.3.3-win.164 — a chain reorganisation is noticed after a restart; installs on PCs with Intel's ipfsvc (setup 2.51.2)
+
+- **Install no longer stops on PCs with Intel's "ipfsvc" service (setup 2.51.2).** Setup took any Windows service
+  whose name contained "ipfs" for an IPFS node already on the PC, skipped IPFS Desktop, and then stopped with
+  "the IPFS on this PC is not answering". Intel's driver package installs *Intel(R) Innovation Platform Framework
+  Service* as `ipfsvc` on many recent PCs. A service now counts as IPFS only when the program it runs is kubo
+  (`ipfs.exe`, also behind NSSM), or it is named ipfs/kubo as a whole word. A real kubo service that is merely
+  stopped is started before setup gives up, and the error names the service. The one-line installer fetches setup
+  from master, so new installs had the fix at once; nodes get 2.51.2 with this release.
+
+- **A chain reorganisation is noticed after a restart or a sync error.** The node compares its own record of its
+  newest block with DigiByte Core's to see that the chain was reorganised. After a restart or an error it took both from
+  DigiByte Core, so they always matched. If two or more blocks had been replaced meanwhile, what the replaced blocks
+  below the newest one had recorded stayed in the database. It now uses its own record, as DigiAsset Core does
+  (PR #36). This does not correct records an earlier version already left behind.
+- Tests: `ReorgRecoveryTest` covers a reorganisation while the node was stopped and during an error, and that no
+  block is skipped after an error. `tests/FakeDigiByteCore.h` is brought up to date with DigiAsset Core's.
+
+## 0.3.3-win.163 — asset amounts are never rounded
+
+- **An asset amount given as a number is never rounded.** `sendasset`, `sendmanyassets`, `burnasset`, `issueasset`
+  and `reissueasset` rounded a JSON number to the asset's decimals, so `1.5` of an asset with no decimals sent 2.
+  A number that is not an exact count of units, or that needs more than 15 digits, is now refused, and the error
+  suggests sending it as a string. Strings were always exact, and the desktop app sends strings. Same fix as
+  DigiAsset Core (PR #30).
+- Tests from DigiAsset Core (PR #30): `RangeOverflowReplayTest` replays the four mainnet range-overflow
+  transactions from RPC reply through the decoder into the database, then runs the one-time repair against them (what
+  it removes, that it runs once, that it retries after a failure, that it leaves a pruned node alone), using a small
+  fake DigiByte Core (`tests/FakeDigiByteCore.h`). `AssetSafetyRulesTest` adds royalty arithmetic below and at block
+  24,900,000 and issuance rules that point outside the transaction; `MalformedChainDataTest` adds unreadable
+  OP_RETURNs in each decoder.
+- An empty binary value read from the database (SQLite hands it back as a null pointer) was copied with `memcpy`
+  from null, which is undefined even for 0 bytes. Never seen to misbehave; found by the Linux sanitizer build running
+  the new tests. `Blob` now copies only when there is something to copy.
+
+## 0.3.3-win.162 — the node keeps the maintenance script current itself (setup 2.51.1)
+
+- **Nodes stuck on an old maintenance script get unstuck automatically.** setup 2.39.0 to 2.47.0 (installed before
+  win.157) assigned `$tmp = Join-Path $Tmp ...`; PowerShell names ignore case, so that overwrote the temp-folder
+  variable and every self-update looked for `tmp\setup-latest.ps1\SHA256SUMS` and failed. Those nodes kept updating
+  the exe but stayed on their old setup for good, so the win.161 automatic repair of asset records never reached
+  them. (setup 2.50.0 fixed the bug, but a stuck node could not download the fix.)
+- **The node now updates `setup-digiasset.ps1` itself** (`src/ScriptSelfUpdate.cpp`, Windows only): a few minutes
+  after start and then every 6 hours it downloads the latest release's `SHA256SUMS` and `SHA256SUMS.sig`, checks
+  the signature with the release key (RSA-SHA256 through Windows CNG, the same check the scripts make), downloads
+  `setup-digiasset.ps1` from that same release, checks its hash, and replaces the installed copy only when the
+  release's is a **newer** version (never a downgrade; a newer canary copy stays). The maintenance task's next run
+  uses it. Program updates reached even the stuck nodes, so this reaches them too, and the script can never lock
+  itself out of updates again.
+- **The dashboard says so when it can't:** a red "Maintenance:" row appears only when the installed script is one of
+  the stuck versions and the node could not update it either (no internet, GitHub unreachable...). Details in the log.
+- `tools/release-key.ps1 -CheckKeys` now also checks the node's copy of the release public key, so a key change can
+  never leave the node trusting a different key than the scripts.
+- **The "Asset fix" dashboard row no longer wraps.** The NEEDS RESYNC sentence was wider than the console and
+  overwrote the next row; the dashboard shows a short text now (the web console and status.json keep the full one).
+- **setup 2.51.1:** the "Repair asset records by itself?" question is asked with the other install questions,
+  before any download (in 2.51.0 it came near the end, although the installer promises nothing interrupts after the
+  first questions). The comments in `example.cfg` and in the `config.cfg` setup writes no longer claim `rpcallow*=1`
+  allows everything: since win.160 the coin-picking wallet commands, like Core's key and node-control commands,
+  each need their own `rpcallow<method>=1` line.
+- **Docs brought up to date:** the front page, node and pool setup guides, cheat sheet, contributing and release
+  notes, snapshot and pool READMEs and the architecture notes (the new install question, the Asset fix and
+  Maintenance dashboard rows, `rangeOverflowFix` in status.json, `rangeoverflowrepairfrom`, every node on win.160+
+  before block 24,900,000, upstream now maintained by chopperbriano and RenzoDD, and a number of stale facts).
+- Tests: `ScriptSelfUpdateTest` (a real release's signature is accepted and a tampered one refused, versions compare
+  as numbers, checksum lines), `RangeOverflowStatus.DashboardTextFitsTheRow`.
+
+## 0.3.3-win.161 — every node shows whether its asset records are repaired; pruned nodes repair themselves (setup 2.51.0)
+
+- **The node shows its range-transfer overflow repair status** (win.159): a new **Asset fix** line on the console
+  dashboard ("repaired" in green, "NEEDS RESYNC" in red), an "Asset fix" card in the web console with the four
+  exploited assets' current totals and holders, and `rangeOverflowFix` in `/api/status.json`
+  (`state`: `repaired` / `needsResync` / `retrying` / `off` / `unknown`). `ChainAnalyzer` records the state when
+  the repair step runs; `src/RangeOverflowStatus.cpp` serves all three, so they can't disagree. Totals are counted
+  exactly even past 2^64 (an unrepaired node holds more than that), recounted at most every 5 minutes.
+- **Maintenance restores the asset records of a pruned node by itself** (setup 2.51.0,
+  `Repair-AssetRecordsFromSnapshot`). When `/api/status.json` says `needsResync`, it pauses the supervisor, stops
+  the node, moves `chain.db` aside as `chain.db.pre-resync`, and restores `chain.db` from the published snapshot
+  (checksum-verified, same code as a fresh install's fast-sync). The DigiByte wallet and blockchain are not touched.
+  A failed download puts the old `chain.db` back and tries again next run. Each snapshot is restored at most once:
+  if the node still needs a resync afterwards, it waits for a newer snapshot instead of looping.
+- **Asked on screen at install:** "Repair asset records by itself? (Y/n)". `-NoAutoResync` pre-answers No.
+  Existing installs, which never saw the question, have it on.
+- Tests: `RangeOverflowStatusTest` (exact totals past 2^64, the state names maintenance relies on).
+
+## 0.3.3-win.160 — the same asset rules as DigiAsset Core (block 24,900,000), safer wallet commands
+
+**DigiAssetWindows and DigiAsset Core now decode every asset transaction the same way, now and from block
+24,900,000.** Every node needs this before that block (about 11 January 2027): a node without it can disagree with
+the rest about transactions the new rules treat differently.
+
+- **Asset safety rules from block 24,900,000** (`DigiAssetConstants::ASSET_SAFETY_RULES_HEIGHT`), identical to
+  DigiAsset Core's `development` (security advisory GHSA-4j46-hmc6-g4qf, merged there on 24 Dec 2026 as `355b8c8`):
+  a transfer whose instruction data is cut short is invalid (it used to skip the asset rules), and royalty arithmetic
+  can't wrap (a rate that rounds to 0 no longer makes the royalty impossible to pay). Below that block nothing
+  changes. The range-transfer rule from win.159 still applies at every height.
+- **Adding units to an output works exactly as in DigiAsset Core again.** win.159 refused, or kept as a separate
+  entry, a sum of one asset on one output that would pass 2^64; DigiAsset Core adds it as before. Every node has to
+  agree, so this version does what DigiAsset Core does. It changes no balance: a scan of the whole chain on
+  24 Dec 2026 found that every issuance ever made adds up to 0.24% of 2^64, so no output has ever been near it, and
+  that case can only lose units, never create them.
+- **Wallet commands that choose coins themselves are no longer covered by `rpcallow*=1`:** `fundrawtransaction`,
+  `walletcreatefundedpsbt`, `bumpfee`, `psbtbumpfee`, `sendall`, and `lockunspent` (which could unlock coins a
+  protected send had just locked). They could spend a coin carrying assets as plain DGB and destroy the assets.
+  A program that needs one through the node's RPC port now needs its own line, e.g. `rpcallowfundrawtransaction=1`.
+  The pool and the node's own wallet code talk to DigiByte Core directly and are not affected.
+- **A send that went through is reported as sent** even if unlocking the protected coins afterwards fails (logged as
+  a WARNING; restarting DigiByte Core frees them). Before, the caller was told it failed and might send again.
+- Same as DigiAsset Core's advisory part 2. Tests: `AssetSafetyRulesTest`, `RpcCoreAdminBlockTest`; 200 unit tests pass.
+
+## 0.3.3-win.159 — range transfers can no longer create asset units (security fix, 24 Dec 2026)
+
+**Update every node.** Nodes that keep their history repair themselves on the first start (about a minute).
+Pruned nodes (the default) log a CRITICAL "resync" message and need a full resync or a fresh snapshot.
+The whole story, in plain words: [docs/incident-2026-12-range-transfer-overflow.md](docs/incident-2026-12-range-transfer-overflow.md).
+
+- **What was wrong.** `DigiByteTransaction::decodeAssetTransfer` took `(lastOutput + 1) × amount` units from the
+  inputs of a range transfer and credited every output with `amount`, in 64-bit arithmetic that wrapped silently.
+  On mainnet a range transfer of 17,979,282,722,913,793 units to 1,026 outputs took (1026 × amount) mod 2^64 = **2**
+  units and credited each of the 1,026 outputs with 17,979,282,722,913,793: units of *locked* assets created from
+  nothing (`La6ChqjmkfymGbEGoga85Gfb3Rwh62RE14rLbr`, `La5hRP2jBxTyjTSj1FBVWKwGS6VH5JWR22tGDb`,
+  `La3cy4DFrf4q6WiPrDRU4zpj6YWTjy1hiuLtSt`, `La5sxpCsyJx6CiJfq4F3ioGZDtSMHNF4BofNQN`, one per transaction; four such
+  transactions, the first `3b57f6bd430be307a6ceec5f20b4ea23ab5ef7e7f657c232a35b63c674372214` at block 24,782,330;
+  a scan of the whole chain found none earlier). Hundreds of addresses
+  now show those counts. Found by DigiStamp's daily audit when imports of these units reached its marketplace.
+- **The fix.** New `src/SafeMath.h`. A transfer total that does not fit in 64 bits is an invalid transfer and is
+  handled like every other invalid transfer (nothing credited, the inputs go to change). Adding several
+  instructions' units to one output, or change, cannot wrap either (change never throws out of the decoder). The
+  percent-mode share keeps its original formula: a wrapped share is always smaller than its input, so it cannot
+  create units, and changing it would rewrite history every node already agrees on. Every transfer that never
+  overflowed decodes exactly as before.
+- **Repairing a node's records.** On the first start after upgrading, `ChainAnalyzer::phaseRangeOverflowRepair`
+  rewinds to just below `DigiAssetConstants::RANGE_OVERFLOW_REPAIR_HEIGHT` (24,782,330) and re-reads those blocks
+  with the fix, once (marker `rangeOverflowRepairFrom`; `rangeoverflowrepairfrom=<height>` in config.cfg moves it
+  lower and runs it again, `0` turns it off). **A node whose UTXO, vote or exchange-rate history is pruned above that
+  height (the default `pruneage`) cannot rewind that far**: it logs a CRITICAL message every start and keeps running;
+  correct it with a full resync, or by restoring a snapshot made with this version. A rewind that fails is rolled
+  back and retried on the next start instead of being marked done (the DigiDollar backfill had the same gap).
+- **Tests.** `tests/RangeTransferOverflowTest.cpp` (Unit_Tests_run, needs nothing running): the on-chain amount
+  bytes `ff e0 0f f8 03 fe 01` decode to 17,979,282,722,913,793; the old arithmetic wrapped to 2; those totals are
+  now refused; ordinary totals are unchanged.
+- **Tested on a real node.** The snapshot box (synced, unpruned) re-read blocks 24,782,330 to 24,792,792 in 31
+  seconds. Before and after, every asset's total holdings were measured over RPC: the four assets above went back to
+  what really exists (for example `La5sxp…`: 18,446,744,073,709,551,618 = 1,026 × the sprayed amount, back to
+  17,979,282,722,913,793), none of the 3,059 sprayed outputs still unspent holds units, and none of the other 5,975
+  assets changed. A range transfer never changes an asset's total, so that comparison is exact.
+- **Also:** saving a database flag for the first time no longer logs "no more rows available" (harmless, but it
+  appeared next to the repair message).
+- **Upstream.** The same code is in DigiAsset Core (mctrivia). Reported privately in security advisory
+  GHSA-4j46-hmc6-g4qf; the fix is merged into DigiAsset Core's `development` branch with Matthew's agreement.
+
+## win.159 — pool watchdog starts the whole stack (pool-autostart 1.1.0, stop-node 1.6.0)
+
+- **A pool box set up without `setup-digiasset.ps1` came back only partly after a
+  reboot.** That kind of box has no `DigiStampWallet` / `DigiStampNode` tasks, so
+  nothing started DigiByte, IPFS or the node. The watchdog waited for DigiByte forever
+  and the pool stayed down until someone started the apps by hand. On the live pool
+  box that took 90 minutes after the 2026-12-11 reboot.
+- **The watchdog now starts them itself on such a box**, in order: DigiByte, IPFS
+  Desktop, the node once both answer, then the pool server. It starts any of them again
+  if it exits, and backs off after repeated crashes. Install records how DigiByte and
+  IPFS Desktop are running (program and arguments) in `pool-autostart.json`, and
+  `-Mode Status` shows what the watchdog will start.
+- **`stop-node.ps1` leaves `stack.stopped`** on a box with the pool watchdog, so the
+  watchdog doesn't undo a stop. The file holds until the next reboot, or until it is
+  deleted. `-DisableAutostart` also removes the watchdog task.
+- **Corrected advice.** For a missing node start-up task, pool-autostart said to run
+  `setup-digiasset.ps1 -Mode Repair`, which does not recreate start-up tasks. It now
+  points at the maintenance task, which does.
 
 ## 0.3.3-win.158 — payout balance fix, RPC deadlines on Linux (setup 2.50.0)
 

@@ -100,20 +100,22 @@ function Unprotect-WithPassword([string]$text, [Security.SecureString]$pw) {
 # The public key the scripts carry. All three scripts that verify releases must hold
 # the SAME key: a release signed with a key only one of them knows would update some
 # nodes and be refused by others (or by the manual updaters). Throws if any differ.
-$KeyScripts = @('setup-digiasset.ps1', 'node\update-binaries.ps1', 'node\update-node.ps1')
+# The node exe carries it too: src\ScriptSelfUpdate.cpp keeps the maintenance script current.
+$KeyScripts = @('setup-digiasset.ps1', 'node\update-binaries.ps1', 'node\update-node.ps1', 'src\ScriptSelfUpdate.cpp')
 function Get-ScriptPublicKey {
     $keys = [ordered]@{}
     foreach ($s in $KeyScripts) {
         $raw = Get-Content -Raw (Join-Path $RepoRoot $s)
-        $m = [regex]::Matches($raw, "(?m)^\s*\`$ReleasePublicKey\s*=\s*'(<RSAKeyValue>.*?</RSAKeyValue>)'")
-        if ($m.Count -ne 1) { throw "expected exactly one `$ReleasePublicKey in $s, found $($m.Count)" }
+        $m = if ($s -like '*.cpp') { [regex]::Matches($raw, 'RELEASE_PUBLIC_KEY\s*=\s*"(<RSAKeyValue>.*?</RSAKeyValue>)"') }
+             else { [regex]::Matches($raw, "(?m)^\s*\`$ReleasePublicKey\s*=\s*'(<RSAKeyValue>.*?</RSAKeyValue>)'") }
+        if ($m.Count -ne 1) { throw "expected exactly one release public key in $s, found $($m.Count)" }
         $keys[$s] = $m[0].Groups[1].Value
     }
     $distinct = @($keys.Values | Select-Object -Unique)
     if ($distinct.Count -ne 1) {
         $first = $keys[$KeyScripts[0]]
         $bad = @($keys.Keys | Where-Object { $keys[$_] -ne $first })
-        throw "`$ReleasePublicKey differs between the scripts ($($bad -join ', ') differ from $($KeyScripts[0])) - nodes would disagree about which releases to trust. Make all three identical."
+        throw "`$ReleasePublicKey differs between the scripts ($($bad -join ', ') differ from $($KeyScripts[0])) - nodes would disagree about which releases to trust. Make them all identical."
     }
     return $distinct[0]
 }

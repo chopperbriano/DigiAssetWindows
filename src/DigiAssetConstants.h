@@ -35,6 +35,33 @@ namespace DigiAssetConstants {
     const unsigned int THAW_DAY_HEIGHT = 24490000;
 
     /**
+     * Range-transfer overflow repair (23 Dec 2026).  Before the fix in DigiByteTransaction::decodeAssetTransfer a
+     * range transfer whose total wrapped around 2^64 credited every output with units its inputs never held.  The
+     * first such transfer is 3b57f6bd430be307a6ceec5f20b4ea23ab5ef7e7f657c232a35b63c674372214 at block
+     * 24,782,330 (a scan of the whole chain to 24,789,336 found four, at 24,782,330, 24,782,421, 24,782,544 and
+     * 24,782,708, and none earlier).  Every block from here up is re-read once with the fix
+     * (ChainAnalyzer::phaseRangeOverflowRepair).  If an earlier exploit is found, lower this (or set
+     * rangeoverflowrepairfrom in config.cfg) and the repair runs again from the lower height.
+     */
+    const unsigned int RANGE_OVERFLOW_REPAIR_HEIGHT = 24782330;
+
+    /**
+     * Asset transfer safety rules apply from this height (about 30 days after they were written,
+     * at 24,724,594 on 2026-12-12).  Below it every transaction decodes exactly as before, so the
+     * history every node has already indexed cannot change; from it on:
+     *  - (a range instruction whose total overflows 64 bits is invalid at EVERY height - it was
+     *    exploited before this one; see RANGE_OVERFLOW_REPAIR_HEIGHT);
+     *  - a transfer whose instruction data is cut short is invalid (it skipped the asset rules);
+     *  - royalty arithmetic cannot wrap, and a rate that rounds to 0 no longer makes the
+     *    royalty impossible to pay.
+     * An invalid instruction is handled the way every other invalid instruction already is: all
+     * input assets go to the change output and the asset rules are checked on that.
+     * Nodes that do not have these rules can disagree with ones that do about transactions that
+     * hit them, so this height has to be shared with upstream before it is reached.
+     */
+    const unsigned int ASSET_SAFETY_RULES_HEIGHT = 24900000;
+
+    /**
      * DigiDollar transactions are tagged in the low 16 bits of the transaction version so the
      * node can exempt their 0 value outputs from dust checks.  The transaction type lives in
      * the high byte:  version = (type << 24) | DIGIDOLLAR_VERSION_MARKER

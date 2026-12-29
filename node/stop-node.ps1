@@ -30,7 +30,7 @@ $ErrorActionPreference = "Continue"
 # does - so every web call here identifies itself as this script instead.
 $PSDefaultParameterValues['Invoke-RestMethod:UserAgent'] = 'DigiAssetWindows-scripts'
 $PSDefaultParameterValues['Invoke-WebRequest:UserAgent'] = 'DigiAssetWindows-scripts'
-$ScriptVersion = '1.5.0'
+$ScriptVersion = '1.6.0'
 
 # Elevation (needed to stop SYSTEM tasks / remove firewall rules).
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -70,6 +70,14 @@ try { Set-Content -Path $pauseFile -Value "$(Get-Date -Format s) stop-node: stop
 if (Get-ScheduledTask -TaskName 'DigiStampNode' -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName 'DigiStampNode' -ErrorAction SilentlyContinue
     Write-Host "  supervisor (DigiStampNode) stopped." -ForegroundColor Green
+}
+# A pool box's watchdog (pool-autostart.ps1, task DigiStampPool) starts DigiByte, IPFS
+# and the node itself when the box has no DigiStampNode task, and its task re-runs every
+# 5 minutes. This file tells it to leave the stack down until the next reboot.
+$stoppedFile = Join-Path $DigiAssetDir 'stack.stopped'
+$poolWatchdog = [bool](Get-ScheduledTask -TaskName 'DigiStampPool' -ErrorAction SilentlyContinue)
+if ($poolWatchdog) {
+    try { Set-Content -Path $stoppedFile -Value "$(Get-Date -Format s) stop-node: stopped by hand" -Encoding ASCII } catch {}
 }
 
 # 1. Graceful stops -----------------------------------------------------
@@ -118,6 +126,10 @@ Remove-Item -LiteralPath $pauseFile -Force -ErrorAction SilentlyContinue
 if (-not $DisableAutostart -and -not $Uninstall) {
     Write-Host "`nStopped. Auto-start tasks are still in place - the node can come back at your" -ForegroundColor Green
     Write-Host "next login, or within ~6 hours (a maintenance task re-checks it)." -ForegroundColor Green
+    if ($poolWatchdog) {
+        Write-Host "The pool watchdog leaves it down until the next reboot. To start it again now:" -ForegroundColor Green
+        Write-Host "  Remove-Item `"$stoppedFile`"" -ForegroundColor White
+    }
     Write-Host "To keep it from restarting:  -DisableAutostart" -ForegroundColor Gray
     Write-Host "To remove everything:        -Uninstall" -ForegroundColor Gray
     return
@@ -126,6 +138,13 @@ if (-not $DisableAutostart -and -not $Uninstall) {
 # 3. Remove boot tasks --------------------------------------------------
 foreach ($t in $tasks) {
     if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $t -Confirm:$false; Write-Host "  removed boot task $t" -ForegroundColor Green }
+}
+# The pool watchdog would start the stack again after the next reboot.
+if ($poolWatchdog) {
+    Stop-ScheduledTask -TaskName 'DigiStampPool' -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName 'DigiStampPool' -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stoppedFile -Force -ErrorAction SilentlyContinue
+    Write-Host "  removed the pool watchdog task DigiStampPool (pool-autostart.ps1 puts it back)." -ForegroundColor Green
 }
 
 if (-not $Uninstall) {

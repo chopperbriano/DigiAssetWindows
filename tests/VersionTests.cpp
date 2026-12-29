@@ -5,7 +5,7 @@
 
 TEST(Version, VersionStringFormat) {
     std::string v = getVersionString();
-    // Should match pattern like "0.3.0-win.7"
+    // Should match pattern like "1.0.0-win.165"
     std::regex pattern(R"(\d+\.\d+\.\d+-win\.\d+)");
     EXPECT_TRUE(std::regex_match(v, pattern)) << "Version string: " << v;
 }

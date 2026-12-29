@@ -4,7 +4,7 @@
 // same chain and serving the same DigiAsset content.
 //
 // Fields:
-//   buildVersion       - e.g. "0.3.0-win.31"
+//   buildVersion       - e.g. "1.0.0-win.165"
 //   syncHeight         - chain analyzer's current block height
 //   assetCount         - distinct assetIds in local database (SELECT
 //                        COUNT(DISTINCT assetId) FROM assets). This

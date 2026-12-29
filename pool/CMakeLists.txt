@@ -57,6 +57,10 @@ set(SOURCE_FILES
         )
 
 add_executable(DigiAssetPoolServer ${SOURCE_FILES} ${HEADER_FILES})
+if(WIN32)
+    # The DigiAsset Core logo as the program's icon (Explorer, taskbar, console window).
+    target_sources(DigiAssetPoolServer PRIVATE "${CMAKE_SOURCE_DIR}/bin/images/digiasset.rc")
+endif()
 
 # Link jsoncpp (same static lib the main exe uses)
 target_link_libraries(DigiAssetPoolServer PRIVATE

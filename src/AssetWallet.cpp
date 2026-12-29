@@ -7,6 +7,7 @@
 #include "Database.h"
 #include "DigiAssetRules.h"
 #include "DigiByteCore.h"
+#include "Log.h"
 #include "RPC/Server.h" //for the RPC_ error code constants
 #include <algorithm>
 #include <chrono>
@@ -148,6 +149,25 @@ namespace AssetWallet {
         return selected;
     }
 
+    namespace {
+        const uint64_t MAX_EXACT_DOUBLE_COUNT = 999999999999999ULL; //any 15 digit decimal survives being a double
+
+        ///Units meant by a JSON number that has already become a double.  Never rounds: if the double
+        ///is not the closest one to a whole number of units, or it is too big to tell neighbouring
+        ///units apart, it is refused.  A string has neither limit.
+        uint64_t doubleToUnits(double value, uint64_t multiplier) {
+            if (value <= 0) throw out_of_range("Amount must be positive");
+            double scaled = value * multiplier;
+            if (!(scaled <= MAX_EXACT_DOUBLE_COUNT)) { //also catches nan
+                throw out_of_range("Amount has too many digits to be read exactly as a number, send it as a string");
+            }
+            uint64_t units = static_cast<uint64_t>(llround(scaled));
+            if (static_cast<double>(units) / multiplier != value) { //both are exact, so this is the double units would give
+                throw out_of_range("Amount is not an exact number of units, check its decimals or send it as a string");
+            }
+            return units;
+        }
+    } // namespace
 
     uint64_t parseAssetAmount(const Json::Value& amount, uint8_t decimals) {
         const uint64_t multiplier = BitIO::pow10(decimals);
@@ -156,6 +176,9 @@ namespace AssetWallet {
         // out-of-range request can't silently wrap uint64 into a valid small count.
         const uint64_t MAX_ASSET_COUNT = 18014398509481983ULL;
 
+        //before isIntegral(), which is also true for a double that happens to be whole
+        if (amount.type() == Json::realValue) return doubleToUnits(amount.asDouble(), multiplier);
+
         if (amount.isIntegral()) {
             if (amount.asInt64() <= 0) throw out_of_range("Amount must be positive");
             uint64_t whole = static_cast<uint64_t>(amount.asInt64());
@@ -163,19 +186,7 @@ namespace AssetWallet {
             return whole * multiplier;
         }
 
-        //parse doubles and strings as a decimal string to avoid floating point surprises
-        string str;
-        if (amount.isDouble()) {
-            // Format with the ASSET'S OWN precision (up to 7), not to_string()'s
-            // fixed 6 decimals - to_string silently rounded 7-decimal amounts
-            // (e.g. 0.0000015 -> "0.000002", a 33% over-send). This rounds the
-            // double to the asset's smallest representable unit.
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%.*f", static_cast<int>(decimals), amount.asDouble());
-            str = buf;
-        } else {
-            str = amount.asString();
-        }
+        string str = amount.asString();
         if (str.empty()) throw out_of_range("Invalid amount");
 
         size_t decimalPos = str.find('.');
@@ -387,14 +398,25 @@ namespace AssetWallet {
         bool lockedUnconfirmed;
         vector<txout_t> toLock = coinsToProtect(dgb, main->getDatabase(), nullptr, lockedUnconfirmed);
         if (!toLock.empty()) dgb->lockunspent(false, toLock);
+        Json::Value result;
         try {
-            Json::Value result = dgb->sendcommand(method, params);
-            if (!toLock.empty()) dgb->lockunspent(true, toLock);
-            return result;
+            result = dgb->sendcommand(method, params);
         } catch (...) {
             if (!toLock.empty()) dgb->lockunspent(true, toLock);
             throw;
         }
+        //The send has gone through: report it as sent even if the unlock fails, or the caller is
+        //told it failed and may send again.  A coin left locked is safe and freed by restarting Core.
+        if (!toLock.empty()) {
+            try {
+                dgb->lockunspent(true, toLock);
+            } catch (const std::exception& e) {
+                Log::GetInstance()->addMessage(method + " was sent, but unlocking the asset coins afterwards failed (" +
+                                                       e.what() + "); restart DigiByte Core to release them",
+                                               Log::WARNING);
+            }
+        }
+        return result;
     }
 
     uint64_t estimateMinerFee(const DigiByteTransaction& tx) {

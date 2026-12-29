@@ -157,6 +157,7 @@ private:
     friend class DigiByteTransactionBuilder_burnRoundTrip_Test;
     friend class DigiByteTransactionBuilder_burnAllRoundTrip_Test;
     friend class DigiByteTransactionBuilder_burnUnbalancedThrows_Test;
+    friend class AssetSafetyRulesHarness; //tests/AssetSafetyRulesTest.cpp drives decodeAssetTransfer directly
 
 public:
     // Creates a new, writable transaction stamped with the current time.

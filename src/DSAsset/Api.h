@@ -25,7 +25,10 @@ namespace DSAsset {
     constexpr const char* SCHEMA_VERSION = "dsip0001-2";
     //what the indexer's decoding means; changes only when DigiAsset decoding semantics change.
     //A database indexed under other semantics is refused (DECODER_MISMATCH), never reinterpreted.
-    constexpr const char* DECODER_SEMANTICS = "digiasset-core-historical/1";
+    //"/2" (win.165 merge): range-transfer totals that overflow 64 bits are invalid transfers at EVERY height (upstream fix,
+    //DigiAsset Core / win.159), and the asset safety rules apply from block 24,900,000.  An index decoded as "/1" may hold
+    //units a wrapped transfer created, so dsBindIdentity refuses to reuse it: reindex.
+    constexpr const char* DECODER_SEMANTICS = "digiasset-core-historical/2";
     constexpr const char* ASSET_PROFILE = "rule-free locked aggregable v3 DigiAsset transfer";
 
     //JSON-RPC error codes used by the listener

@@ -71,6 +71,15 @@ public:
     static const int REWINDING = 3;
     static const int BUSY = 4;
 
+    //What phaseRangeOverflowRepair found on this start (shown by the dashboard, the web console and
+    ///api/status.json - see RangeOverflowStatus.h; the maintenance task restores a snapshot on NEEDS_RESYNC)
+    static const int RANGE_REPAIR_UNKNOWN = 0;      //not checked yet (still starting)
+    static const int RANGE_REPAIR_DONE = 1;         //re-read (or never indexed past the height on old code)
+    static const int RANGE_REPAIR_NEEDS_RESYNC = 2; //pruned above the repair height: cannot re-read here
+    static const int RANGE_REPAIR_OFF = 3;          //rangeoverflowrepairfrom=0
+    static const int RANGE_REPAIR_RETRYING = 4;     //the rewind failed and was rolled back; retried next start
+    int getRangeOverflowRepairState() const { return _rangeRepairState.load(); }
+
     //get state
     int getSync() const;
     unsigned int getSyncHeight() const;
@@ -132,6 +141,7 @@ private:
 
     //state(for defaults see resetConfig() )
     std::atomic<int> _state{STOPPED}; // atomic: written by the analyzer thread AND the RPC/stats path
+    std::atomic<int> _rangeRepairState{RANGE_REPAIR_UNKNOWN}; //read by the dashboard and web threads
     int _height;
     std::string _nextHash;
     //P031-D02: set by the in-process error recovery when the newest block is already committed
@@ -146,6 +156,7 @@ private:
     bool _pruneVoteHistory;     //if true prune "votes
     bool _storeNonAssetUTXOs;   //if false won't bother storing NonAsset UTXOS
     bool _trackDigiDollar;      //if false won't index DigiDollar balances, vaults or oracle prices
+    int _rangeOverflowRepairFrom; //config rangeoverflowrepairfrom: first block re-read by phaseRangeOverflowRepair
     bool _verifyDatabaseWrite;  //if set to false will write without checking
     bool _showAllBlockSyncTime; //if true will not collapse blocks of 100 together when behind
     bool _pipelineSync;         //if true, prefetch the next block on a bg thread during deep bulk sync
@@ -225,6 +236,7 @@ private:
     void phaseSync();  //main catch-up/tip-follow loop: fetch, process, and store each block
     void phasePrune(); //drop history older than the prune window when it's time to prune
     void phaseDigiDollarBackfill(); //rewind to DigiDollar activation and re-scan when first enabled
+    void phaseRangeOverflowRepair(); //re-read blocks decoded before the range-transfer overflow fix, once
 
     //highest oracle epoch already recorded.  Every block in an epoch republishes the same
     //commitment, so this lets the sync loop skip fetching the coinbase 39 times out of 40.
@@ -235,6 +247,8 @@ private:
     void processTX(const std::string& txid, unsigned int height);//parse one tx, store it, note changed addresses
 
     friend class Database; //so database can modify state
+    friend class RangeOverflowRepairHarness; //tests/RangeOverflowReplayTest.cpp runs the start up and one transaction
+    friend class ReorgHarness; //tests/ReorgRecoveryTest.cpp runs the start up and single passes
 
 protected:
     //watchdog controls.  Protected rather than private only so the tests can drive them without

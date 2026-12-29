@@ -103,6 +103,9 @@ set(HEADER_FILES
         serialize.h
         DigiAssetTypes.h
         DigiAssetConstants.h
+        SafeMath.h
+        RangeOverflowStatus.h
+        ScriptSelfUpdate.h
         DigiDollar.h
         DigiByteDomain.h
         Config.h
@@ -196,6 +199,8 @@ set(SOURCE_FILES
         ConsoleDashboard.cpp
         NodeStats.cpp
         WebServer.cpp
+        RangeOverflowStatus.cpp
+        ScriptSelfUpdate.cpp
         AssetWallet.cpp
         EventBroadcaster.cpp
         UniqueTaskQueue.cpp
@@ -221,6 +226,10 @@ set(SOURCE_FILES
         )
 
 add_executable(DigiAssetWindows main.cpp ${SOURCE_FILES} ${HEADER_FILES} ${RPC_METHODS_FILES})
+if(WIN32)
+    # The DigiAsset Core logo as the program's icon (Explorer, taskbar, console window).
+    target_sources(DigiAssetWindows PRIVATE "${CMAKE_SOURCE_DIR}/bin/images/digiasset.rc")
+endif()
 
 # WebServer.cpp AND RPC/Server.cpp both need real Boost Beast / boost::asio
 # headers, not the no-op stub in src/boost/. The stub makes everything compile

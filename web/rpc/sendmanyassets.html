@@ -15,7 +15,7 @@
 <table border="1" class="docutils">
 <thead valign="bottom"><tr><th class="head">#</th><th class="head">Name</th><th class="head">Type</th><th class="head">Required</th><th class="head">Description</th></tr></thead>
 <tbody valign="top">
-<tr><td>1</td><td>sends</td><td>array</td><td>required</td><td>Array of 1 to 31 objects, one per recipient. Each object has "address" (string, recipient address or DigiByte domain), "asset" (assetId string or assetIndex integer; assets with more than one index must use assetIndex) and "amount" (integer, decimal number or numeric string, in display units).</td></tr>
+<tr><td>1</td><td>sends</td><td>array</td><td>required</td><td>Array of 1 to 31 objects, one per recipient. Each object has "address" (string, recipient address or DigiByte domain), "asset" (assetId string or assetIndex integer; assets with more than one index must use assetIndex) and "amount" (integer, decimal number or numeric string, in display units). A number must be an exact count of units (no more decimals than the asset has, at most 15 digits) or it is refused, never rounded; send a string to be safe.</td></tr>
 <tr><td>2</td><td>options</td><td>object</td><td>optional</td><td>Object with optional member "changeAddress" (string) the address asset change should go to, defaulting to a new wallet change address.</td></tr>
 </tbody>
 </table>

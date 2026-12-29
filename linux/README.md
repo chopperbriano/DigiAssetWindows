@@ -56,7 +56,7 @@ running node, also reading `config.cfg` from the current folder.
 - **None of the `.ps1` scripts apply.** Installers, updaters and the pool deploy
   kit are Windows tools. Run the node under systemd or similar instead.
 - **Version string.** It reports the same version as the Windows release of the
-  same source, e.g. `0.3.3-win.156`, so a Linux build can be matched to a release.
+  same source, e.g. `1.0.0-win.165`, so a Linux build can be matched to a release.
 
 ## Keeping it building
 

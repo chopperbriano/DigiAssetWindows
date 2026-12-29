@@ -16,7 +16,7 @@
 <thead valign="bottom"><tr><th class="head">#</th><th class="head">Name</th><th class="head">Type</th><th class="head">Required</th><th class="head">Description</th></tr></thead>
 <tbody valign="top">
 <tr><td>1</td><td>asset</td><td>string or numeric</td><td>required</td><td>The unlocked asset to reissue, given as an assetId (string) or assetIndex (integer).</td></tr>
-<tr><td>2</td><td>amount</td><td>numeric or string</td><td>required</td><td>Additional assets to create in display units (an integer, decimal number, or numeric string).</td></tr>
+<tr><td>2</td><td>amount</td><td>numeric or string</td><td>required</td><td>Additional assets to create in display units (an integer, decimal number, or numeric string). A number must be an exact count of units (no more decimals than the asset has, at most 15 digits) or it is refused, never rounded; send a string to be safe.</td></tr>
 <tr><td>3</td><td>options</td><td>object</td><td>optional</td><td>Object with optional members: "toAddress" (string) the address or domain the new assets go to, defaulting to a new wallet address; "dryrun" (bool, default false) build the transaction and return the cost breakdown WITHOUT broadcasting.</td></tr>
 </tbody>
 </table>

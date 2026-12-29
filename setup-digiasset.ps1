@@ -9,10 +9,12 @@
       * DigiAsset for Windows node         -> C:\DigiAssetWindows  (the node + dashboard)
 
 .DESCRIPTION
-    THREE MODES in one file: Install, Service (maintenance) and LaunchNode (logon).
+    One file, nine modes. The three main ones are Install, Service (maintenance) and
+    LaunchNode (logon); Check, Repair, SetPorts, Restart, BackupWallet and Uninstall are
+    the operator tools (see -Mode below and CHEATSHEET.md).
 
     -Mode Install  (default, run it yourself the first time - and safe to re-run)
-        ALL QUESTIONS UP FRONT, then walk away. Three things are asked before any
+        ALL QUESTIONS UP FRONT, then walk away. Four things are asked before any
         download starts, because only you can answer them:
           * payout address    - press ENTER to have one created in the DigiByte
                                 wallet this sets up on your PC (on a re-run, ENTER
@@ -23,6 +25,10 @@
                                 pre-answers that.
           * auto-login        - offers Sysinternals Autologon so the node comes back
                                 after a reboot. Optional; -SkipAutologon skips it.
+          * asset records     - may the maintenance task replace the asset
+                                records (chain.db) from the published snapshot by
+                                itself if the node ever needs a resync? Default
+                                yes; -NoAutoResync pre-answers no.
           * wallet encryption - offered with the passphrase collected now and
                                 applied near the end, once a wallet exists.
                                 -EncryptWallet pre-answers yes, -NoEncryptPrompt
@@ -103,6 +109,10 @@ param(
     # downloads + verifies + extracts a pre-synced DigiByte blockchain + chain.db
     # so it skips the ~week-long sync. Overrides $DefaultSnapshotUrl below.
     [string]$SnapshotUrl = '',
+    # Pre-answers the on-screen question "replace the asset records from the snapshot
+    # by itself if the node ever needs a resync?" with No (win.161; see
+    # Repair-AssetRecordsFromSnapshot).
+    [switch]$NoAutoResync,
     # By default the GUI apps (DigiByte wallet, IPFS Desktop, node dashboard)
     # auto-start when you log in. Pass -NoStartOnLogon to install them but NOT
     # register the logon auto-start (you'd start them by hand).
@@ -145,7 +155,7 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 #  Constants
 # ---------------------------------------------------------------------------
-$SCRIPT_VERSION = '2.50.0'
+$SCRIPT_VERSION = '2.51.4'
 $Repo           = 'chopperbriano/DigiAssetWindows'
 $RawScriptUrl   = "https://raw.githubusercontent.com/$Repo/master/setup-digiasset.ps1"
 # Public half of the release signing key (tools\release-key.ps1). Every update
@@ -459,7 +469,7 @@ function Test-Newer($latest, $current) {
     if ([string]::IsNullOrWhiteSpace($latest))  { return $false }
     if ([string]::IsNullOrWhiteSpace($current)) { return $true }
     $l = $latest.TrimStart('v'); $c = $current.TrimStart('v')
-    # Our own tags, 0.3.3-win.156: version first, then the win.<N> build number.
+    # Our own tags, 1.0.0-win.165: version first, then the win.<N> build number.
     # [version] can't parse them, and "different means update" would take a node
     # that was moved ahead by hand (a pre-release canary) back to the older latest.
     $lm = [regex]::Match($l, '^(\d+(?:\.\d+){1,3})-win\.(\d+)$')
@@ -476,11 +486,12 @@ function Read-State {
     # Always return an object with all fields present, so Service mode can
     # assign to them even if an older/partial state file is on disk (assigning
     # to a missing property of a PSCustomObject throws in PowerShell 5.1).
-    $d = @{ digibyte = ''; kubo = ''; digiasset = ''; script = ''; user = ''; startOnLogon = ''; dgbData = ''; ipfsMode = '' }
+    $d = @{ digibyte = ''; kubo = ''; digiasset = ''; script = ''; user = ''; startOnLogon = ''; dgbData = ''; ipfsMode = ''
+            autoResync = ''; resyncDone = '' }
     if (Test-Path $StateFile) {
         try {
             $j = Get-Content $StateFile -Raw | ConvertFrom-Json
-            foreach ($k in @('digibyte','kubo','digiasset','script','user','startOnLogon','dgbData','ipfsMode')) {
+            foreach ($k in @('digibyte','kubo','digiasset','script','user','startOnLogon','dgbData','ipfsMode','autoResync','resyncDone')) {
                 if (($j.PSObject.Properties.Name -contains $k) -and $j.$k) { $d[$k] = [string]$j.$k }
             }
         } catch {}
@@ -1527,10 +1538,13 @@ function Get-InstallAnswers {
     # --- 2. Auto-login (so the node survives a reboot) ------------------------
     Request-Autologon
 
-    # --- 3. Wallet encryption ----------------------------------------------
+    # --- 3. Asset records: may maintenance restore them from the snapshot? ---
+    $script:AutoResyncAnswer = Get-AutoResyncChoice
+
+    # --- 4. Wallet encryption ----------------------------------------------
     if ($NoEncryptPrompt) { return }
     Write-Host ''
-    Write-Host '3) Encrypt the DigiByte wallet on this PC?' -ForegroundColor White
+    Write-Host '4) Encrypt the DigiByte wallet on this PC?' -ForegroundColor White
     Write-Host '   A passphrase is then needed to SPEND earnings, so someone with access to this PC' -ForegroundColor Gray
     Write-Host '   cannot drain it. RECEIVING payouts still works normally either way.' -ForegroundColor Gray
     Write-Host '   WRITE THE PASSPHRASE DOWN. If you lose it the coins are GONE - there is no reset,' -ForegroundColor Yellow
@@ -2503,7 +2517,7 @@ function Start-Node {
 # its web thread needs a few seconds to bind the socket, so we poll the port for
 # readiness first and don't open a dead tab. Port comes from config.cfg's webport
 # (default 8090). Never fatal - a failure here just means the user opens it by hand.
-function Open-WebConsole {
+function Get-WebConsolePort {
     $port = 8090
     try {
         if (Test-Path $NodeConfig) {
@@ -2511,6 +2525,10 @@ function Open-WebConsole {
             if ($m) { $port = [int]$m.Matches[0].Groups[1].Value }
         }
     } catch {}
+    return $port
+}
+function Open-WebConsole {
+    $port = Get-WebConsolePort
     $url = "http://localhost:$port"
 
     # Poll for the web server (up to ~20s) so the browser lands on a live page.
@@ -2854,7 +2872,10 @@ function Write-NodeConfig($rpc) {
         '#   With no rpcallow lines the node refuses every method. These let the bundled',
         '#   tools work: monitor-node.ps1 (sync state, IPFS backlog) and a clean',
         '#   `DigiAssetWindows-cli shutdown` (used by the snapshot scripts).',
-        '#   rpcallow*=1 would allow everything, including wallet sends - not recommended.'
+        '#   rpcallow*=1 would allow most methods, including wallet sends - not recommended.',
+        '#   Even then, DigiByte Core key, wallet-file and node-control commands, and wallet',
+        '#   commands that pick coins themselves (fundrawtransaction, sendall, bumpfee,',
+        '#   lockunspent...), each need their own rpcallow<method>=1 line.'
     ) + ($NodeToolRpc | ForEach-Object { "rpcallow$_=1" })
     Set-Content -Path $NodeConfig -Value $lines -Encoding ASCII
     Log "  + config.cfg (documented; pool=$PoolServer, payout=$PayoutAddress)" 'OK'
@@ -3136,11 +3157,11 @@ function Restore-Snapshot {
     Set-SupervisorPause 'installer: seeding from the snapshot'
     try { Restore-SnapshotCore } finally { Clear-SupervisorPause; $script:SeedingDir = '' }
 }
-function Restore-SnapshotCore {
+# The snapshot manifest (snapshot.json), or $null with the reason logged. Shared by the
+# fresh-install fast-sync and the maintenance repair of asset records.
+function Get-SnapshotManifest {
     $url = if ($SnapshotUrl) { $SnapshotUrl } else { $DefaultSnapshotUrl }
-    if (-not $url) { return }
-    if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) { Log '  fast-sync needs tar (Win10 1803+); syncing normally.' 'WARN'; return }
-    Log 'Fast-sync: fetching snapshot manifest...' 'STEP'
+    if (-not $url) { return $null }
     # Parse defensively: R2/other hosts may serve .json as octet-stream, in which
     # case Invoke-RestMethod would hand back raw text instead of an object. Fetch
     # the text, strip any UTF-8 BOM, and ConvertFrom-Json ourselves.
@@ -3152,8 +3173,8 @@ function Restore-SnapshotCore {
         # Strip a UTF-8 BOM whether it decoded as U+FEFF or as mojibake bytes (Ã¯Â»Â¿).
         $txt = $txt.TrimStart([char]0xFEFF, [char]0xEF, [char]0xBB, [char]0xBF)
         $m = $txt | ConvertFrom-Json
-    } catch { Log '  snapshot manifest unreachable/invalid - syncing normally.' 'WARN'; return }
-    if (-not $m -or -not $m.baseUrl) { Log '  snapshot manifest has no baseUrl - syncing normally.' 'WARN'; return }
+    } catch { Log '  snapshot manifest unreachable/invalid.' 'WARN'; return $null }
+    if (-not $m -or -not $m.baseUrl) { Log '  snapshot manifest has no baseUrl.' 'WARN'; return $null }
     # Defensive: an older/corrupt manifest could carry digibyte/chaindb as a STRING
     # (a stringified JSON blob, sometimes BOM-prefixed) instead of a nested object -
     # re-parse so a bad manifest doesn't break fast-sync.
@@ -3162,6 +3183,13 @@ function Restore-SnapshotCore {
             try { $m.$k = (($m.$k).TrimStart([char]0xFEFF, [char]0xEF, [char]0xBB, [char]0xBF) | ConvertFrom-Json) } catch {}
         }
     }
+    return $m
+}
+function Restore-SnapshotCore {
+    if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) { Log '  fast-sync needs tar (Win10 1803+); syncing normally.' 'WARN'; return }
+    Log 'Fast-sync: fetching snapshot manifest...' 'STEP'
+    $m = Get-SnapshotManifest
+    if (-not $m) { Log '  syncing normally.' 'WARN'; return }
     $base = ("$($m.baseUrl)").TrimEnd('/')
     $partial = Get-PartialChainGB
     if ($null -ne $partial) { Log "  found only a partial DigiByte blockchain ($partial GB - a sync from scratch that had just begun); the snapshot replaces it. Wallets are kept." 'WARN' }
@@ -3377,10 +3405,33 @@ function Get-DgbRpcPort {
     return $RpcPort
 }
 
+# Windows services that really run kubo. Judged by the program the service starts, not its name:
+# Intel's driver package installs "ipfsvc" (Intel(R) Innovation Platform Framework Service,
+# ipf_uf.exe) on many PCs, and matching names on "ipfs" took it for an IPFS node and stopped the
+# install. A service wrapper (NSSM) is looked through to the program it runs; any other wrapper
+# counts only when the service is named ipfs/kubo as a whole word.
+function Get-KuboServices {
+    $isKubo = { param([string]$exe) $leaf = [IO.Path]::GetFileName($exe); ($leaf -match '^(ipfs|kubo)(\.exe)?$') -or ($exe -match '\\(kubo|go-ipfs)\\') }
+    $found = @()
+    foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+        $cmd = "$($s.PathName)".Trim()
+        $exe = if ($cmd -match '^"([^"]+)"') { $Matches[1] } elseif ($cmd -match '^(.+?\.exe)\b') { $Matches[1] } else { $cmd }
+        $leaf = [IO.Path]::GetFileName($exe)
+        $kubo = & $isKubo $exe
+        if (-not $kubo -and $leaf -ieq 'nssm.exe') {
+            try { $app = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.Name)\Parameters" -ErrorAction Stop).Application; $kubo = & $isKubo "$app" } catch {}
+        } elseif (-not $kubo -and $exe -notmatch '\\Windows\\') {
+            $kubo = ($s.Name -match '\b(ipfs|kubo)\b') -or ($s.DisplayName -match '\b(ipfs|kubo)\b')
+        }
+        if ($kubo) { $found += (Get-Service -Name $s.Name -ErrorAction SilentlyContinue) }
+    }
+    return @($found | Where-Object { $_ })
+}
+
 # A kubo that is NOT IPFS Desktop's: ipfs.exe run by hand or as a Windows service.
 function Find-ExternalKubo {
     $procs = @(Get-Process ipfs -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ($_.Path -notmatch '\\IPFS Desktop\\') } catch { $false } })
-    $svc = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'ipfs|kubo' -or $_.DisplayName -match 'ipfs|kubo' })
+    $svc = @(Get-KuboServices)
     $apiUp = Test-IpfsUp
     $desktop = Test-IpfsDesktopInstalled
     $ext = ($procs.Count -gt 0) -or ($svc.Count -gt 0) -or ($apiUp -and -not $desktop)
@@ -3763,7 +3814,15 @@ function Invoke-Install {
         $how = if ($kubo.Service) { "the Windows service '$($kubo.Service.Name)'" } elseif ($kubo.Path) { $kubo.Path } else { "the IPFS answering at $(Get-IpfsApi)" }
         Log "  using the IPFS already on this PC ($how, kubo $($kubo.Version)) - IPFS Desktop is not installed beside it." 'OK'
         if ($kubo.Path) { Add-ProgramAllowRule 'IPFS (kubo)' $kubo.Path }
-        if (-not $kubo.ApiUp) { throw "the IPFS on this PC is not answering at $(Get-IpfsApi) - start it (or set its API to that address) and run the installer again." }
+        # A kubo service that is merely stopped is started (starting is not taking it over; it is still never stopped from here).
+        if (-not $kubo.ApiUp -and $kubo.Service -and $kubo.Service.Status -ne 'Running') {
+            Log "  the IPFS service '$($kubo.Service.Name)' is not running - starting it..." 'STEP'
+            try { Start-Service -Name $kubo.Service.Name -ErrorAction Stop } catch { Log "  could not start it: $($_.Exception.Message)" 'WARN' }
+            for ($i = 0; $i -lt 20 -and -not (Test-IpfsUp); $i++) { Start-Sleep -Seconds 3 }
+            $kubo.ApiUp = Test-IpfsUp
+            if ($kubo.ApiUp) { try { $kubo.Version = (Invoke-RestMethod -Uri ((Get-IpfsApi) + 'version') -Method Post -TimeoutSec 10).Version } catch {} }
+        }
+        if (-not $kubo.ApiUp) { throw "the IPFS on this PC ($how) is not answering at $(Get-IpfsApi) - start it (or set its API to that address) and run the installer again." }
         if ($kubo.Version -and (Test-Newer '0.25.0' $kubo.Version)) {
             Log "  kubo $($kubo.Version) can't sign the pool's identity check (0.25 or newer can). Update it, or the pool stops paying this node once its grace period ends." 'WARN'
         }
@@ -3897,6 +3956,8 @@ function Invoke-Install {
     # Who the logon tasks run as, so the SYSTEM maintenance task can recreate them.
     $state.user         = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $state.startOnLogon = "$(-not $NoStartOnLogon)"
+    # answered up front by Get-InstallAnswers; an unattended install never asked (yes, or -NoAutoResync)
+    $state.autoResync   = "$(if ($null -ne $script:AutoResyncAnswer) { $script:AutoResyncAnswer } else { Get-AutoResyncChoice })"
     Write-State $state
     Register-MaintenanceTask
     Log "  maintenance task '$TaskMaint' registered (boot + every 6h)." 'OK'
@@ -4317,7 +4378,14 @@ function Set-ToolShortcuts {
             $lnk.TargetPath = $t.exe; $lnk.Arguments = $t.args; $lnk.WorkingDirectory = $DigiAssetDir; $lnk.IconLocation = $t.icon
             $lnk.Save(); $n++
         }
-        if ($n) { Log "  + Start menu: DigiAsset for Windows > settings, restart, status, wallet backup, uninstall ($n added)." 'OK' }
+        # The web console (dashboard + RPC reference) as an internet shortcut with the
+        # node's logo. Rewritten when the port in config.cfg changes.
+        $url = "http://localhost:$(Get-WebConsolePort)"
+        $web = Join-Path $AppFolder 'Node Console (opens in your browser).url'
+        $want = "[InternetShortcut]`r`nURL=$url`r`nIconFile=$NodeExe`r`nIconIndex=0`r`n"
+        $have = ''; if (Test-Path $web) { $have = [IO.File]::ReadAllText($web) }
+        if ($have -ne $want) { [IO.File]::WriteAllText($web, $want, [Text.Encoding]::ASCII); $n++ }
+        if ($n) { Log "  + Start menu: DigiAsset for Windows > node console, settings, restart, status, wallet backup, uninstall ($n added)." 'OK' }
     } catch { Log "  (could not create the Start-menu tools: $($_.Exception.Message))" 'WARN' }
 }
 
@@ -4738,6 +4806,82 @@ function Invoke-SetPorts {
 # ---------------------------------------------------------------------------
 #  SERVICE MODE  (update + health + aggressive self-heal, non-interactive)
 # ---------------------------------------------------------------------------
+# The node's own /api/status.json (loopback only), or $null when it is not answering.
+function Get-NodeStatus {
+    $port = 8090
+    try {
+        $m = Select-String -Path $NodeConfig -Pattern '^\s*webport\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($m) { $port = [int]$m.Matches[0].Groups[1].Value }
+    } catch {}
+    try { return (Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/status.json" -UseBasicParsing -TimeoutSec 20).Content | ConvertFrom-Json }
+    catch { return $null }
+}
+
+# win.161. A node pruned past the range-transfer overflow repair height (win.159) cannot re-read
+# those blocks with the fix: it reports rangeOverflowFix.state = "needsResync" and its asset
+# records keep the units the exploit created. Replace chain.db from the published snapshot (made
+# by a repaired node). The old chain.db is kept beside it as chain.db.pre-resync, the DigiByte
+# wallet and blockchain are not touched, and the node supervisor starts the node again when the
+# pause clears. Each snapshot is restored at most once: if the node still says needsResync
+# afterwards, that snapshot is not repaired either, so this waits for a newer one instead of
+# looping. Turned off by answering No on screen at install (or -NoAutoResync).
+function Repair-AssetRecordsFromSnapshot($state) {
+    if ("$($state.autoResync)" -eq 'False') { return }
+    $st = Get-NodeStatus
+    if (-not $st -or -not $st.rangeOverflowFix) { return }   # not running, still starting, or older than win.161
+    if ("$($st.rangeOverflowFix.state)" -ne 'needsResync') { return }
+    Log 'Asset records: this node is pruned past the range-transfer overflow repair and still holds units the exploit created.' 'WARN'
+    if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe'))) { Log '  restoring needs tar (Win10 1803+) - resync by hand.' 'WARN'; return }
+    $m = Get-SnapshotManifest
+    if (-not $m -or -not $m.chaindb) { Log '  no chain.db in the snapshot manifest - trying again next run.' 'WARN'; return }
+    $sha = "$($m.chaindb.sha256)".ToLower()
+    if (-not $sha) { Log '  the snapshot manifest has no checksum for chain.db - trying again next run.' 'WARN'; return }
+    if ($sha -eq "$($state.resyncDone)") {
+        Log '  this snapshot was restored already and the node still needs a resync; waiting for a newer snapshot.' 'WARN'
+        return
+    }
+    $db = Join-Path $DigiAssetDir 'chain.db'
+    $keep = Join-Path $DigiAssetDir 'chain.db.pre-resync'
+    Log '  replacing chain.db from the snapshot (the old one is kept as chain.db.pre-resync)...' 'STEP'
+    Set-SupervisorPause 'maintenance: restoring chain.db from the snapshot'
+    try {
+        Stop-NodeGracefully
+        if (Test-ProcRunning 'DigiAssetWindows') { Log '  the node did not stop - trying again next run.' 'WARN'; return }
+        foreach ($x in '', '-wal', '-shm') { Remove-Item "$keep$x" -Force -ErrorAction SilentlyContinue }
+        foreach ($x in '', '-wal', '-shm') { if (Test-Path "$db$x") { Move-Item "$db$x" "$keep$x" -Force } }
+        $base = ("$($m.baseUrl)").TrimEnd('/')
+        $ok = Get-Snapshot "$base/$($m.chaindb.file)" $m.chaindb.sha256 $DigiAssetDir 'DigiAsset chain.db' ([int64]$m.chaindb.sizeBytes)
+        if ($ok -and (Test-Path $db)) {
+            $state.resyncDone = $sha; Write-State $state
+            Log '  + chain.db restored from the snapshot; the node catches up from there. The old one is chain.db.pre-resync (delete it once the node shows Asset fix: repaired).' 'OK'
+        } else {
+            Log '  restore failed - putting the old chain.db back; trying again next run.' 'WARN'
+            foreach ($x in '', '-wal', '-shm') {
+                Remove-Item "$db$x" -Force -ErrorAction SilentlyContinue
+                if (Test-Path "$keep$x") { Move-Item "$keep$x" "$db$x" -Force }
+            }
+        }
+    } finally {
+        $script:SeedingDir = ''
+        Clear-SupervisorPause   # the node supervisor starts the node again
+    }
+}
+
+# Asked on screen with the other install questions, before any download (Get-InstallAnswers;
+# -NoAutoResync pre-answers No): may maintenance replace the asset records from the snapshot by
+# itself when the node needs a resync? Unattended: yes.
+function Get-AutoResyncChoice {
+    if ($NoAutoResync) { return $false }
+    if (-not [Environment]::UserInteractive) { return $true }
+    Write-Host ''
+    Write-Host '3) Repair asset records by itself?' -ForegroundColor White
+    Write-Host '   If this node ever reports that its asset records need a resync (as pruned nodes did after' -ForegroundColor Gray
+    Write-Host '   the December 2026 asset fix), the maintenance task can replace them from the published' -ForegroundColor Gray
+    Write-Host '   snapshot. Your DigiByte wallet and blockchain are never touched, and the old records are kept.' -ForegroundColor Gray
+    $a = ''; try { $a = Read-Host '   Allow that? (Y/n)' } catch { return $true }
+    return ($a -notmatch '^[Nn]')
+}
+
 function Invoke-Service {
     Ensure-Dir $Tmp; Ensure-Dir $LogDir
     Log "----- maintenance run (script v$SCRIPT_VERSION) -----"
@@ -4822,6 +4966,9 @@ function Invoke-Service {
             } finally { Clear-SupervisorPause }
         }
     } catch { $problems += "DigiAsset update failed: $($_.Exception.Message)"; Log $problems[-1] 'ERROR' }
+
+    # Asset records a pruned node could not repair itself (win.159 range-transfer overflow fix).
+    try { Repair-AssetRecordsFromSnapshot $state } catch { $problems += "asset record repair failed: $($_.Exception.Message)"; Log $problems[-1] 'ERROR' }
 
     # IPFS Desktop self-updates (Electron autoupdater). An all-users copy (2.50+) older
     # than -IpfsDesktopVersion is raised here. A per-user copy (older setups) counts as

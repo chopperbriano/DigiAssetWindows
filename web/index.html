@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>DigiAsset for Windows — Node Console</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 90'%3E%3Cdefs%3E%3ClinearGradient id='g' gradientUnits='userSpaceOnUse' x1='13.2' y1='47.2' x2='73.5' y2='47.2'%3E%3Cstop offset='0' stop-color='%23002352'/%3E%3Cstop offset='1' stop-color='%230066cc'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='45' cy='45' r='45' fill='%23fff'/%3E%3Cpath fill='url(%23g)' d='M32.2,27.3h-2.3c-1.1,0-2-0.9-2-2l0,0c0-1.1,0.9-2,2-2h2.3c1.1,0,2,0.9,2,2l0,0 C34.2,26.4,33.3,27.3,32.2,27.3z M24.9,53.6L24.9,53.6c0-1.1-0.9-2-2-2h-2.3c-1.1,0-2,0.9-2,2l0,0c0,1.1,0.9,2,2,2h2.3 C24,55.5,24.9,54.6,24.9,53.6z M24.9,34.7L24.9,34.7c0-1.1-0.9-2-2-2h-2.3c-1.1,0-2,0.9-2,2l0,0c0,1.1,0.9,2,2,2h2.3 C24,36.7,24.9,35.8,24.9,34.7z M24.9,44.1L24.9,44.1c0-1.1-0.9-2-2-2h-7.7c-1.1,0-2,0.9-2,2v0c0,1.1,0.9,2,2,2h7.7 C24,46.1,24.9,45.2,24.9,44.1z M73.5,44.2c0,8.7-5.6,14.9-12,20.1c-1.6,1.2-5.8,4.3-8.6,6.4c-1.2,0.9-2.9,0-2.9-1.5v-1 c0-1.8-1.5-3.3-3.3-3.3H35.6c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h4.4h0.2c0,0,0,0,0,0c1.5-0.1,2.6-1.4,2.5-2.9 c-0.1-1.5-1.4-2.6-2.8-2.6h-4.8h-6.5c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h4.4h0.1c1.5,0,2.7-1.2,2.7-2.7l0,0 c0-1.5-1.2-2.7-2.7-2.7h-1.3h-3.6c-1.1,0-2-0.9-2-2v0c0-1.1,0.9-2,2-2h3.6h1.3c1.8,0,3.2-1.7,2.6-3.6c-0.4-1.1-1.4-1.8-2.6-1.8h0 h-4.5c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h6.5h5c1.5,0,2.8-1.1,2.8-2.6c0.1-1.5-1.1-2.8-2.6-2.9c0,0,0,0,0,0h-0.1h-2.7 c-1.1,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h14.9v0C64.2,23.4,73.5,32.7,73.5,44.2z M61,44.2c0-4.4-3.3-7.6-7.9-7.6h-4.4 c-1,0-1.8,0.8-1.8,1.8V50c0,1,0.8,1.8,1.8,1.8h4.4C57.7,51.8,61,48.6,61,44.2z'/%3E%3C/svg%3E" />
 <style>
   :root{
     --bg:#0b0e14; --bg2:#0e1219; --panel:#141a24; --panel2:#0f141d;
@@ -185,6 +186,23 @@
 
   footer{max-width:1200px;margin:0 auto;padding:20px;color:var(--tx-mute);font-size:.78rem;
          border-top:1px solid var(--border);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  /* Also on DigiStamp: each site a tile in a soft tint of its own colour (dark site colours, as on DigiStamp). */
+  .ds-more{margin-top:28px}
+  .ds-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px;margin-bottom:12px}
+  .ds-head h2{font-size:1.1rem;font-weight:650}
+  .ds-head a{color:var(--accent);font-weight:600;font-size:.9rem}
+  .ds-more ul{list-style:none;display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  @media(min-width:640px){.ds-more ul{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(min-width:1024px){.ds-more ul{grid-template-columns:repeat(4,minmax(0,1fr))}}
+  .ds-tile{display:flex;align-items:flex-start;gap:12px;height:100%;min-height:56px;padding:12px 14px;border-radius:12px;color:var(--tx);
+    background:color-mix(in srgb,var(--dot) 14%,var(--panel));border:1px solid color-mix(in srgb,var(--dot) 40%,transparent);transition:border-color .15s}
+  .ds-tile:hover{border-color:var(--dot)}
+  .ds-tile:hover .ds-name{text-decoration:underline;text-underline-offset:4px}
+  .ds-icon{font-size:1.5rem;line-height:1}
+  .ds-name{font-weight:650;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .ds-line{display:none;font-size:.85rem;color:var(--tx-dim);margin-top:4px}
+  @media(min-width:640px){.ds-line{display:block}}
+  .ds-soon{font-size:.62rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--amber)}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -192,7 +210,7 @@
 <canvas id="bg"></canvas>
 <header>
   <div class="brand">
-    <svg class="logo" viewBox="0 0 90 90" aria-hidden="true"><circle cx="45" cy="45" r="45" fill="#0f62c4"/><path fill="#fff" d="M53.5 24C64.2 24 73.5 33.3 73.5 44.2c0 8.7-5.6 14.9-12 20.1-1.6 1.2-5.8 4.3-8.6 6.4-1.2.9-2.9 0-2.9-1.5v-1c0-1.8-1.5-3.3-3.3-3.3H35.6c-1.2 0-2.1-1-2-2.2.1-1 1-1.8 2-1.8h4.6c1.5-.1 2.6-1.4 2.5-2.9-.1-1.5-1.4-2.6-2.8-2.6h-11.3c-1.2 0-2.1-1-2-2.2.1-1 1-1.8 2-1.8h5.4c1.5 0 2.7-1.2 2.7-2.7s-1.2-2.7-2.7-2.7h-4.9c-1.1 0-2-.9-2-2s.9-2 2-2h4.9c1.8 0 3.2-1.7 2.6-3.6-.4-1.1-1.4-1.8-2.6-1.8h-4.5c-1.2 0-2.1-1-2-2.2.1-1 1-1.8 2-1.8H53.5zM61 44.2c0-4.4-3.3-7.6-7.9-7.6h-4.4c-1 0-1.8.8-1.8 1.8V50c0 1 .8 1.8 1.8 1.8h4.4c4.6 0 7.9-3.2 7.9-7.6z"/></svg>
+    <svg class="logo" viewBox="0 0 90 90" aria-hidden="true"><defs><linearGradient id="logoGrad" gradientUnits="userSpaceOnUse" x1="13.2" y1="47.2" x2="73.5" y2="47.2"><stop offset="0" stop-color="#002352"/><stop offset="1" stop-color="#0066cc"/></linearGradient></defs><circle cx="45" cy="45" r="45" fill="#fff"/><path fill="url(#logoGrad)" d="M32.2,27.3h-2.3c-1.1,0-2-0.9-2-2l0,0c0-1.1,0.9-2,2-2h2.3c1.1,0,2,0.9,2,2l0,0 C34.2,26.4,33.3,27.3,32.2,27.3z M24.9,53.6L24.9,53.6c0-1.1-0.9-2-2-2h-2.3c-1.1,0-2,0.9-2,2l0,0c0,1.1,0.9,2,2,2h2.3 C24,55.5,24.9,54.6,24.9,53.6z M24.9,34.7L24.9,34.7c0-1.1-0.9-2-2-2h-2.3c-1.1,0-2,0.9-2,2l0,0c0,1.1,0.9,2,2,2h2.3 C24,36.7,24.9,35.8,24.9,34.7z M24.9,44.1L24.9,44.1c0-1.1-0.9-2-2-2h-7.7c-1.1,0-2,0.9-2,2v0c0,1.1,0.9,2,2,2h7.7 C24,46.1,24.9,45.2,24.9,44.1z M73.5,44.2c0,8.7-5.6,14.9-12,20.1c-1.6,1.2-5.8,4.3-8.6,6.4c-1.2,0.9-2.9,0-2.9-1.5v-1 c0-1.8-1.5-3.3-3.3-3.3H35.6c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h4.4h0.2c0,0,0,0,0,0c1.5-0.1,2.6-1.4,2.5-2.9 c-0.1-1.5-1.4-2.6-2.8-2.6h-4.8h-6.5c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h4.4h0.1c1.5,0,2.7-1.2,2.7-2.7l0,0 c0-1.5-1.2-2.7-2.7-2.7h-1.3h-3.6c-1.1,0-2-0.9-2-2v0c0-1.1,0.9-2,2-2h3.6h1.3c1.8,0,3.2-1.7,2.6-3.6c-0.4-1.1-1.4-1.8-2.6-1.8h0 h-4.5c-1.2,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h6.5h5c1.5,0,2.8-1.1,2.8-2.6c0.1-1.5-1.1-2.8-2.6-2.9c0,0,0,0,0,0h-0.1h-2.7 c-1.1,0-2.1-1-2-2.2c0.1-1,1-1.8,2-1.8h14.9v0C64.2,23.4,73.5,32.7,73.5,44.2z M61,44.2c0-4.4-3.3-7.6-7.9-7.6h-4.4 c-1,0-1.8,0.8-1.8,1.8V50c0,1,0.8,1.8,1.8,1.8h4.4C57.7,51.8,61,48.6,61,44.2z"/></svg>
     <span>DigiAsset <span style="color:var(--tx-dim);font-weight:600">Node Console</span></span>
   </div>
   <span class="ver" id="verBadge">connecting…</span>
@@ -288,6 +306,14 @@
         <div class="row"><span class="k">Wallet name</span><span class="v" id="walName">—</span></div>
       </div>
 
+      <!-- Range-transfer overflow repair (win.159) -->
+      <div class="card span12">
+        <h2>Asset fix: range-transfer overflow</h2>
+        <div style="margin-bottom:9px"><span class="pill gray" id="rofPill"><span class="pd"></span><span>—</span></span></div>
+        <div class="sub" id="rofText" style="margin-bottom:9px">Four transactions from block 24,782,330 created units of these assets from nothing. A repaired node shows only the real units.</div>
+        <div id="rofAssets"></div>
+      </div>
+
       <!-- DigiDollar -->
       <div class="card span12">
         <h2>DigiDollar</h2>
@@ -348,6 +374,21 @@
           <tbody id="recentBody"><tr><td colspan="3"><span class="empty">Waiting for node…</span></td></tr></tbody>
         </table>
       </div>
+    </div>
+    <!-- Also on DigiStamp (2026-12-23): the same coloured site tiles as pool.digistamp.co and the DigiStamp sites
+         (DigiStamp-Platform components/more-on-digistamp.tsx), in the dark site colours. Plain links, opened in a new tab. -->
+    <div class="ds-more" aria-labelledby="ds-more-h">
+      <div class="ds-head"><h2 id="ds-more-h">Also on DigiStamp</h2><a href="https://digistamp.co/" target="_blank" rel="noopener">See everything →</a></div>
+      <ul>
+        <li><a class="ds-tile" href="https://assets.digistamp.co/" target="_blank" rel="noopener" style="--dot:#5aa9ff"><span class="ds-icon" aria-hidden="true">🖼️</span><span><span class="ds-name">Assets</span><span class="ds-line">Buy, sell or make digital art and collectibles.</span></span></a></li>
+        <li><a class="ds-tile" href="https://proof.digistamp.co/" target="_blank" rel="noopener" style="--dot:#2dd4bf"><span class="ds-icon" aria-hidden="true">🔏</span><span><span class="ds-name">Proof</span><span class="ds-line">Show that a file existed by a certain date, unchanged.</span></span></a></li>
+        <li><a class="ds-tile" href="https://signal.digistamp.co/" target="_blank" rel="noopener" style="--dot:#fb923c"><span class="ds-icon" aria-hidden="true">🔥</span><span><span class="ds-name">Signal</span><span class="ds-line">Post a message now that opens on the date you choose.</span></span></a></li>
+        <li><a class="ds-tile" href="https://tickets.digistamp.co/" target="_blank" rel="noopener" style="--dot:#a78bfa"><span class="ds-icon" aria-hidden="true">🎫</span><span><span class="ds-name">Tickets</span><span class="ds-line">Sell tickets to your event, or use the ticket you bought.</span></span></a></li>
+        <li><a class="ds-tile" href="https://contracts.digistamp.co/" target="_blank" rel="noopener" style="--dot:#a3a5f2"><span class="ds-icon" aria-hidden="true">📜</span><span><span class="ds-name">Contracts</span><span class="ds-line">Sign an agreement with someone and keep proof of it.</span></span></a></li>
+        <li><a class="ds-tile" href="https://pay.digistamp.co/" target="_blank" rel="noopener" style="--dot:#4ade80"><span class="ds-icon" aria-hidden="true">💸</span><span><span class="ds-name">Pay</span><span class="ds-line">Get paid in DGB, straight to your own wallet.</span></span></a></li>
+        <li><a class="ds-tile" href="https://whisper.digistamp.co/" target="_blank" rel="noopener" style="--dot:#22d3ee"><span class="ds-icon" aria-hidden="true">💬</span><span><span class="ds-name">Whisper</span><span class="ds-line">Send private messages to other DigiByte people.</span></span></a></li>
+        <li><a class="ds-tile" href="https://swap.digistamp.co/" target="_blank" rel="noopener" style="--dot:#fbbf24"><span class="ds-icon" aria-hidden="true">🔄</span><span><span class="ds-name">Swap <span class="ds-soon">Soon</span></span><span class="ds-line">Swap DGB and DigiDollar from your own wallet.</span></span></a></li>
+      </ul>
     </div>
   </section>
 
@@ -486,6 +527,22 @@ function applyStatus(d){
   document.getElementById('covHave').textContent=fmt(c.have);
   document.getElementById('covTracked').textContent=fmt(c.tracked);
   document.getElementById('covMissing').textContent=fmt(c.missing);
+
+  // Range-transfer overflow repair
+  var rf=d.rangeOverflowFix||{};
+  var rfCls={repaired:'green',needsResync:'red',retrying:'amber',off:'amber'}[rf.state]||'gray';
+  var rfTxt={repaired:'Repaired',needsResync:'Needs resync',retrying:'Retrying',off:'Repair off'}[rf.state]||'Checking…';
+  setPill('rofPill',rfCls,rfTxt);
+  if(rf.text) document.getElementById('rofText').textContent=rf.text.charAt(0).toUpperCase()+rf.text.slice(1)+'.';
+  var rfBox=document.getElementById('rofAssets'); rfBox.textContent='';
+  (rf.assets||[]).forEach(function(a){
+    var row=document.createElement('div'); row.className='row';
+    var k=document.createElement('span'); k.className='k'; k.textContent=a.assetId;
+    var v=document.createElement('span'); v.className='v';
+    v.textContent=String(a.total).replace(/\B(?=(\d{3})+(?!\d))/g,',')+' units, '+fmt(a.holders)+' holder'+(a.holders===1?'':'s')+(a.overLimit?' (impossible: not repaired)':'');
+    if(a.overLimit) v.style.color='var(--red)';
+    row.appendChild(k); row.appendChild(v); rfBox.appendChild(row);
+  });
 
   // Node
   var n=d.node||{};
