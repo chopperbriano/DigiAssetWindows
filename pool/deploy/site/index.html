@@ -141,6 +141,48 @@
              text-transform: uppercase; color: var(--ink-muted); }
   .eyebrow::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--site); }
   .hero h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; margin: 14px 0 0; font-weight: 750; max-width: 15ch; }
+  /* ---- hero: a moving SAMPLE beside the words, three true promises (the platform front pages, 29 Dec 2026) ---- */
+  .hero-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; align-items: center; }
+  @media (min-width: 861px) { .hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 21rem); gap: 36px; } }
+  .hero-text { min-width: 0; }
+  ul.promises { list-style: none; padding: 0; margin: 24px 0 0; display: grid; gap: 10px; }
+  ul.promises li { display: flex; gap: 10px; align-items: flex-start; color: var(--ink-muted); font-size: .95rem; line-height: 1.45; }
+  ul.promises li strong { color: var(--ink); }
+  ul.promises .ck { flex: none; color: var(--success-ink); font-weight: 800; line-height: 1.45; }
+  .po-card { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 16px;
+             box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
+  .po-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 650; font-size: .9rem; }
+  .po-tag { font-size: .68rem; font-weight: 800; letter-spacing: .14em; color: var(--site-ink); background: var(--site-soft);
+            border-radius: 999px; padding: 3px 9px; }
+  .po-file { display: flex; align-items: center; gap: 12px; }
+  .po-pic { flex: none; width: 56px; height: 56px; border-radius: 12px;
+            background: radial-gradient(circle at 70% 30%, #ffd28a 0 18%, transparent 19%), linear-gradient(160deg, #f59e6b, #c0548f 55%, #3b3f8f); }
+  .po-title { font-weight: 650; }
+  .po-cid { font-size: .78rem; color: var(--ink-muted); white-space: nowrap; }
+  ul.po-nodes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  ul.po-nodes li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 10px; background: var(--sunken); font-size: .88rem; }
+  .po-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--chain); flex: none; }
+  .po-ok { margin-left: auto; color: var(--success-ink); font-weight: 650; white-space: nowrap; }
+  .po-check, .po-paid { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; font-size: .88rem; font-weight: 650; }
+  .po-check { background: var(--chain-soft); color: var(--chain-ink); }
+  .po-paid { background: var(--success-soft); color: var(--success-ink); }
+  .po-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; border-top: 1px solid var(--line);
+             padding-top: 10px; font-size: .74rem; color: var(--ink-muted); }
+  .po-foot span { white-space: nowrap; }
+  /* One 8-second story: three nodes take the file, it is checked again, the nodes are paid; then it starts over. */
+  .po-n1 { animation: po-n1 8s ease-in-out infinite both; }
+  .po-n2 { animation: po-n2 8s ease-in-out infinite both; }
+  .po-n3 { animation: po-n3 8s ease-in-out infinite both; }
+  .po-check { animation: po-check 8s ease-in-out infinite both; }
+  .po-paid { animation: po-paid 8s ease-in-out infinite both; }
+  .po-pic { animation: po-pic 8s ease-in-out infinite both; }
+  @keyframes po-n1 { 0%, 8% { opacity: 0; transform: translateY(4px); } 14%, 90% { opacity: 1; transform: none; } 97%, 100% { opacity: 0; } }
+  @keyframes po-n2 { 0%, 18% { opacity: 0; transform: translateY(4px); } 24%, 90% { opacity: 1; transform: none; } 97%, 100% { opacity: 0; } }
+  @keyframes po-n3 { 0%, 28% { opacity: 0; transform: translateY(4px); } 34%, 90% { opacity: 1; transform: none; } 97%, 100% { opacity: 0; } }
+  @keyframes po-check { 0%, 44% { opacity: 0; transform: translateY(4px); } 50%, 90% { opacity: 1; transform: none; } 97%, 100% { opacity: 0; } }
+  @keyframes po-paid { 0%, 60% { opacity: 0; transform: translateY(4px); } 66%, 90% { opacity: 1; transform: none; } 97%, 100% { opacity: 0; } }
+  @keyframes po-pic { 0%, 44% { box-shadow: 0 0 0 0 transparent; } 50% { box-shadow: 0 0 0 6px var(--chain-soft); } 58%, 100% { box-shadow: 0 0 0 0 transparent; } }
+  @media (prefers-reduced-motion: reduce) { .po-sample, .po-sample * { animation: none !important; } }
   .rule { width: 64px; height: 4px; border-radius: 2px; background: var(--site); margin: 22px 0 18px; }
   .lead { font-size: 1.1rem; color: var(--ink-muted); max-width: 60ch; margin: 0; }
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 24px; }
@@ -391,6 +433,8 @@
 <main id="main">
   <div class="hero">
     <canvas id="heroNet" aria-hidden="true"></canvas>
+    <div class="hero-grid">
+    <div class="hero-text">
     <div class="eyebrow">DigiStamp Pool</div>
     <h1 class="display">Keeping DigiAsset files alive.</h1>
     <div class="rule"></div>
@@ -402,6 +446,30 @@
     <div class="actions">
       <a class="btn" href="#run">Run a node and get paid</a>
       <a class="textlink" href="#donate">or donate DGB to the pool</a>
+    </div>
+    <ul class="promises" data-testid="pool-promises">
+      <li><span class="ck" aria-hidden="true">&#10003;</span><span><strong>Your ownership stays on chain.</strong> Who owns a DigiAsset is recorded on the DigiByte blockchain, whatever happens to this pool.</span></li>
+      <li><span class="ck" aria-hidden="true">&#10003;</span><span><strong>Each file on several nodes.</strong> The pool gives every file to several nodes and keeps asking each one to prove it still has it.</span></li>
+      <li><span class="ck" aria-hidden="true">&#10003;</span><span><strong>Nodes are paid in DGB.</strong> Checked node operators are paid DGB, and every payment is on the blockchain for anyone to check.</span></li>
+    </ul>
+    </div>
+    <div class="po-sample" role="img" aria-label="Sample: a DigiAsset file is given to three nodes, each one is checked to prove it still has the file, and the nodes are paid in DGB">
+      <div class="po-card" aria-hidden="true">
+        <div class="po-head"><span>Keeping one file</span><span class="po-tag">SAMPLE</span></div>
+        <div class="po-file">
+          <div class="po-pic"></div>
+          <div><div class="po-title">Sunset No. 7</div><div class="mono po-cid">CID bafy&hellip;q7k2</div></div>
+        </div>
+        <ul class="po-nodes">
+          <li class="po-n1"><span class="po-dot"></span>Node A<span class="po-ok">has it &#10003;</span></li>
+          <li class="po-n2"><span class="po-dot"></span>Node B<span class="po-ok">has it &#10003;</span></li>
+          <li class="po-n3"><span class="po-dot"></span>Node C<span class="po-ok">has it &#10003;</span></li>
+        </ul>
+        <div class="po-check">Checked again: still there &#10003;</div>
+        <div class="po-paid">Nodes paid in DGB &#10003;</div>
+        <div class="po-foot mono"><span>Record on DigiByte</span><span>Files on IPFS</span></div>
+      </div>
+    </div>
     </div>
   </div>
 
@@ -771,7 +839,7 @@ psp2payout=YOUR_DGB_ADDRESS</code></pre>
                  predates the version field);
                page = a stamp baked into this file. It changes the moment the HTML is refreshed, so a page deploy can be
                  checked on its own without waiting for a binary update. Bump it whenever this file changes. -->
-        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-26.1</span></p>
+        <p class="mono">pool server <span id="statVersion">&mdash;</span> &middot; page <span id="siteRev">2026-12-30.1</span></p>
       </div>
     </div>
   </div>
