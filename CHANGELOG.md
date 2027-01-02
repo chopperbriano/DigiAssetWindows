@@ -20,6 +20,18 @@ Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to w
 
 ---
 
+## 1.0.0-win.166 — transactions that stopped a node for good
+
+- **Four transaction shapes no longer stall the indexer.** Each made the chain analyzer throw on the same
+  block at every retry, so the node stopped syncing for good: an issuance that left change after sending to its
+  last output; an issuance, exchange rate or KYC record whose input spends an output with no address; a coinbase
+  read as an issuance, exchange rate or KYC record; and outputs past 65,535 (now numbered with 32 bits instead of
+  being filed under the wrong output). Reported privately by JohnnyLawDGB.
+- **Windows only:** with `storenonassetutxo=1`, spending an output with no address no longer throws, and
+  DigiDollar output numbers are 32-bit as well.
+- 13 new unit tests (`StallingTransactionTest.cpp`) against a fake DigiByte Core, below and above the safety-rules
+  height, pruned and not.
+
 ## 1.0.0-win.165 — version 1.0.0 to match DigiAsset Core; the DigiAsset Core logo (setup 2.51.4)
 
 - **Version 1.0.0.** DigiAsset Core upstream is now v1.0.0, so DigiAsset for Windows follows: this release is
