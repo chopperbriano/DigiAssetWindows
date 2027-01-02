@@ -129,7 +129,7 @@ struct BlockBasics {
  */
 struct DigiDollarUTXO {
     std::string txid;
-    uint16_t vout;
+    uint32_t vout;
     std::string address;
     uint64_t amount;
     unsigned int heightCreated;
@@ -142,7 +142,7 @@ struct DigiDollarUTXO {
  */
 struct DigiDollarVault {
     std::string txid;
-    uint16_t vout;
+    uint32_t vout;
     std::string address;
     uint64_t collateral;
     uint64_t minted;
@@ -673,28 +673,28 @@ public:
     void addWatchAddress(const std::string& address);
 
     //DigiDollar tables
-    void createDigiDollarUTXO(const std::string& txid, uint16_t vout, const std::string& address,
+    void createDigiDollarUTXO(const std::string& txid, uint32_t vout, const std::string& address,
                               uint64_t amount, unsigned int heightCreated);
     /**
      * Marks a DigiDollar output spent.  Silently does nothing when the outpoint is unknown, which
      * happens for any DigiDollar created before this node started indexing it.
      * @return amount that was spent, or 0 if the outpoint was not one of ours
      */
-    uint64_t spendDigiDollarUTXO(const std::string& txid, uint16_t vout, unsigned int height,
+    uint64_t spendDigiDollarUTXO(const std::string& txid, uint32_t vout, unsigned int height,
                                  const std::string& spentTXID);
-    bool isDigiDollarUTXO(const std::string& txid, uint16_t vout);
+    bool isDigiDollarUTXO(const std::string& txid, uint32_t vout);
     uint64_t getDigiDollarBalance(const std::string& address);
     std::vector<DigiDollarUTXO> getDigiDollarUTXOs(const std::string& address);
-    uint64_t getDigiDollarOnUTXO(const std::string& txid, uint16_t vout);
+    uint64_t getDigiDollarOnUTXO(const std::string& txid, uint32_t vout);
 
-    void createDigiDollarVault(const std::string& txid, uint16_t vout, const std::string& address,
+    void createDigiDollarVault(const std::string& txid, uint32_t vout, const std::string& address,
                                uint64_t collateral, uint64_t minted, unsigned int lockHeight,
                                uint8_t lockTier, unsigned int heightCreated);
     /**
      * Marks a vault redeemed.
      * @return DigiDollar cents the vault had minted, or 0 if the outpoint was not a known vault
      */
-    uint64_t redeemDigiDollarVault(const std::string& txid, uint16_t vout, unsigned int height,
+    uint64_t redeemDigiDollarVault(const std::string& txid, uint32_t vout, unsigned int height,
                                    const std::string& redeemedTXID);
     std::vector<DigiDollarVault> getDigiDollarVaults(const std::string& address, bool includeRedeemed = false);
 

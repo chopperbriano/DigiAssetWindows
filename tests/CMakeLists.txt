@@ -135,6 +135,8 @@ set(UNIT_TESTS
     PublicIpTest.cpp
     # Malformed OP_RETURN data must not stall the indexer (needs nothing running).
     MalformedChainDataTest.cpp
+    # Transactions that threw on every retry, so stopped the node for good (a fake DigiByte Core).
+    StallingTransactionTest.cpp
     # Range transfers must not wrap their total around 2^64 (23 Dec 2026; needs nothing running).
     RangeTransferOverflowTest.cpp
     # Core key/file/node-control commands are not covered by rpcallow*.

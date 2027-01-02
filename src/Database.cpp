@@ -2023,17 +2023,17 @@ std::string Database::getSendingAddress(const string& txid, unsigned int vout) {
     getSpendingAddress.bindInt(2, vout);
     int rc = getSpendingAddress.executeStep();
     if (rc != SQLITE_ROW) {
-        //try checking wallet
+        //Not stored: either non-asset history is pruned, or the output has no single address (nonstandard,
+        //bare multisig), which is never stored.  Ask DigiByte Core what the output is.  An output without
+        //exactly one address has no sender, whatever this node's settings, so every node reads it the same
+        //way.  That used to throw, and the block was retried forever.  A failed lookup still throws, so a
+        //fault retries the block rather than recording a different sender.
         AppMain* main = AppMain::GetInstance();
-        if ((main->isDigiByteCoreSet()) && (getBeenPrunedNonAssetUTXOHistory())) {
-            getrawtransaction_t txData = main->getDigiByteCore()->getRawTransaction(txid);
-            if (txData.vout[vout].scriptPubKey.addresses.size() == 1) {
-                return txData.vout[vout].scriptPubKey.addresses[0];
-            }
-        }
-
-        //could not be found
-        throw exceptionFailedSelect();
+        if (!main->isDigiByteCoreSet()) throw exceptionFailedSelect();
+        getrawtransaction_t txData = main->getDigiByteCore()->getRawTransaction(txid);
+        if (vout >= txData.vout.size()) throw exceptionFailedSelect();
+        if (txData.vout[vout].scriptPubKey.addresses.size() != 1) return "";
+        return txData.vout[vout].scriptPubKey.addresses[0];
     }
     return getSpendingAddress.getColumnText(0);
 }
@@ -2151,16 +2151,17 @@ AssetUTXO Database::getAssetUTXO(const string& txid, unsigned int vout, unsigned
 
     //get tx data from wallet
     getrawtransaction_t txData = main->getDigiByteCore()->getRawTransaction(txid);
-    // Bounds-check before indexing: a caller-supplied vout out of range, or an
-    // output with no decoded address (OP_RETURN / non-standard), would otherwise
-    // be an out-of-range read / crash reachable from RPC. (B-DB5)
-    if (vout >= txData.vout.size() || txData.vout[vout].scriptPubKey.addresses.empty()) {
-        throw exceptionDataPruned();
-    }
+    // Bounds-check before indexing: a caller-supplied vout out of range would otherwise be an
+    // out-of-range read reachable from RPC. (B-DB5)
+    if (vout >= txData.vout.size()) throw exceptionDataPruned();
     result.txid = txid;
     result.vout = vout;
     result.digibyte = txData.vout[vout].valueS;
-    result.address = txData.vout[vout].scriptPubKey.addresses[0];
+    // A nonstandard or bare multisig output has no address, and is a real coin a transaction can spend.
+    // Throwing here stopped the node on any such spend that carried an OP_RETURN, when non-asset
+    // history is kept.  Upstream reads it as "" too.
+    const std::vector<std::string>& addresses = txData.vout[vout].scriptPubKey.addresses;
+    result.address = addresses.empty() ? "" : addresses[0];
     result.assets.clear();
     return result;
 }
@@ -2802,7 +2803,7 @@ double Database::getCurrentExchangeRate(const ExchangeRate& rate) {
 ╚═════╝ ╚═╝ ╚═════╝ ╚═╝╚═════╝  ╚═════╝ ╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝
  */
 
-void Database::createDigiDollarUTXO(const string& txid, uint16_t vout, const string& address,
+void Database::createDigiDollarUTXO(const string& txid, uint32_t vout, const string& address,
                                     uint64_t amount, unsigned int heightCreated) {
     if (address.empty()) return; //nothing we could ever attribute a balance to
     if (amount == 0) return;     //a zero value DigiDollar output carries nothing
@@ -2821,7 +2822,7 @@ void Database::createDigiDollarUTXO(const string& txid, uint16_t vout, const str
     }
 }
 
-uint64_t Database::spendDigiDollarUTXO(const string& txid, uint16_t vout, unsigned int height,
+uint64_t Database::spendDigiDollarUTXO(const string& txid, uint32_t vout, unsigned int height,
                                        const string& spentTXID) {
     //look the amount up first so callers can keep a running supply total without a second query
     uint64_t amount = getDigiDollarOnUTXO(txid, vout);
@@ -2842,7 +2843,7 @@ uint64_t Database::spendDigiDollarUTXO(const string& txid, uint16_t vout, unsign
     return amount;
 }
 
-uint64_t Database::getDigiDollarOnUTXO(const string& txid, uint16_t vout) {
+uint64_t Database::getDigiDollarOnUTXO(const string& txid, uint32_t vout) {
     LockedStatement getDDUTXO{_stmtGetDDUTXO};
     Blob blobTXID = Blob(txid);
     getDDUTXO.bindBlob(1, blobTXID);
@@ -2851,7 +2852,7 @@ uint64_t Database::getDigiDollarOnUTXO(const string& txid, uint16_t vout) {
     return static_cast<uint64_t>(getDDUTXO.getColumnInt64(0));
 }
 
-bool Database::isDigiDollarUTXO(const string& txid, uint16_t vout) {
+bool Database::isDigiDollarUTXO(const string& txid, uint32_t vout) {
     return getDigiDollarOnUTXO(txid, vout) != 0;
 }
 
@@ -2869,7 +2870,7 @@ vector<DigiDollarUTXO> Database::getDigiDollarUTXOs(const string& address) {
     while (getDDUTXOs.executeStep() == SQLITE_ROW) {
         DigiDollarUTXO utxo;
         utxo.txid = getDDUTXOs.getColumnBlob(0).toHex();
-        utxo.vout = static_cast<uint16_t>(getDDUTXOs.getColumnInt(1));
+        utxo.vout = static_cast<uint32_t>(getDDUTXOs.getColumnInt(1));
         utxo.address = address;
         utxo.amount = static_cast<uint64_t>(getDDUTXOs.getColumnInt64(2));
         utxo.heightCreated = getDDUTXOs.getColumnInt(3);
@@ -2878,7 +2879,7 @@ vector<DigiDollarUTXO> Database::getDigiDollarUTXOs(const string& address) {
     return results;
 }
 
-void Database::createDigiDollarVault(const string& txid, uint16_t vout, const string& address,
+void Database::createDigiDollarVault(const string& txid, uint32_t vout, const string& address,
                                      uint64_t collateral, uint64_t minted, unsigned int lockHeight,
                                      uint8_t lockTier, unsigned int heightCreated) {
     LockedStatement createDDVault{_stmtCreateDDVault};
@@ -2898,7 +2899,7 @@ void Database::createDigiDollarVault(const string& txid, uint16_t vout, const st
     }
 }
 
-uint64_t Database::redeemDigiDollarVault(const string& txid, uint16_t vout, unsigned int height,
+uint64_t Database::redeemDigiDollarVault(const string& txid, uint32_t vout, unsigned int height,
                                          const string& redeemedTXID) {
     uint64_t minted;
     {
@@ -2933,7 +2934,7 @@ vector<DigiDollarVault> Database::getDigiDollarVaults(const string& address, boo
     while (getDDVaults.executeStep() == SQLITE_ROW) {
         DigiDollarVault vault;
         vault.txid = getDDVaults.getColumnBlob(0).toHex();
-        vault.vout = static_cast<uint16_t>(getDDVaults.getColumnInt(1));
+        vault.vout = static_cast<uint32_t>(getDDVaults.getColumnInt(1));
         vault.address = address;
         vault.collateral = static_cast<uint64_t>(getDDVaults.getColumnInt64(2));
         vault.minted = static_cast<uint64_t>(getDDVaults.getColumnInt64(3));
