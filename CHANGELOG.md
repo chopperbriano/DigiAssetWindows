@@ -20,6 +20,14 @@ Version format: `{upstream_version}-win.{build}` (e.g. `1.0.0-win.165`). Up to w
 
 ---
 
+## 1.0.0-win.167 — a bare multisig sender read the same way on every node
+
+- **Same issuer on pruned and full-history nodes.** When the coin an issuance spends is a bare multisig, a node
+  keeping non-asset history has it stored under its first public key, while a pruned node asked DigiByte Core and,
+  since win.166, recorded no issuer. Both now use the first key, which is what full-history nodes already hold.
+  Matches DigiAsset Core.
+- A new test reads incomplete and unreadable multisig scripts (DigiAsset for Windows already guarded these).
+
 ## 1.0.0-win.166 — transactions that stopped a node for good
 
 - **Four transaction shapes no longer stall the indexer.** Each made the chain analyzer throw on the same
