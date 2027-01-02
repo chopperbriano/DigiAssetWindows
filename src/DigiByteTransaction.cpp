@@ -95,7 +95,7 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
                 //find any assets on input utxos
                 AssetUTXO input;
                 input.txid = vin.txid;
-                input.vout = static_cast<uint16_t>(vin.n);
+                input.vout = static_cast<uint32_t>(vin.n);
                 _inputs.push_back(input);
             }
             _txType = STANDARD;
@@ -121,7 +121,7 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
     for (const vout_t& vout: txData.vout) {
         AssetUTXO output;
         output.txid = txData.txid;
-        output.vout = static_cast<uint16_t>(vout.n);
+        output.vout = static_cast<uint32_t>(vout.n);
         output.address = (vout.scriptPubKey.addresses.empty()) ? "" : vout.scriptPubKey.addresses[0];
         output.digibyte = vout.valueS;
         _outputs.emplace_back(output);
@@ -149,11 +149,15 @@ DigiByteTransaction::DigiByteTransaction(const string& txid, unsigned int height
     }
     if (dataIndex == -1) return;
 
+    //A coinbase spends nothing, so it has no sender: it can't be a KYC record, an exchange rate or an
+    //issuance.  Each of those looked up the empty txid and threw, so no node has ever recorded one.
+    bool coinbase = txData.vin.empty() || txData.vin[0].txid.empty();
+
     //Check different tx types
-    if (decodeKYC(txData, dataIndex)) return;
-    if (decodeExchangeRate(txData, dataIndex)) return;
+    if (!coinbase && decodeKYC(txData, dataIndex)) return;
+    if (!coinbase && decodeExchangeRate(txData, dataIndex)) return;
     if (decodeEncryptedKeyTx(txData, dataIndex)) return;
-    if (decodeAssetTX(txData, dataIndex)) return;
+    if (!coinbase && decodeAssetTX(txData, dataIndex)) return;
     storeUnknown(txData, dataIndex);
 
     ///if any new special case types are added make sure they have no more than 5 inputs allowed or
@@ -354,6 +358,9 @@ bool DigiByteTransaction::decodeAssetTX(const getrawtransaction_t& txData, int d
             _txType = DIGIASSET_ISSUANCE;
             return true;
         } catch (const DigiAsset::exception& e) {
+            //Anything already placed on the outputs belongs to an asset that was never added and has no
+            //index: left there it was written as a standard transaction and createUTXO threw, every retry.
+            for (AssetUTXO& output: _outputs) output.assets.clear();
             return false;
         } catch (const out_of_range& e) {
             //The transfer section ran off the end of the data (a valid issuance header followed by
@@ -595,7 +602,9 @@ void DigiByteTransaction::decodeAssetTransfer(BitIO& dataStream, const vector<As
             bool needAdding = true;
             if (asset.isAggregable()) { //only search on aggregable
                 for (DigiAsset& assetTest: _outputs[lastOutput].assets) {
-                    if (assetTest.getAssetIndex() == asset.getAssetIndex()) {
+                    //true: a new asset has no index until addToDatabase, and it is the only asset in an issuance.
+                    //Without it an issuance that left change after sending to the last output threw here.
+                    if (assetTest.getAssetIndex(true) == asset.getAssetIndex(true)) {
                         //already there so add the amount.  Kept exactly as DigiAsset Core does it (a sum past
                         //2^64 wraps): every node must agree, and the whole chain's issuances add up to 0.24% of
                         //2^64 (scan of 24 Dec 2026), so no output has ever got near it.  A wrap can only lose
@@ -826,7 +835,7 @@ void DigiByteTransaction::addToDatabase() {
             //DigiDollar in circulation with nothing backing it in our books
             if ((_ddVaultOutput >= 0) && (_ddCollateral > 0)) {
                 const AssetUTXO& vault = _outputs[_ddVaultOutput];
-                db->createDigiDollarVault(_txid, static_cast<uint16_t>(_ddVaultOutput), vault.address,
+                db->createDigiDollarVault(_txid, static_cast<uint32_t>(_ddVaultOutput), vault.address,
                                           _ddCollateral, _ddMinted, _ddLockHeight, _ddLockTier, _height);
             }
             break;
@@ -1186,7 +1195,7 @@ void DigiByteTransaction::addDigiByteOutput(const string& address, uint64_t amou
     if (address.empty()) throw exception("Output address can not be blank");
     _outputs.emplace_back(AssetUTXO{
             .txid = "",
-            .vout = static_cast<uint16_t>(_outputs.size()),
+            .vout = static_cast<uint32_t>(_outputs.size()),
             .address = address,
             .digibyte = amount});
 }
@@ -1206,7 +1215,7 @@ void DigiByteTransaction::addDigiAssetOutput(const string& address, const vector
     }
     _outputs.emplace_back(AssetUTXO{
             .txid = "",
-            .vout = static_cast<uint16_t>(_outputs.size()),
+            .vout = static_cast<uint32_t>(_outputs.size()),
             .address = address,
             .digibyte = DigiAssetConstants::DIGIBYTE_DUST,
             .assets = assets});

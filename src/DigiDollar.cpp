@@ -316,18 +316,18 @@ namespace DigiDollar {
         return false;
     }
 
-    vector<pair<uint16_t, uint64_t>> mapAmountsToOutputs(const getrawtransaction_t& txData,
+    vector<pair<uint32_t, uint64_t>> mapAmountsToOutputs(const getrawtransaction_t& txData,
                                                         const Metadata& metadata) {
-        vector<pair<uint16_t, uint64_t>> result;
+        vector<pair<uint32_t, uint64_t>> result;
         if (metadata.amounts.empty()) return result;
 
         //DigiDollar outputs are the taproot outputs carrying no DGB.  A mint's collateral vault
         //is also taproot but holds the locked DGB, which is what keeps the two apart.
-        vector<uint16_t> ddOutputs;
+        vector<uint32_t> ddOutputs;
         for (const vout_t& output: txData.vout) {
             if (output.valueS != 0) continue;
             if (!isTaprootOutput(output)) continue;
-            ddOutputs.push_back(static_cast<uint16_t>(output.n));
+            ddOutputs.push_back(static_cast<uint32_t>(output.n));
         }
 
         //A mismatch means we misread the transaction.  Recording a guess would put wrong

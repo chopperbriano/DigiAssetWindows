@@ -129,7 +129,7 @@ namespace DigiDollar {
      *         amount count does not match the output count, which means we misread the tx and
      *         must not record anything.
      */
-    std::vector<std::pair<uint16_t, uint64_t>> mapAmountsToOutputs(const getrawtransaction_t& txData,
+    std::vector<std::pair<uint32_t, uint64_t>> mapAmountsToOutputs(const getrawtransaction_t& txData,
                                                                   const Metadata& metadata);
 
     /**

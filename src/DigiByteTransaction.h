@@ -79,7 +79,7 @@ class DigiByteTransaction {
     //type DIGIDOLLAR_* Only
     //_ddOutputs holds (vout index, amount in cents) for every DigiDollar bearing output.
     //_ddVaultOutput is the collateral vout of a mint, or -1.
-    std::vector<std::pair<uint16_t, uint64_t>> _ddOutputs;
+    std::vector<std::pair<uint32_t, uint64_t>> _ddOutputs;
     int _ddVaultOutput = -1;
     uint64_t _ddCollateral = 0;
     uint64_t _ddMinted = 0;
@@ -154,7 +154,7 @@ public:
     bool isDigiDollarTransaction() const;
     bool isDigiDollarMint() const;
     bool isDigiDollarRedeem() const;
-    const std::vector<std::pair<uint16_t, uint64_t>>& getDigiDollarOutputs() const { return _ddOutputs; }
+    const std::vector<std::pair<uint32_t, uint64_t>>& getDigiDollarOutputs() const { return _ddOutputs; }
 
     bool isExchangeTransaction() const;
     size_t getExchangeRateCount() const;
